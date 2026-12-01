@@ -27,6 +27,7 @@ class BuildResult:
     mods: list[tuple[str, int]]            # (mod name, entries)
     backup_path: str = ""
     errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)   # e.g. "the translation mod is not active in the game"
 
 
 # Export formats (see GamePlugin.export)

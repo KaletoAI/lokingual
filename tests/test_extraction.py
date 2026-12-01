@@ -563,3 +563,18 @@ def test_active_mod_owns_def_over_inactive(tmp_path):
         mem.set(s, s.upper(), TRANSLATED)
     files = _built(p.build(inst, units, mods, mem, "de", {}, str(tmp_path / "bk")))
     assert list(files) == ["RuleMod_RulePackDef.xml"]               # never the inactive mod's list
+
+
+def test_deploy_warns_when_translation_mod_inactive_or_too_early(tmp_path):
+    p, inst, units, mods = _two_mods(tmp_path)
+    mem = TranslationMemory(str(tmp_path / "m.json"), "de")
+    for s in ("a1", "b1"):
+        mem.set(s, s.upper(), TRANSLATED)
+    _mods_config(tmp_path, "ludeon.rimworld", "rule.mod", "other.mod")          # Lokingual mod not active
+    res = p.build(inst, units, mods, mem, "de", {}, str(tmp_path / "bk"))
+    assert res.warnings and "not active" in res.warnings[0]
+    _mods_config(tmp_path, "ludeon.rimworld", "lokingual.de", "rule.mod", "other.mod")   # active but too early
+    res = p.build(inst, units, mods, mem, "de", {}, str(tmp_path / "bk"))
+    assert res.warnings and "loads before" in res.warnings[0]
+    _mods_config(tmp_path, "ludeon.rimworld", "rule.mod", "other.mod", "lokingual.de")   # correct
+    assert p.build(inst, units, mods, mem, "de", {}, str(tmp_path / "bk")).warnings == []

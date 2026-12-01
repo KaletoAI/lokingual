@@ -494,8 +494,29 @@ class RimWorldPlugin(GamePlugin):
             os.makedirs(backup_dir, exist_ok=True)
             shutil.move(final_dir, backup)
         os.replace(lang_dir, final_dir)
-        self._write_about(target, lang, folder, [mods[m] for m in units if any(s == mods[m].name for s, _ in summary)], summary)
-        return BuildResult(target, total, summary, backup, errors)
+        written = [mods[m] for m in units if any(s == mods[m].name for s, _ in summary)]
+        self._write_about(target, lang, folder, written, summary)
+        return BuildResult(target, total, summary, backup, errors, self._activation_warnings(install, lang, folder, written))
+
+    def _activation_warnings(self, install, lang: str, folder: str, translated) -> list[str]:
+        """The game only uses the translation if the mod is active and loads after the mods it
+        translates (ModsConfig.xml). Never edits the game's mod list – only tells the user."""
+        active = self._active_list(install)
+        if active is None:
+            return []
+        pid = f"lokingual.{re.sub(r'[^a-z]', '', lang.lower())}"
+        name = f"Lokingual: {folder}"
+        if pid not in active:
+            return [f'The translation mod "{name}" is not active in RimWorld, so the game does not use it. '
+                    f"Enable it in RimWorld's mod list (put it at the end) and restart the game."]
+        pos = active.index(pid)
+        later = [m.name for m in translated if m.package_id and m.package_id in active
+                 and active.index(m.package_id) > pos]
+        if later:
+            shown = ", ".join(later[:5]) + (f" and {len(later) - 5} more" if len(later) > 5 else "")
+            return [f'"{name}" loads before mods it translates ({shown}). Move it to the end of the mod list '
+                    f"in RimWorld (or press Sort mods) and restart the game."]
+        return []
 
     def _render(self, install, units, mods, memory: TranslationMemory, keyed_name=None) -> tuple[dict, list, int]:
         """The language folder content for ``units`` as ``{relative path: XML text}`` (paths below

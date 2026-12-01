@@ -726,6 +726,8 @@ class TranslateDialog(QDialog):
         text = f"Deployed {b.entries} entries to {b.output_path}."
         if b.errors:
             text += f" {len(b.errors)} error(s): " + "; ".join(b.errors[:3])
+        for w in getattr(b, "warnings", []) or []:
+            text += f" ⚠ {w}"
         return text
 
     # ------------------------------------------------------- refused strings

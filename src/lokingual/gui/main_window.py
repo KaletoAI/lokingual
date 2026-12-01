@@ -761,8 +761,13 @@ class MainWindow(QMainWindow):
                 lines.append(f"… and {len(result.errors) - 20} more (see log)")
             for e in result.errors:
                 self.log_view.appendPlainText(f"XML error: {e}")
+        warnings = list(getattr(result, "warnings", []) or [])
+        if warnings:
+            lines += [""] + [f"⚠ {w}" for w in warnings]
+            for w in warnings:
+                self.log_view.appendPlainText(f"Warning: {w}")
         self.log_view.appendPlainText(f"Deploy finished: {result.entries} entries → {result.output_path}")
-        icon = QMessageBox.Icon.Warning if result.errors else QMessageBox.Icon.Information
+        icon = QMessageBox.Icon.Warning if result.errors or warnings else QMessageBox.Icon.Information
         box = self._show_message(icon, "Deploy finished", "\n".join(lines))
         if result.mods:
             box.setDetailedText("\n".join(f"{name}: {n}" for name, n in result.mods))

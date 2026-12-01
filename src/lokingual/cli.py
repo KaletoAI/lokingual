@@ -141,6 +141,8 @@ def cmd_build(cfg, a, ws=None):
     print(f"Wrote {res.entries} entries for {len(res.mods)} packages to {res.output_path}")
     if res.backup_path:
         print(f"Previous version backed up to {res.backup_path}")
+    for w in getattr(res, "warnings", []):
+        print("Warning:", w)
     for e in res.errors:
         print("XML error:", e)
 
