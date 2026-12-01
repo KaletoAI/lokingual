@@ -340,7 +340,7 @@ def probe(provider: OpenAICompatible, model: str, *, language: str = "German", i
 
 
 # ------------------------------------------------------------------ config side
-def request_options(pcfg: dict) -> tuple[dict, str, str, str]:
+def request_options(pcfg: dict, override: str | None = None) -> tuple[dict, str, str, str]:
     """Provider config -> (extra body, prompt suffix, note, effective mode). The reasoning switch
     from a stored test is applied first, a manual ``request_extra`` on top. ``note`` explains
     why a chosen mode is not applied (test made for another model, no working switch)."""
@@ -349,6 +349,10 @@ def request_options(pcfg: dict) -> tuple[dict, str, str, str]:
     suffix, note, mode = "", "", "default"
     r = pcfg.get("reasoning")
     wanted = r.get("mode", "default") if isinstance(r, dict) else "default"
+    if override is not None:                      # per-run override (e.g. raise the effort for a re-translation)
+        wanted = override
+        if not isinstance(r, dict):
+            r = {}
     if wanted not in MODES:
         wanted = "default"
     if wanted != "default":

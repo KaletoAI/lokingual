@@ -255,8 +255,8 @@ class Workspace:
         info = self.provider_info(name)
         return info.name, self._client(info.name)
 
-    def _client(self, name: str, url: str | None = None) -> OpenAICompatible:
-        extra, suffix, _, _ = self.request_options(name)
+    def _client(self, name: str, url: str | None = None, reasoning_mode: str | None = None) -> OpenAICompatible:
+        extra, suffix, _, _ = self.request_options(name, reasoning_mode)
         if url is None:
             url = self.provider_info(name).url
         return OpenAICompatible(url, secrets.get_key(name), extra_body=extra, prompt_suffix=suffix)
@@ -269,11 +269,12 @@ class Workspace:
         """Extra request fields of a provider: tested reasoning switch + manual "request_extra"."""
         return self.request_options(name)[0]
 
-    def request_options(self, name: str | None = None) -> tuple[dict, str, str, str]:
+    def request_options(self, name: str | None = None, mode: str | None = None) -> tuple[dict, str, str, str]:
         """(extra request body, prompt suffix, note, effective reasoning mode) of a provider.
-        ``note`` is non-empty when the chosen reasoning mode is not applied (see reasoning.state)."""
+        ``mode`` overrides the stored reasoning mode for one run. ``note`` is non-empty when the
+        mode is not applied (see reasoning.state)."""
         name = self.provider_info(name).name
-        return reasoning.request_options(self.cfg.provider(name))
+        return reasoning.request_options(self.cfg.provider(name), mode)
 
     # ------------------------------------------------------------ reasoning
     def reasoning_state(self, provider: str | None = None) -> reasoning.ReasoningState:
@@ -370,8 +371,9 @@ class Workspace:
     def translate(self, provider: str | None = None, selection: Selection | None = None, *, packages=None,
                   max_batches: int | None = None, batch_tokens: int | None = None,
                   log: Callable[[str], None] = print, should_stop: Callable[[], bool] = lambda: False,
-                  max_tokens: int | None = None, on_batch=None) -> RunStats:
+                  max_tokens: int | None = None, on_batch=None, reasoning_mode: str | None = None) -> RunStats:
         """One run with exactly one provider (= one model); never falls back to another one.
+        ``reasoning_mode`` (default/off/low/medium/high) overrides the provider's stored mode for this run.
         ``selection`` picks what to (re)translate (default: open/failed/stale/refused);
         ``packages`` is a shortcut for ``Selection(packages=...)``. A translated/reviewed entry
         keeps its translation unless a valid new one arrives. RunStats.refused_texts lists what
@@ -395,12 +397,12 @@ class Workspace:
             info = self.provider_info(provider)
         if not info.model:
             raise WorkspaceError(f"Provider '{info.name}' has no model set. Choose one in the settings.")
-        _, _, note, mode = self.request_options(info.name)
+        _, _, note, mode = self.request_options(info.name, reasoning_mode)
         if note:
             log(note)
         elif mode != "default":
-            log(f"reasoning: {mode}")
-        prov = self._client(info.name, info.url)
+            log(f"reasoning: {mode}" + (" (this run)" if reasoning_mode else ""))
+        prov = self._client(info.name, info.url, reasoning_mode)
         return translate(self._units(sel), self.memory, prov, [info.model],
                          language=LANG_NAMES.get(self.lang, self.lang),
                          token_budget=self.batch_tokens_for(info.name, batch_tokens), max_batches=max_batches,

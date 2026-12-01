@@ -458,3 +458,13 @@ def test_effort_accepted_by_family_and_by_reduction():
     assert _effort_works(flat, "openai_effort", base, None)         # low clearly below the baseline
     ignored = {"low": r(160), "medium": r(170), "high": r(165)}     # switch ignored: like the baseline
     assert not _effort_works(ignored, "openai_effort", base, None)
+
+
+def test_request_options_per_run_override():
+    from lokingual.core.reasoning import request_options
+    pcfg = {"model": "m", "reasoning": {"mode": "off", "model": "m", "off": {"reasoning_effort": "none"},
+                                        "effort": {lv: {"reasoning_effort": lv} for lv in ("low", "medium", "high")}}}
+    assert request_options(pcfg)[0] == {"reasoning_effort": "none"} and request_options(pcfg)[3] == "off"
+    extra, _, note, mode = request_options(pcfg, "high")
+    assert extra == {"reasoning_effort": "high"} and mode == "high" and not note
+    assert request_options(pcfg, "default")[0] == {} and request_options(pcfg, "default")[3] == "default"

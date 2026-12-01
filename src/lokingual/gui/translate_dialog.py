@@ -133,6 +133,12 @@ class TranslateDialog(QDialog):
     def _what_box(self) -> QGroupBox:
         box = QGroupBox("What to translate")
         lay = QVBoxLayout(box)
+        self.selected_label = QLabel()                 # used instead of the status filter for selected strings
+        self.selected_label.setWordWrap(True)
+        lay.addWidget(self.selected_label)
+        self.include_reviewed_check = QCheckBox()
+        self.include_reviewed_check.toggled.connect(self._on_include_reviewed)
+        lay.addWidget(self.include_reviewed_check)
         row = QHBoxLayout()
         self.status_checks: dict[str, QCheckBox] = {}
         for status, label in STATUS_CHOICES:
@@ -160,7 +166,47 @@ class TranslateDialog(QDialog):
         self.model_list.setMaximumHeight(100)
         self.model_list.itemChanged.connect(lambda _i: self._update_estimate())
         lay.addWidget(self.model_list)
+        self._status_row_widgets = [self.status_checks[s] for s in self.status_checks]
+        self._setup_selected_mode()
         return box
+
+    def _setup_selected_mode(self) -> None:
+        """Re-translate selected strings: no status filter (it would only confuse) – the selection
+        itself decides; only reviewed translations need an explicit opt-in."""
+        selected = self.texts is not None
+        self.selected_label.setVisible(selected)
+        self.include_reviewed_check.setVisible(False)
+        if not selected:
+            return
+        for check in self._status_row_widgets:
+            check.hide()
+        counts: dict[str, int] = {}
+        for text in self.texts:
+            st = self.ws.memory.status(text)
+            counts[st] = counts.get(st, 0) + 1
+        parts = ", ".join(f"{n} {st}" for st, n in sorted(counts.items(), key=lambda x: -x[1]))
+        self.selected_label.setText(f"{plural(len(self.texts), 'selected string')} will be translated again "
+                                    f"({parts}). Existing translations stay until a valid new one arrives.")
+        reviewed = counts.get(REVIEWED, 0)
+        self.include_reviewed_check.setText(f"Also re-translate the {plural(reviewed, 'reviewed translation')}")
+        self.include_reviewed_check.setVisible(reviewed > 0)
+        for status, check in self.status_checks.items():
+            check.blockSignals(True)
+            check.setChecked(status != REVIEWED)
+            check.blockSignals(False)
+
+    def _on_include_reviewed(self, on: bool) -> None:
+        if on and not self._confirm_reviewed():
+            self.include_reviewed_check.blockSignals(True)
+            self.include_reviewed_check.setChecked(False)
+            self.include_reviewed_check.blockSignals(False)
+            on = False
+        check = self.status_checks[REVIEWED]
+        check.blockSignals(True)
+        check.setChecked(on)
+        check.blockSignals(False)
+        self.reviewed_warning.setVisible(on)
+        self._update_estimate()
 
     def _options_box(self) -> QGroupBox:
         box = QGroupBox("Options")
@@ -189,6 +235,17 @@ class TranslateDialog(QDialog):
         self.token_budget.setSpecialValueText("unlimited")
         self.token_budget.setToolTip("Stop once this many tokens (input + output) were used. 0 = unlimited.")
         form.addRow("Token budget:", self.token_budget)
+        self.reasoning_combo = QComboBox()
+        self.reasoning_combo.setToolTip("Reasoning for this run only (e.g. raise the effort to re-translate hard "
+                                        "strings). The default is set in Settings > Providers.")
+        self.reasoning_combo.currentIndexChanged.connect(lambda _i: self._update_reasoning_hint())
+        self.reasoning_hint = QLabel()
+        self.reasoning_hint.setWordWrap(True)
+        self.reasoning_hint.setStyleSheet("color: gray;")
+        reasoning_row = QHBoxLayout()
+        reasoning_row.addWidget(self.reasoning_combo)
+        reasoning_row.addWidget(self.reasoning_hint, 1)
+        form.addRow("Reasoning:", reasoning_row)
         self.deploy_check = QCheckBox("Deploy after translation")
         self.deploy_check.setToolTip("Write the translation mod into the game after the run. You can also deploy "
                                      "any time with \"Deploy\" in the main window.")
@@ -304,9 +361,53 @@ class TranslateDialog(QDialog):
         self.notice.setText(problem or "")
         self.notice.setVisible(problem is not None)
         self._fill_batch_size()
+        self._fill_reasoning()
         self._update_estimate()
         if not self.is_running():
             self.start_btn.setEnabled(problem is None)
+
+    # ------------------------------------------------------------ reasoning
+    MODE_LABELS = {"default": "Model default", "off": "Off", "low": "Low", "medium": "Medium", "high": "High"}
+
+    def _fill_reasoning(self) -> None:
+        """Modes the provider's reasoning test proved (+ model default); preselect the stored one."""
+        combo = self.reasoning_combo
+        combo.blockSignals(True)
+        combo.clear()
+        provider = self.provider() if self.provider_info() is not None else None
+        try:
+            state = self.ws.reasoning_state(provider) if provider else None
+        except (WorkspaceError, KeyError, TypeError, ValueError):
+            state = None
+        modes = list(getattr(state, "modes", None) or ["default"])
+        for m in modes:
+            combo.addItem(self.MODE_LABELS.get(m, m), m)
+        current = getattr(state, "effective", "default") if state else "default"
+        combo.setCurrentIndex(max(0, combo.findData(current)))
+        self._reasoning_default = current
+        self._reasoning_untested = state is None or not getattr(state, "tested", None) or getattr(state, "stale", False)
+        combo.blockSignals(False)
+        self._update_reasoning_hint()
+
+    def _update_reasoning_hint(self) -> None:
+        mode = self.reasoning_mode()
+        if getattr(self, "_reasoning_untested", False) and self.reasoning_combo.count() <= 1:
+            text = "Run \"Test reasoning…\" in Settings > Providers to choose Off/Low/Medium/High."
+        elif mode is None:
+            text = "as set in Settings"
+        else:
+            text = "this run only (Settings: " + self.MODE_LABELS.get(self._reasoning_default, "?") + ")"
+        self.reasoning_hint.setText(text)
+
+    def reasoning_mode(self) -> str | None:
+        """Mode chosen for this run, None when it equals the provider's stored mode."""
+        mode = self.reasoning_combo.currentData()
+        return None if mode is None or mode == getattr(self, "_reasoning_default", "default") else mode
+
+    def set_reasoning_mode(self, mode: str) -> None:
+        index = self.reasoning_combo.findData(mode)
+        if index >= 0:
+            self.reasoning_combo.setCurrentIndex(index)
 
     # ------------------------------------------------------------ batches
     def _fill_batch_size(self) -> None:
@@ -411,7 +512,8 @@ class TranslateDialog(QDialog):
         self._update_estimate()
 
     def _update_model_filter_state(self) -> None:
-        active = bool(self.statuses() & {TRANSLATED, REVIEWED}) and self.model_list.count() > 0
+        active = (self.texts is None and bool(self.statuses() & {TRANSLATED, REVIEWED})
+                  and self.model_list.count() > 0)
         self.model_list.setEnabled(active)
         self.models_label.setEnabled(active)
         # only takes room when it applies (Translated/Reviewed checked and there are translations)
@@ -422,7 +524,7 @@ class TranslateDialog(QDialog):
         """What the Start button translates."""
         statuses = self.statuses()
         include_reviewed = REVIEWED in statuses
-        models = self.checked_models() if statuses & {TRANSLATED, REVIEWED} else None
+        models = self.checked_models() if statuses & {TRANSLATED, REVIEWED} and self.texts is None else None
         return Selection(statuses, models, self.packages, include_reviewed,
                          set(self.texts) if self.texts is not None else None)
 
@@ -516,6 +618,7 @@ class TranslateDialog(QDialog):
         max_tokens = self.token_budget.value() or None
         deploy = self.deploy_check.isChecked()
         batch_tokens = self.batch_tokens()
+        reasoning_mode = self.reasoning_mode() if provider == self.provider() else None
         try:
             plan_total = ws.batch_plan(selection, provider, batch_tokens)[1]
         except WorkspaceError:
@@ -529,7 +632,8 @@ class TranslateDialog(QDialog):
                                   getattr(st.usage, "reasoning_tokens", 0) or 0,
                                   max(plan_total, total), max_batches or 0))
             stats = ws.translate(provider, selection, max_batches=max_batches, batch_tokens=batch_tokens, log=log,
-                                 should_stop=should_stop, max_tokens=max_tokens, on_batch=on_batch)
+                                 should_stop=should_stop, max_tokens=max_tokens, on_batch=on_batch,
+                                 reasoning_mode=reasoning_mode)
             if should_stop():
                 return RunResult(stats, stopped=True, provider=provider)
             build = None

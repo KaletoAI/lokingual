@@ -167,3 +167,34 @@ def test_settings_keep_request_extra(qtbot, cfg):
     qtbot.addWidget(dlg)
     dlg.accept()
     assert Config(cfg.path)["providers"][name].get("request_extra") == {"thinking": {"type": "disabled"}}
+
+
+def test_translate_dialog_reasoning_override_and_selected_mode(qtbot, workspace, fake_llm, monkeypatch):
+    from lokingual.gui.translate_dialog import TranslateDialog
+    from lokingual.core.workspace import Workspace
+    name = workspace.cfg.provider_names()[0]
+    p = workspace.cfg["providers"][name]
+    p["reasoning"] = {"mode": "off", "model": workspace.cfg.provider(name)["model"], "off": {"reasoning_effort": "none"},
+                      "effort": {lv: {"reasoning_effort": lv} for lv in ("low", "medium", "high")}}
+    seen = {}
+    real = Workspace.translate
+    def spy(self, *a, **kw):
+        seen["mode"] = kw.get("reasoning_mode")
+        return real(self, *a, **kw)
+    monkeypatch.setattr(Workspace, "translate", spy)
+    texts = ["happy alpha", "I feel good about alpha."]
+    workspace.memory.review("happy alpha", "fröhlich"); workspace.memory.save()
+    d = TranslateDialog(workspace, None, texts=texts)
+    qtbot.addWidget(d)
+    d.set_provider(name) if hasattr(d, "set_provider") else None
+    assert [d.reasoning_combo.itemData(i) for i in range(d.reasoning_combo.count())] == ["default", "off", "low", "medium", "high"]
+    assert d.reasoning_combo.currentData() == "off" and d.reasoning_mode() is None
+    # selected mode: no status checkboxes, a summary and an opt-in for the reviewed one
+    assert all(not c.isVisible() for c in d.status_checks.values())
+    assert "2 selected strings" in d.selected_label.text()
+    assert not d.include_reviewed_check.isHidden()
+    d.set_reasoning_mode("high")
+    monkeypatch.setattr(d, "_confirm_missing_key", lambda *a: True, raising=False)
+    d.start()
+    qtbot.waitUntil(lambda: not d.is_running(), timeout=10000)
+    assert seen["mode"] == "high"
