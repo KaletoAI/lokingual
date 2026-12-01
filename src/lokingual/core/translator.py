@@ -15,7 +15,7 @@ from .rules import RuleIndex
 
 PROMPT = ("Translate texts from game mods ({audience}) into {language}. "
           "Input: one line per text, ID<TAB>text. Reply ONLY with the same lines as ID<TAB>translation, "
-          "no other words. Keep everything inside [] and {{}} and every \\n exactly. "
+          "no other words. Keep everything inside [] and {{}}, every \\n and every <br> exactly. "
           "Keep lowercase starts lowercase. A first line starting with # is context only "
           "(translations of [terms] used in the texts): use it for consistent wording, never output it.")
 CONTEXT_HEAD = "# Terms already translated (context only, do not output this line): "

@@ -172,7 +172,7 @@ class TranslationMemory:
                 e["attempt_model"], e["attempt_provider"] = model, provider or ""
             if dst is not None:
                 # the maker of this output: a later attempt without output must not take its credit
-                e["last_output"] = dst[:500]
+                e["last_output"] = dst[:8000]           # long enough to reuse a long letter text as suggestion
                 e["last_output_model"], e["last_output_provider"] = model or "", provider or ""
         has_good = old_status in DONE and bool(e.get("dst"))
         if status not in DONE and has_good:

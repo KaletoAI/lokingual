@@ -124,3 +124,20 @@ def test_memory_merges_concurrent_save(tmp_path):
     a.review("Bye", "Tschüss"); a.save()                   # GUI saves later with an older snapshot
     c = TranslationMemory(p, "de")
     assert c.translation("Hello") == "Hallo" and c.translation("Bye") == "Tschüss"
+
+
+def test_literal_and_real_line_breaks_survive(tmp_path):
+    # RimWorld text with an escaped line break (backslash-n) AND a real one – both must come back
+    src = "First line.\\n\nSecond line."
+    assert masking.to_line(src) == "First line.\\n<br>Second line."
+    mem = TranslationMemory(str(tmp_path / "m.json"), "de")
+    b = make_batches([src], 1000)[0]
+    ok, ref, bad = apply_response(b, f"{b.items[0][0]}\tErste Zeile.\\n<br>Zweite Zeile.", mem, "m")
+    assert (ok, ref, bad) == (1, 0, 0)
+    assert mem.translation(src) == "Erste Zeile.\\n\nZweite Zeile."
+
+
+def test_long_last_output_kept(tmp_path):
+    mem = TranslationMemory(str(tmp_path / "m.json"), "de")
+    mem.set("x " * 600, "y " * 600, "failed", "m")
+    assert len(mem.get("x " * 600)["last_output"]) == 1200

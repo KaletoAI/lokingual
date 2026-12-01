@@ -77,9 +77,16 @@ def placeholders_ok(source: str, translation: str) -> bool:
     return True
 
 
+# A real line break is sent as <br> – NOT as \n, because RimWorld texts also contain a literal
+# backslash-n (an escaped line break) that must come back unchanged.
+LINE_BREAK = "<br>"
+_BR = re.compile(r"<br\s*/?>", re.IGNORECASE)
+
+
 def to_line(text: str) -> str:
-    return text.replace("\r", "").replace("\n", "\\n").replace("\t", " ")
+    return text.replace("\r", "").replace("\n", LINE_BREAK).replace("\t", " ")
 
 
 def from_line(line: str, original: str) -> str:
-    return line.replace("\\n", "\n") if "\n" in original else line
+    """Undo to_line: <br> back to real line breaks (only if the original had any)."""
+    return _BR.sub("\n", line) if "\n" in original else line
