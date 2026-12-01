@@ -242,12 +242,9 @@ class RimWorldPlugin(GamePlugin):
         if not folder:
             raise ValueError(f"RimWorld has no language folder for '{lang}'")
         target = os.path.join(install.path, "Mods", self.target_dir_name(settings))
-        lang_dir = os.path.join(target, "Languages", folder)
-        backup = ""
-        if os.path.isdir(lang_dir):
-            backup = os.path.join(backup_dir, time.strftime("%Y%m%d-%H%M%S"))
-            shutil.copytree(lang_dir, backup)
-            shutil.rmtree(lang_dir)
+        final_dir = os.path.join(target, "Languages", folder)
+        lang_dir = final_dir + ".building"          # written here first, swapped in at the end
+        shutil.rmtree(lang_dir, ignore_errors=True)
         os.makedirs(lang_dir)
         keyed_seen, def_seen, summary, total = set(), set(), [], 0
         for mod_id, mod_units in units.items():
@@ -294,14 +291,22 @@ class RimWorldPlugin(GamePlugin):
             if n:
                 summary.append((mod.name, n))
                 total += n
-        self._write_about(target, lang, folder, [mods[m] for m in units if any(s == mods[m].name for s, _ in summary)], summary)
         errors = []
         for dp, _, fn in os.walk(lang_dir):
             for f in fn:
                 try:
                     ET.parse(os.path.join(dp, f))
                 except ET.ParseError as e:
-                    errors.append(f"{os.path.join(dp, f)}: {e}")
+                    errors.append(f"{os.path.join(dp, f).replace(lang_dir, final_dir)}: {e}")
+        if errors:                                   # keep the working translation, leave the broken build aside
+            return BuildResult(target, total, summary, "", errors + [f"Build kept in {lang_dir}; old version untouched."])
+        backup = ""
+        if os.path.isdir(final_dir):
+            backup = os.path.join(backup_dir, time.strftime("%Y%m%d-%H%M%S"))
+            os.makedirs(backup_dir, exist_ok=True)
+            shutil.move(final_dir, backup)
+        os.replace(lang_dir, final_dir)
+        self._write_about(target, lang, folder, [mods[m] for m in units if any(s == mods[m].name for s, _ in summary)], summary)
         return BuildResult(target, total, summary, backup, errors)
 
     @staticmethod

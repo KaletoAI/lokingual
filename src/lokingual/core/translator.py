@@ -36,6 +36,7 @@ class RunStats:
     batches: int = 0
     usage: Usage = field(default_factory=Usage)
     by_model: dict = field(default_factory=dict)
+    budget_reached: bool = False
 
 
 def make_batches(texts: list[str], token_budget: int) -> list[Batch]:
@@ -91,9 +92,14 @@ def apply_response(batch: Batch, response: str, memory: TranslationMemory, model
 def translate(units, memory: TranslationMemory, provider: OpenAICompatible, models: list[str], *,
               language: str, audience: str = "adult game", token_budget: int = 2000,
               max_batches: int | None = None, log: Callable[[str], None] = print,
-              should_stop: Callable[[], bool] = lambda: False) -> RunStats:
+              should_stop: Callable[[], bool] = lambda: False, max_tokens: int | None = None,
+              on_batch: Callable[[RunStats, int, int, str], None] | None = None) -> RunStats:
     """Translate all pending texts. Each model in ``models`` gets the texts the
-    previous ones refused (fallback chain)."""
+    previous ones refused (fallback chain).
+
+    ``max_tokens`` stops the run once prompt+completion tokens reach the limit
+    (budget). ``on_batch(stats, batch_no, batch_count, model)`` is called after
+    every batch for progress displays."""
     system = PROMPT.format(language=language, audience=audience)
     stats = RunStats()
     units = list(units)
@@ -108,6 +114,11 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
         for n, b in enumerate(batches, 1):
             if should_stop():
                 log("stopped")
+                memory.save()
+                return stats
+            if max_tokens and stats.usage.prompt_tokens + stats.usage.completion_tokens >= max_tokens:
+                log(f"token budget of {max_tokens} reached – stopped")
+                stats.budget_reached = True
                 memory.save()
                 return stats
             try:
@@ -129,6 +140,8 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
             m[1] += usage.completion_tokens
             log(f"  batch {n}/{len(batches)}: {ok} ok, {ref} refused, {bad} failed "
                 f"(tokens {usage.prompt_tokens}+{usage.completion_tokens})")
+            if on_batch:
+                on_batch(stats, n, len(batches), model)
         if max_batches is not None and stats.batches >= max_batches:
             break
     return stats

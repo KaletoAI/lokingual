@@ -22,19 +22,53 @@ class TranslationMemory:
         self.path, self.lang = path, lang
         self.entries: dict[str, dict] = {}
         self.units: dict[str, str] = {}
+        self._mtime: tuple[int, int] | None = None
         if os.path.exists(path):
-            with open(path, encoding="utf-8") as f:
-                data = json.load(f)
-            self.entries, self.units = data.get("entries", {}), data.get("units", {})
+            self.entries, self.units = self._read()
+
+    def _read(self) -> tuple[dict, dict]:
+        with open(self.path, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or not isinstance(data.get("entries", {}), dict) \
+                or not isinstance(data.get("units", {}), dict):
+            raise ValueError(f"{self.path} is not a translation memory file")
+        self._mtime = self._stamp()
+        return data.get("entries", {}), data.get("units", {})
+
+    def _stamp(self) -> tuple[int, int]:
+        st = os.stat(self.path)
+        return st.st_mtime_ns, st.st_size
+
+    def _merge_from_disk(self) -> None:
+        """Another process (CLI, second GUI) may have saved meanwhile: take its
+        newer entries instead of overwriting them. The newest change wins, except
+        that a machine result never replaces a human-reviewed entry."""
+        if not os.path.exists(self.path) or self._stamp() == self._mtime:
+            return
+        disk_entries, disk_units = self._read()
+        for h, theirs in disk_entries.items():
+            mine = self.entries.get(h)
+            if mine is None:
+                self.entries[h] = theirs
+                continue
+            if theirs.get("ts", 0) <= mine.get("ts", 0):
+                continue                                  # my change is newer (e.g. a reset or review)
+            if mine.get("status") == REVIEWED and theirs.get("status") != REVIEWED:
+                continue                                  # human work beats a later machine result
+            self.entries[h] = theirs
+        for uid, h in disk_units.items():
+            self.units.setdefault(uid, h)
 
     # ------------------------------------------------------------ storage
     def save(self) -> None:
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        self._merge_from_disk()
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"version": 1, "lang": self.lang, "entries": self.entries, "units": self.units},
                       f, ensure_ascii=False, indent=0)
         os.replace(tmp, self.path)
+        self._mtime = self._stamp()
 
     # ------------------------------------------------------------- access
     def get(self, source: str) -> dict | None:
@@ -61,7 +95,24 @@ class TranslationMemory:
             e["dst"] = dst
         elif dst is not None:
             e["last_output"] = dst[:500]
-        e.update(status=status, model=model or e.get("model", ""), ts=int(time.time()))
+        e.update(status=status, model=model or e.get("model", ""), ts=time.time())
+
+    def review(self, source: str, dst: str) -> None:
+        """Human-approved translation; never overwritten automatically."""
+        h = text_hash(source)
+        e = self.entries.setdefault(h, {"src": source})
+        e.update(dst=dst, status=REVIEWED, model="human", ts=time.time())
+
+    def reset(self, source: str) -> None:
+        """Back to open (e.g. a bad translation); keeps the old text as suggestion."""
+        h = text_hash(source)
+        e = self.entries.get(h)
+        if not e:
+            return
+        if e.get("dst"):
+            e["suggestion"] = e.pop("dst")
+        e.pop("refused_by", None)
+        e.update(status=OPEN, ts=time.time())
 
     # ----------------------------------------------------------- sync/scan
     def sync(self, units: Iterable[TextUnit]) -> int:

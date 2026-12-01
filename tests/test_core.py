@@ -94,3 +94,33 @@ def test_missing_line_and_broken_placeholder(tmp_path):
     b = make_batches(["Hi {0}", "Bye"], 1000)[0]
     ok, ref, bad = apply_response(b, "0\tHallo", mem, "m")       # placeholder lost, 2nd missing
     assert (ok, ref, bad) == (0, 0, 2)
+
+
+def test_budget_and_progress(tmp_path):
+    mem = TranslationMemory(str(tmp_path / "m.json"), "de")
+    units = _units(*[f"text number {i}" for i in range(6)])
+    prov = FakeProvider({"m": lambda p: "\n".join(l.split("\t")[0] + "\tTEXT" for l in p.splitlines())})
+    seen = []
+    st = translate(units, mem, prov, ["m"], language="German", token_budget=10, max_tokens=40,
+                   log=lambda *_: None, on_batch=lambda s, n, t, m: seen.append((n, t)))
+    assert st.budget_reached and st.batches == 2 and seen[0][0] == 1
+
+
+def test_review_and_reset(tmp_path):
+    mem = TranslationMemory(str(tmp_path / "m.json"), "de")
+    mem.set("Hi", "Hallo", TRANSLATED)
+    mem.reset("Hi")
+    assert mem.status("Hi") == "open" and mem.get("Hi")["suggestion"] == "Hallo"
+    mem.review("Hi", "Servus")
+    assert mem.status("Hi") == REVIEWED and mem.translation("Hi") == "Servus"
+
+
+def test_memory_merges_concurrent_save(tmp_path):
+    p = str(tmp_path / "m.json")
+    a = TranslationMemory(p, "de"); a.save()
+    b = TranslationMemory(p, "de")
+    import time as _t; _t.sleep(0.01)
+    b.set("Hello", "Hallo", TRANSLATED); b.save()          # e.g. the CLI
+    a.review("Bye", "Tschüss"); a.save()                   # GUI saves later with an older snapshot
+    c = TranslationMemory(p, "de")
+    assert c.translation("Hello") == "Hallo" and c.translation("Bye") == "Tschüss"

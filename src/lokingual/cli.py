@@ -8,52 +8,10 @@ import os
 import sys
 
 from .core import secrets
-from .core.config import Config, data_dir
-from .core.llm import AuthError, BadRequest, OpenAICompatible
-from .core.memory import TranslationMemory
-from .core.translator import estimate_tokens, translate
-from .core.units import ModInfo, TextUnit
+from .core.config import Config
+from .core.llm import AuthError, BadRequest
+from .core.workspace import Workspace, WorkspaceError
 from .plugins import load_plugins
-
-LANG_NAMES = {"de": "German", "fr": "French", "es": "Spanish", "it": "Italian", "pl": "Polish", "ru": "Russian",
-              "pt-br": "Brazilian Portuguese", "ja": "Japanese", "ko": "Korean", "zh": "Simplified Chinese",
-              "nl": "Dutch", "cs": "Czech", "tr": "Turkish", "uk": "Ukrainian", "sv": "Swedish"}
-
-
-class Workspace:
-    """Everything one game needs: plugin, install, scan results, memory."""
-
-    def __init__(self, cfg: Config, game: str):
-        plugins = load_plugins()
-        if game not in plugins:
-            sys.exit(f"Unknown game '{game}'. Available: {', '.join(plugins)}")
-        self.cfg, self.plugin = cfg, plugins[game]
-        self.settings = dict(cfg.game(game))
-        installs = self.plugin.detect(self.settings)
-        if not installs:
-            sys.exit(f"{self.plugin.name} not found. Set a path: lokingual set-path {game} /path/to/game")
-        self.install = installs[0]
-        self.lang = cfg["target_language"]
-        self.dir = os.path.join(data_dir(), game)
-        self.scan_path = os.path.join(self.dir, "scan.json")
-        self.memory = TranslationMemory(os.path.join(self.dir, f"memory-{self.lang}.json"), self.lang)
-
-    def load_scan(self) -> tuple[dict[str, ModInfo], dict[str, list[TextUnit]]]:
-        if not os.path.exists(self.scan_path):
-            sys.exit("No scan yet – run: lokingual scan " + self.plugin.id)
-        data = json.load(open(self.scan_path, encoding="utf-8"))
-        mods = {m["mod_id"]: ModInfo(**m) for m in data["mods"]}
-        units = {k: [TextUnit.from_dict(u) for u in v] for k, v in data["units"].items()}
-        return mods, units
-
-    def select(self, units: dict[str, list[TextUnit]], mods: dict[str, ModInfo], wanted: str | None):
-        if not wanted:
-            return units
-        names = {w.strip().lower() for w in wanted.split(",")}
-        sel = {k: v for k, v in units.items() if k.lower() in names or mods[k].name.lower() in names}
-        if not sel:
-            sys.exit(f"No mod matches: {wanted}")
-        return sel
 
 
 def cmd_games(cfg, a):
@@ -71,77 +29,43 @@ def cmd_set_path(cfg, a):
 
 def cmd_scan(cfg, a):
     ws = Workspace(cfg, a.game)
-    settings = dict(ws.settings, only_active=a.only_active)
-    mods = ws.plugin.list_mods(ws.install, settings)
-    units = {}
-    for m in mods:
-        u = ws.plugin.extract(ws.install, m)
-        if u:
-            units[m.mod_id] = u
-    os.makedirs(ws.dir, exist_ok=True)
-    with open(ws.scan_path, "w", encoding="utf-8") as f:
-        json.dump({"install": ws.install.path, "version": ws.install.version,
-                   "mods": [vars(m) for m in mods if m.mod_id in units],
-                   "units": {k: [x.to_dict() for x in v] for k, v in units.items()}}, f, ensure_ascii=False)
-    stale = ws.memory.sync(u for v in units.values() for u in v)
-    ws.memory.save()
-    print(f"{ws.plugin.name} {ws.install.version}: {len(units)} packages with text, {stale} changed strings marked stale.")
-    cmd_status(cfg, a)
+    stale = ws.scan(only_active=a.only_active)
+    mods, _ = ws.load_scan()
+    print(f"{ws.plugin.name} {ws.install.version}: {len(mods)} packages with text, "
+          f"{stale} changed strings marked stale.")
+    cmd_status(cfg, a, ws)
 
 
-def cmd_status(cfg, a):
-    ws = Workspace(cfg, a.game)
-    mods, units = ws.load_scan()
-    rows, all_open = [], {}
-    for mid, us in units.items():
-        c = ws.memory.counts(us)
-        todo = ws.memory.pending(us, model="")
-        tok = sum(estimate_tokens(t) for t in todo)
-        for t in todo:
-            all_open[t] = 1
-        rows.append((len(todo), c, mods[mid].name, tok))
+def cmd_status(cfg, a, ws=None):
+    ws = ws or Workspace(cfg, a.game)
+    rows = sorted(ws.status(), key=lambda r: r.todo)
     print(f"\n{'todo':>6} {'done':>6} {'refused':>7} {'stale':>6} {'~tokens':>8}  package")
-    for todo, c, name, tok in sorted(rows, key=lambda r: r[0]):
-        print(f"{todo:6} {c['translated'] + c['reviewed']:6} {c['refused']:7} {c['stale']:6} {tok:8}  {name}")
-    t = sum(estimate_tokens(x) for x in all_open)
-    print(f"\nTotal to translate (unique): {len(all_open)} strings, ~{t} input tokens + ~{int(t * 1.3)} output tokens.")
-
-
-def _provider(cfg, name):
-    name = name or cfg.get("default_provider")
-    p = cfg["providers"].get(name)
-    if not p:
-        sys.exit(f"Unknown provider '{name}'. Add one: lokingual provider add NAME URL")
-    return name, OpenAICompatible(p["url"], secrets.get_key(name))
+    for r in rows:
+        print(f"{r.todo:6} {r.done:6} {r.refused:7} {r.stale:6} {r.tokens:8}  {r.name}")
+    n, t = ws.total_todo()
+    print(f"\nTotal to translate (unique): {n} strings, ~{t} input tokens + ~{int(t * 1.3)} output tokens.")
 
 
 def cmd_translate(cfg, a):
     ws = Workspace(cfg, a.game)
-    mods, units = ws.load_scan()
-    sel = ws.select(units, mods, a.mods)
-    name, prov = _provider(cfg, a.provider)
-    models = [a.model] + [m for m in (a.fallback or "").split(",") if m]
-    flat = [u for v in sel.values() for u in v]
+    models = [a.model] + (a.fallback or "").split(",")
     try:
-        st = translate(flat, ws.memory, prov, models, language=LANG_NAMES.get(ws.lang, ws.lang),
-                       token_budget=a.tokens or cfg["batch_tokens"], max_batches=a.max)
+        st = ws.translate(models, a.provider, a.mods, max_batches=a.max, batch_tokens=a.tokens)
     except AuthError as e:
-        sys.exit(f"{e}\nSet the key: lokingual key set {name}")
+        raise WorkspaceError(f"{e}\nSet the key: lokingual key set {a.provider or cfg.get('default_provider')}")
     except BadRequest as e:
-        sys.exit(str(e))
+        raise WorkspaceError(str(e))
     print(f"Done: {st.ok} translated, {st.refused} refused, {st.failed} failed in {st.batches} batches; "
           f"tokens {st.usage.prompt_tokens}+{st.usage.completion_tokens}.")
-    if st.refused and len(models) == 1:
+    if st.refused and not a.fallback:
         print("Refused strings stay open. Add a fallback model: --fallback OTHER_MODEL")
     if a.build:
-        cmd_build(cfg, a)
+        cmd_build(cfg, a, ws)
 
 
-def cmd_build(cfg, a):
-    ws = Workspace(cfg, a.game)
-    mods, units = ws.load_scan()
-    res = ws.plugin.build(ws.install, units, mods, ws.memory, ws.lang, ws.settings,
-                          os.path.join(ws.dir, "backups"))
+def cmd_build(cfg, a, ws=None):
+    ws = ws or Workspace(cfg, a.game)
+    res = ws.build()
     print(f"Wrote {res.entries} entries for {len(res.mods)} packages to {res.output_path}")
     if res.backup_path:
         print(f"Previous version backed up to {res.backup_path}")
@@ -166,7 +90,7 @@ def cmd_key(cfg, a):
     if a.action == "set":
         key = getpass.getpass(f"API key for {a.provider} (input hidden): ").strip()
         if not key:
-            sys.exit("empty key – nothing saved")
+            raise WorkspaceError("Empty key – nothing saved.")
         secrets.set_key(a.provider, key)
         print(f"Saved in the system keyring ({secrets.backend_name()}).")
     else:
@@ -176,15 +100,15 @@ def cmd_key(cfg, a):
 
 def cmd_import_legacy(cfg, a):
     ws = Workspace(cfg, a.game)
-    pairs = json.load(open(a.file, encoding="utf-8"))
+    with open(a.file, encoding="utf-8") as f:
+        pairs = json.load(f)
     n = ws.memory.import_pairs(pairs)
     ws.memory.save()
     print(f"Imported {n} translations.")
 
 
-def main(argv=None):
-    cfg = Config()
-    p = argparse.ArgumentParser(prog="lokingual", description="Translate game mods with LLMs.")
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="lokingual", description="Translate games and game mods with LLMs.")
     s = p.add_subparsers(dest="cmd", required=True)
     s.add_parser("games", help="list plugins and detected installations")
     x = s.add_parser("set-path", help="set the game folder manually")
@@ -211,12 +135,21 @@ def main(argv=None):
     x.add_argument("action", choices=["set", "delete"]); x.add_argument("provider")
     x = s.add_parser("import-legacy", help="import an en->target JSON dictionary")
     x.add_argument("game"); x.add_argument("file")
+    return p
+
+
+def main(argv=None):
+    cfg = Config()
+    p = build_parser()
     a = p.parse_args(argv)
     if a.cmd == "provider" and a.action == "add" and not (a.name and a.url):
         p.error("provider add NAME URL")
-    {"games": cmd_games, "set-path": cmd_set_path, "scan": cmd_scan, "status": cmd_status,
-     "translate": cmd_translate, "build": cmd_build, "provider": cmd_provider, "key": cmd_key,
-     "import-legacy": cmd_import_legacy}[a.cmd](cfg, a)
+    try:
+        {"games": cmd_games, "set-path": cmd_set_path, "scan": cmd_scan, "status": cmd_status,
+         "translate": cmd_translate, "build": cmd_build, "provider": cmd_provider, "key": cmd_key,
+         "import-legacy": cmd_import_legacy}[a.cmd](cfg, a)
+    except WorkspaceError as e:
+        sys.exit(str(e))
 
 
 if __name__ == "__main__":

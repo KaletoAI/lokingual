@@ -19,7 +19,7 @@
 | `failed` | broken output (placeholders lost, wrong format); retried |
 | `stale` | source text changed since translation; the old translation is kept as a suggestion |
 
-## M1 – Core and CLI (current)
+## M1 – Core and CLI (done)
 
 - [x] Package layout, `pyproject`, MIT license
 - [x] Core: string units with source hashes, translation memory with status, stale detection
@@ -30,12 +30,16 @@
 - [x] CLI: `games`, `scan`, `status`, `translate`, `build`, `key`, `import-legacy`
 - [x] Tests
 
-## M2 – GUI (PySide6)
+## M2 – GUI (PySide6) (done, needs real-world testing)
 
-- [ ] Main window: game → mods list with progress and cost estimate
-- [ ] Translate run with live log, cancel, budget limit
-- [ ] Review view: source / translation side by side, edit, mark reviewed, filter by status
-- [ ] Settings: providers, models, fallback chain, keys (keyring)
+- [x] Main window: game → package list with progress, unique-string totals and cost estimate
+- [x] Translate dialog: provider, primary model + fallback chain, live log, progress, stop, token budget, deploy option
+- [x] Review window: filter by status/package/text, edit, save as reviewed, reset to open, suggestions, placeholder check, unsaved-edit protection
+- [x] Settings: providers, models, price, keys in the keyring, game folders, target language, batch size
+- [x] Long tasks in worker threads; closing waits safely; build swaps in atomically
+- [x] Translation memory merges concurrent saves (CLI + GUI)
+- [ ] Test with the real LLM endpoint and a large mod list
+- [ ] Manual copy/paste mode (export/import batches) for web UIs
 
 ## M3 – Quality
 

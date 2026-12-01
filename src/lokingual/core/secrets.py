@@ -11,6 +11,10 @@ import re
 SERVICE = "lokingual"
 
 
+class SecretsError(Exception):
+    """The system keyring is not available or refused the operation."""
+
+
 def _env_name(provider: str) -> str:
     return "LOKINGUAL_KEY_" + re.sub(r"[^A-Z0-9]", "_", provider.upper())
 
@@ -27,16 +31,22 @@ def get_key(provider: str) -> str:
 
 
 def set_key(provider: str, key: str) -> None:
-    import keyring
-    keyring.set_password(SERVICE, provider, key)
+    try:
+        import keyring
+        keyring.set_password(SERVICE, provider, key)
+    except Exception as e:
+        raise SecretsError(f"Could not store the key in the system keyring ({backend_name()}): {e}. "
+                           f"Alternative: set the environment variable {_env_name(provider)}.") from None
 
 
 def delete_key(provider: str) -> None:
-    import keyring
     try:
+        import keyring
         keyring.delete_password(SERVICE, provider)
-    except keyring.errors.PasswordDeleteError:
-        pass
+    except Exception as e:
+        if type(e).__name__ == "PasswordDeleteError":     # nothing stored – fine
+            return
+        raise SecretsError(f"Could not remove the key from the system keyring: {e}") from None
 
 
 def backend_name() -> str:
