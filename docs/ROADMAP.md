@@ -81,6 +81,10 @@
   (same style, font size and layout); review side by side before deploying. Notes: needs a per-game
   way to ship replaced images (RimWorld has no per-language textures – a translation mod overriding
   the texture path affects all languages); keep originals, show cost per image beforehand.
+  Proof of concept (2026-12-02): the user's hub translated a screenshot in place with
+  qwen-image-3-0-pro (text2img with a reference image, ~$0.18 per image, result OK). To do: hub
+  image API endpoint, cost per image in estimates, try enable_thinking=false, prompt with the
+  already translated strings so wording matches the rest of the translation.
 
 - Engine plugins for games without mods: Ren'Py, RPG Maker MV/MZ, Unity (I2 Localization, XUnity.AutoTranslator text files)
 - More game plugins (e.g. Kenshi)
