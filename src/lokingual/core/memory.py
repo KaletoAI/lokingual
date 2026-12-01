@@ -121,6 +121,8 @@ class TranslationMemory:
         the number of stale strings found."""
         stale = 0
         for u in units:
+            if not u.translatable:
+                continue
             h, prev = u.hash, self.units.get(u.uid)
             if prev and prev != h and h not in self.entries:
                 old = self.entries.get(prev, {})
@@ -131,10 +133,11 @@ class TranslationMemory:
         return stale
 
     def pending(self, units: Iterable[TextUnit], model: str) -> list[str]:
-        """Unique source texts that still need a translation by ``model``."""
+        """Unique source texts that still need a translation by ``model``.
+        Units marked ``translatable=False`` are never pending."""
         out, seen = [], set()
         for u in units:
-            if u.source in seen:
+            if not u.translatable or u.source in seen:
                 continue
             seen.add(u.source)
             e = self.get(u.source)
@@ -148,7 +151,7 @@ class TranslationMemory:
         c = {s: 0 for s in STATUSES}
         seen = set()
         for u in units:
-            if u.source in seen:
+            if not u.translatable or u.source in seen:
                 continue
             seen.add(u.source)
             c[self.status(u.source)] += 1

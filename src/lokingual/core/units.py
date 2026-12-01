@@ -2,7 +2,41 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass, field, asdict
+import re
+from dataclasses import dataclass, field, fields, asdict
+
+_TAG = re.compile(r"\[[^\[\]\s]*\]")              # [INITIATOR_nameDef], [exclaim_low]
+_PLACEHOLDER = re.compile(r"\{[^{}\s]*\}")          # {0}, {PAWN_nameDef} (not {X ? he : she})
+_LETTER = re.compile(r"[^\W\d_]")
+_IDENT = re.compile(
+    r"^@[^@]+@$"                                   # runtime marker @ACI_INBRED_LABEL@
+    r"|[^\W_]_[^\W_]"                              # snake_case / Some_Identifier_(Positive)
+    r"|(?<!\w)(?!(?:Mrs?|Ms|Dr|St|Jr|Sr)\.)\w{2,}\.\w{2,}"  # dotted name: Namespace.Class (not Mr.Smith)
+    r"|[A-Za-z]Def(?:$|[A-Z_.])"              # defName-like: ThingDef, PawnKindDefOf
+)
+
+
+def is_translatable(text: str, rule: bool = False) -> bool:
+    """False for strings that are not natural language: placeholder/tag-only
+    strings, numbers, booleans and identifiers (snake_case, @MARKER@, defNames).
+    Single real words ("Nun", "OK", "FishnetA") count as text.
+
+    ``rule=True`` is for the text of a grammar rule item (after ``key->``): there
+    "True"/"False" are ordinary words (e.g. ``adj->True``), not XML booleans."""
+    t = (text or "").strip()
+    if not t or (not rule and t.lower() in ("true", "false")):
+        return False
+    rest = t
+    while True:                                    # remove tags/placeholders (also when adjacent)
+        nxt = _PLACEHOLDER.sub(" ", _TAG.sub(" ", rest))
+        if nxt == rest:
+            break
+        rest = nxt
+    if not _LETTER.search(rest):
+        return False
+    if not any(c.isspace() for c in t) and _IDENT.search(rest.strip()):
+        return False
+    return True
 
 
 def text_hash(text: str) -> str:
@@ -23,6 +57,7 @@ class TextUnit:
     prefix: str = ""
     context: str = ""              # label / description / dialogue / rule ...
     extra: dict = field(default_factory=dict)
+    translatable: bool = True      # False: kept only so the build can write complete lists
 
     @property
     def uid(self) -> str:
@@ -37,7 +72,8 @@ class TextUnit:
 
     @classmethod
     def from_dict(cls, d: dict) -> "TextUnit":
-        return cls(**d)
+        known = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in d.items() if k in known})
 
 
 @dataclass

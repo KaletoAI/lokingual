@@ -1,7 +1,7 @@
 """Dialog that runs a translation (and optionally a deploy) for selected packages."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from PySide6.QtCore import Signal
 from PySide6.QtGui import QCloseEvent
@@ -11,10 +11,10 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFormLayout, QGrou
 
 from ..core import secrets
 from ..core.workspace import Workspace, WorkspaceError
-from .util import estimate_cost, format_cost
+from .model_picker import SearchableCombo, chat_models, fetch_models, info_price
+from .util import OUTPUT_FACTOR, estimate_cost, format_cost, format_price, model_price
 from .workers import Job
 
-OUTPUT_FACTOR = 1.3
 NO_PROVIDER_TEXT = "No LLM provider configured – open Settings to add one."
 
 
@@ -29,6 +29,7 @@ class Progress:
     batch_no: int
     batch_count: int
     model: str
+    by_model: dict = field(default_factory=dict)   # model -> (prompt_tokens, completion_tokens)
 
 
 @dataclass
@@ -46,6 +47,10 @@ class TranslateDialog(QDialog):
         self.ws, self.packages = workspace, packages or None
         self.cfg = workspace.cfg
         self.job: Job | None = None
+        self._fetch_job: Job | None = None         # model list download (independent of the run)
+        self._fetch_provider = ""
+        self._loaded_prices: dict[str, dict] = {}  # model -> price, from a model list loaded in this dialog
+        self._todo: tuple[int, int] | None = None  # (strings, input tokens) still to translate
         self.last_result: RunResult | None = None
         self.setWindowTitle("Translate")
         self.resize(640, 640)
@@ -82,17 +87,28 @@ class TranslateDialog(QDialog):
         self.provider_combo = QComboBox()
         self.provider_combo.currentTextChanged.connect(self._on_provider_changed)
         form.addRow("Provider:", self.provider_combo)
-        self.model_combo = QComboBox(editable=True)
-        form.addRow("Primary model:", self.model_combo)
+        self.model_combo = SearchableCombo()
+        self.model_combo.lineEdit().setPlaceholderText("Type to search or enter a model name")
+        self.model_combo.currentTextChanged.connect(lambda _t: self._show_header())
+        self.load_models_btn = QPushButton("Load from server", clicked=self.load_models)
+        self.load_models_btn.setToolTip("No models are stored for this provider – fetch the list from the server")
+        primary_row = QHBoxLayout()
+        primary_row.addWidget(self.model_combo, 1)
+        primary_row.addWidget(self.load_models_btn)
+        form.addRow("Primary model:", primary_row)
         self.fallback_list = QListWidget()
         self.fallback_list.setMaximumHeight(90)
-        self.fallback_combo = QComboBox(editable=True)
-        self.add_btn = QPushButton("Add", clicked=self._add_fallback)
+        self.fallback_combo = SearchableCombo()
+        self.fallback_combo.lineEdit().setPlaceholderText("Search a fallback model")
+        self.fallback_combo.entered.connect(self._add_fallback)
+        self.fallback_combo.picked.connect(self._add_fallback)
+        self.add_btn = QPushButton("Add", clicked=lambda: self._add_fallback())
         self.remove_btn = QPushButton("Remove", clicked=self._remove_fallback)
         self.up_btn = QPushButton("Up", clicked=lambda: self._move_fallback(-1))
         self.down_btn = QPushButton("Down", clicked=lambda: self._move_fallback(1))
         row = QHBoxLayout()
-        for w in (self.fallback_combo, self.add_btn, self.remove_btn, self.up_btn, self.down_btn):
+        row.addWidget(self.fallback_combo, 1)
+        for w in (self.add_btn, self.remove_btn, self.up_btn, self.down_btn):
             row.addWidget(w)
         col = QVBoxLayout()
         col.addWidget(QLabel("Used in order for strings the primary model refused."))
@@ -158,27 +174,92 @@ class TranslateDialog(QDialog):
     def _provider_models(self, name: str) -> list[str]:
         return list(self.cfg.get("providers", {}).get(name, {}).get("models", []))
 
+    def _provider(self) -> dict:
+        p = self.cfg.get("providers", {}).get(self.provider_combo.currentText(), {})
+        return p if isinstance(p, dict) else {}
+
+    def price(self, model: str) -> dict | None:
+        """{"in", "out"} USD per 1M tokens of `model` for the current provider (None = unknown)."""
+        return model_price(self._provider(), model) or self._loaded_prices.get(model)
+
+    def _price_labels(self, models: list[str]) -> dict[str, str]:
+        return {m: format_price(self.price(m)) for m in models}
+
     def _on_provider_changed(self, name: str) -> None:
+        self._loaded_prices = {}
         models = self._provider_models(name)
-        for combo in (self.model_combo, self.fallback_combo):
-            combo.clear()
-            combo.addItems(models)
+        labels = self._price_labels(models)
+        self.model_combo.set_models(models, models[0] if models else "", labels)
+        self.fallback_combo.set_models(models, "", labels)
         self.fallback_list.clear()
+        self.load_models_btn.setVisible(bool(name) and not models)
         self._update_estimate()
 
-    def _price_per_1k(self) -> float | None:
-        p = self.cfg.get("providers", {}).get(self.provider_combo.currentText(), {})
-        price = p.get("price_per_1k")
-        return float(price) if isinstance(price, (int, float)) else None
+    # ------------------------------------------------- models from server
+    def load_models(self) -> None:
+        """Fetch the provider's model list in the background (for providers without stored models)."""
+        provider = self.provider_combo.currentText()
+        url = self.cfg.get("providers", {}).get(provider, {}).get("url", "")
+        if self._fetch_job is not None or not url:
+            return
+        try:
+            key = secrets.get_key(provider)
+        except Exception:                           # keyring unavailable: local servers need no key
+            key = ""
+        self._fetch_provider = provider
+        self.load_models_btn.setEnabled(False)
+        self.load_models_btn.setText("Loading…")
+        self._fetch_job = fetch_models(url, key, self._on_models_loaded, self._on_models_failed,
+                                       self._on_fetch_finished)
 
-    def _cost(self, input_tokens: int) -> str:
-        return format_cost(estimate_cost(input_tokens, self._price_per_1k()))
+    def _on_models_loaded(self, infos: object) -> None:
+        infos = chat_models(infos)
+        if self.provider_combo.currentText() != self._fetch_provider:
+            return
+        self._loaded_prices = {i.id: p for i in infos if (p := info_price(i)) is not None}
+        models = [i.id for i in infos]
+        labels = self._price_labels(models)
+        self.model_combo.set_models(models, None, labels)
+        self.fallback_combo.set_models(models, None, labels)
+        self._show_header()
+        if not models:
+            QMessageBox.information(self, "Load models",
+                                    "The server returned no models. You can still type a model name.")
+            return
+        self.model_combo.setFocus()
+
+    def _on_models_failed(self, message: str) -> None:
+        QMessageBox.warning(self, "Load models", f"Could not load the model list.\n\n{message}")
+
+    def _on_fetch_finished(self) -> None:
+        self._fetch_job = None
+        self.load_models_btn.setText("Load from server")
+        self.load_models_btn.setEnabled(not self.is_running())
+
+    def estimate(self, input_tokens: int) -> float | None:
+        """Estimated USD cost with the primary model: input + (input × OUTPUT_FACTOR) output tokens."""
+        primary = self.model_combo.currentText().strip()
+        return estimate_cost(input_tokens, int(input_tokens * OUTPUT_FACTOR), self.price(primary))
+
+    def run_cost(self, by_model: dict) -> float | None:
+        """USD spent so far: each model's prompt/completion tokens at its own price; None if any is unknown."""
+        total = 0.0
+        for model, (prompt, completion) in by_model.items():
+            if not (prompt or completion):
+                continue
+            cost = estimate_cost(prompt, completion, self.price(model))
+            if cost is None:
+                return None
+            total += cost
+        return total
 
     # ------------------------------------------------------------ fallback
-    def _add_fallback(self) -> None:
-        name = self.fallback_combo.currentText().strip()
+    def _add_fallback(self, name: str | None = None) -> None:
+        name = (self.fallback_combo.currentText() if name is None else name).strip()
         if name and name not in self.fallback_models():
             self.fallback_list.addItem(name)
+        if name:
+            self.fallback_combo.setCurrentText("")
 
     def _remove_fallback(self) -> None:
         row = self.fallback_list.currentRow()
@@ -205,16 +286,25 @@ class TranslateDialog(QDialog):
     def _update_estimate(self) -> None:
         what = ", ".join(self.packages) if self.packages else "all packages"
         try:
-            strings, tokens = self.ws.total_todo(self.packages)
+            self._todo = self.ws.total_todo(self.packages)
         except WorkspaceError as e:
+            self._todo = None
             self.header.setText(f"<b>Packages:</b> {what}<br>{e}")
             return
+        self._show_header()
+
+    def _show_header(self) -> None:
+        """Header text from the cached to-do totals and the primary model's price."""
+        if self._todo is None:
+            return
+        what = ", ".join(self.packages) if self.packages else "all packages"
+        strings, tokens = self._todo
         out = int(tokens * OUTPUT_FACTOR)
         text = (f"<b>Packages:</b> {what}<br><b>To translate:</b> {strings} strings, "
                 f"~{tokens:,} input tokens, ~{out:,} output tokens")
-        cost = self._cost(tokens)
-        if cost:
-            text += f", ~{cost}"
+        if self.has_provider() and self.model_combo.currentText().strip():
+            cost = self.estimate(tokens)
+            text += f", ~{format_cost(cost)}" if cost is not None else ", price unknown"
         self.header.setText(text)
 
     # ---------------------------------------------------------------- run
@@ -255,7 +345,8 @@ class TranslateDialog(QDialog):
         def run(log, should_stop, progress) -> RunResult:
             def on_batch(st, n, total, model):
                 progress(Progress(st.ok, st.refused, st.failed, st.usage.prompt_tokens,
-                                  st.usage.completion_tokens, n, total, model))
+                                  st.usage.completion_tokens, n, total, model,
+                                  {m: tuple(v) for m, v in st.by_model.items()}))
             stats = ws.translate(models, provider=provider, packages=packages, max_batches=max_batches,
                                  log=log, should_stop=should_stop, max_tokens=max_tokens, on_batch=on_batch)
             if should_stop():
@@ -293,9 +384,9 @@ class TranslateDialog(QDialog):
         tokens = p.prompt_tokens + p.completion_tokens
         text = (f"Translated: {p.ok}   Refused: {p.refused}   Failed: {p.failed}   "
                 f"Tokens used: {tokens:,} ({p.prompt_tokens:,} in / {p.completion_tokens:,} out)")
-        cost = self._cost(p.prompt_tokens)
-        if cost:
-            text += f"   Cost so far: ~{cost}"
+        cost = self.run_cost(p.by_model)
+        if cost is not None and tokens:
+            text += f"   Cost so far: ~{format_cost(cost)}"
         self.counters.setText(text)
 
     def _on_done(self, result: object) -> None:
@@ -311,9 +402,9 @@ class TranslateDialog(QDialog):
         tokens = st.usage.prompt_tokens + st.usage.completion_tokens
         parts = [f"{'Stopped' if r.stopped else 'Finished'}: {st.ok} translated, {st.refused} refused, "
                  f"{st.failed} failed, {tokens:,} tokens used."]
-        cost = self._cost(st.usage.prompt_tokens)
-        if cost:
-            parts.append(f"Cost: ~{cost}.")
+        cost = self.run_cost(getattr(st, "by_model", {}) or {})
+        if cost is not None and tokens:
+            parts.append(f"Cost: ~{format_cost(cost)}.")
         if st.budget_reached:
             parts.append("The token budget was reached – the run stopped early.")
         if st.refused and not self.fallback_models():
@@ -350,7 +441,7 @@ class TranslateDialog(QDialog):
 
     def _set_running(self, running: bool) -> None:
         for w in (self.start_btn, self.close_btn, self.provider_combo, self.model_combo, self.fallback_list,
-                  self.fallback_combo, self.add_btn, self.remove_btn, self.up_btn, self.down_btn,
+                  self.fallback_combo, self.load_models_btn, self.add_btn, self.remove_btn, self.up_btn, self.down_btn,
                   self.max_batches, self.token_budget, self.deploy_check):
             w.setEnabled(not running)
         self.start_btn.setEnabled(not running and self.has_provider())

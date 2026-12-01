@@ -99,13 +99,13 @@ def test_table_shows_packages_with_counts(qtbot, workspace):
 
 
 def test_table_updates_after_translation_and_shows_cost(qtbot, workspace, fake_llm):
-    workspace.cfg["providers"]["fake"]["price_per_1k"] = 0.5
+    workspace.cfg["providers"]["fake"]["prices"] = {"fake-model": {"in": 0.5, "out": 1.5}}
     workspace.translate(["fake-model"], packages=["Alpha Mod"], log=lambda *_: None)
     win = make_window(qtbot, workspace.cfg)
     rows = table_rows(win)
     assert rows["Alpha Mod"]["Done"] == "4" and rows["Alpha Mod"]["To do"] == "0"
-    assert rows["Beta Mod"]["~Cost"].endswith("€")
-    assert "€" in win.totals_label.text()
+    assert rows["Beta Mod"]["~Cost"].startswith(("$", "<$"))
+    assert "$" in win.totals_label.text() and "€" not in win.totals_label.text()
 
 
 def test_selection_label(qtbot, workspace):
@@ -394,12 +394,22 @@ def test_totals_count_shared_strings_once(qtbot, workspace):
 def test_cost_uses_shared_format(qtbot, workspace):
     """#7: cost column and footer use gui.util.format_cost/estimate_cost."""
     from lokingual.gui.util import estimate_cost, format_cost
-    workspace.cfg["providers"]["fake"]["price_per_1k"] = 0.5
+    price = {"in": 2000.0, "out": 4000.0}
+    workspace.cfg["providers"]["fake"]["prices"] = {"fake-model": price,                 # first model counts
+                                                    "fake-fallback": {"in": 1.0, "out": 1.0}}
     win = make_window(qtbot, workspace.cfg)
     st = next(r for r in win.model.rows() if r.name == "Beta Mod")
-    assert table_rows(win)["Beta Mod"]["~Cost"] == format_cost(estimate_cost(st.tokens, 0.5))
+    expected = format_cost(estimate_cost(st.tokens, int(st.tokens * 1.3), price))
+    assert expected.startswith("$") and table_rows(win)["Beta Mod"]["~Cost"] == expected
     _, tokens = win.workspace.total_todo()
-    assert win.totals_label.text().endswith("~" + format_cost(estimate_cost(tokens, 0.5)))
+    assert win.totals_label.text().endswith("~" + format_cost(estimate_cost(tokens, int(tokens * 1.3), price)))
+
+
+def test_no_cost_column_when_first_model_unpriced(qtbot, workspace):
+    workspace.cfg["providers"]["fake"]["prices"] = {"fake-fallback": {"in": 1.0, "out": 1.0}}
+    workspace.cfg["providers"]["fake"]["price_per_1k"] = 0.5          # obsolete setting is ignored
+    win = make_window(qtbot, workspace.cfg)
+    assert "~Cost" not in win.model.columns() and "$" not in win.totals_label.text()
     assert not hasattr(mw, "cost")
 
 
@@ -426,3 +436,15 @@ def test_status_read_error_shows_error_state(qtbot, workspace, monkeypatch):
     assert "disk on fire" in win.error_label.text()
     assert not win.translate_action.isEnabled()
     assert win._message_box is None
+
+
+def test_util_cost_helpers():
+    from lokingual.gui.util import estimate_cost, format_cost, format_price, model_price
+    assert format_cost(0.42) == "$0.42" and format_cost(0.004) == "<$0.01" and format_cost(None) == ""
+    assert format_cost(0) == "$0.00" and format_cost(1234.5) == "$1,234.50"
+    assert estimate_cost(1_000_000, 500_000, {"in": 0.8, "out": 1.6}) == pytest.approx(1.6)
+    assert estimate_cost(10, 10, None) is None and estimate_cost(10, 10, {"in": "x", "out": 1}) is None
+    assert format_price({"in": 0.8, "out": 1.6}) == "In $0.80 / Out $1.60 per 1M"
+    assert format_price(None) == "price unknown"
+    assert model_price({"prices": {"m": {"in": 1, "out": 2}}}, "m") == {"in": 1.0, "out": 2.0}
+    assert model_price({"prices": "junk"}, "m") is None and model_price({"price_per_1k": 0.5}, "m") is None

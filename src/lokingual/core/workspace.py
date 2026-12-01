@@ -84,12 +84,13 @@ class Workspace:
         settings = dict(self.settings, only_active=only_active)
         mods = self.plugin.list_mods(self.install, settings)
         units: dict[str, list[TextUnit]] = {}
+        self.plugin.begin_scan(self.install, settings)
         for n, m in enumerate(mods, 1):
             if should_stop():
                 raise WorkspaceError("Scan cancelled.")
             log(f"[{n}/{len(mods)}] {m.name}")
             u = self.plugin.extract(self.install, m)
-            if u:
+            if any(x.translatable for x in u):
                 units[m.mod_id] = u
         os.makedirs(self.dir, exist_ok=True)
         tmp = self.scan_path + ".tmp"
@@ -186,6 +187,8 @@ class Workspace:
         out, seen = [], {}
         for mid, us in units.items():
             for u in us:
+                if not u.translatable:
+                    continue
                 if u.source in seen:
                     seen[u.source]["packages"].add(mods[mid].name)
                     continue

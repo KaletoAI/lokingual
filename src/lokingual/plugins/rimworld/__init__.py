@@ -3,16 +3,18 @@ separate translation mod (Languages/<Language>/Keyed + DefInjected)."""
 from __future__ import annotations
 
 import collections
+import copy
 import os
 import re
 import shutil
 import sys
 import time
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass
 from xml.sax.saxutils import escape
 
 from ...core.memory import TranslationMemory
-from ...core.units import ModInfo, TextUnit
+from ...core.units import ModInfo, TextUnit, is_translatable
 from ..base import BuildResult, GameInstall, GamePlugin
 
 APP_ID = "294100"
@@ -29,14 +31,65 @@ TEXT_TAGS = {
     "letterTitle", "approachOrderString", "approachingReportString", "confirmationDialogText", "useLabel",
     "beginReportString"}
 RULE_LISTS = ("rulesStrings", "rulesRaw")
-NOT_TEXT = re.compile(r"[\w.]+Def[\w.]*|[A-Za-z]+_\w+|-?[\d.,%]+|true|false|[\W\d_]*")
-RULE = re.compile(r"^([\w()=.,\s]+->)(.*)$", re.S)
+# Grammar rule: keyword, optional conditions "(INITIATOR_opinion<0)" / "(p=0.5)" (several allowed), "->", text.
+RULE = re.compile(r"^(\s*[\w.]+\s*(?:\([^()]*\)\s*)*->\s*)(.*)$", re.S)
 LANGUAGES = {
     "de": "German (Deutsch)", "fr": "French (Français)", "es": "Spanish (Español(Castellano))",
     "it": "Italian (Italiano)", "pl": "Polish (Polski)", "ru": "Russian (Русский)", "pt-br": "PortugueseBrazilian (Português Brasileiro)",
     "ja": "Japanese (日本語)", "ko": "Korean (한국어)", "zh": "ChineseSimplified (简体中文)", "nl": "Dutch (Nederlands)",
     "cs": "Czech (Čeština)", "tr": "Turkish (Türkçe)", "uk": "Ukrainian (Українська)", "sv": "Swedish (Svenska)",
 }
+
+
+def split_rule(text: str) -> tuple[str, str]:
+    """``"r_logentry(INITIATOR_opinion<0)->[bad_opinion]"`` -> ``("r_logentry(INITIATOR_opinion<0)->",
+    "[bad_opinion]")``. Without a recognisable rule key the prefix is empty and the
+    whole text is returned (such an item is kept verbatim, never translated)."""
+    m = RULE.match(text)
+    return (m.group(1), m.group(2)) if m else ("", text)
+
+
+def _overlay(child, cur) -> None:
+    """Merges ``child`` into ``cur`` (a copy of the parent) like RimWorld's XmlInheritance:
+    ``Inherit="False"`` replaces the node, a text node replaces the parent's content,
+    ``<li>`` items are appended to the parent's list, other elements are merged by name,
+    elements present only on one side are kept."""
+    kids = [c for c in child if isinstance(c.tag, str)]
+    if (child.get("Inherit") or "").lower() == "false" or (not kids and (child.text or "").strip()):
+        for c in list(cur):
+            cur.remove(c)
+        cur.text = child.text
+        cur.extend(copy.deepcopy(c) for c in kids)
+        cur.attrib = {k: v for k, v in child.attrib.items() if k != "Inherit"}
+        return
+    cur.attrib = dict(child.attrib)
+    for c in kids:
+        ex = None if c.tag == "li" else cur.find(c.tag)
+        if ex is None:
+            new = copy.deepcopy(c)
+            new.attrib.pop("Inherit", None)
+            cur.append(new)
+        else:
+            _overlay(c, ex)
+
+
+def resolve_inheritance(d, named, memo: dict | None = None, _stack: tuple = ()):
+    """Returns ``d`` with its ``ParentName`` chain (abstract or named defs) merged in,
+    resolving multi-level parents. ``named`` is a ``{Name: node}`` dict or a callable
+    ``(name, asking_node) -> node | None`` (the parent may depend on the asking node's
+    package). Unknown parents and cycles end the chain."""
+    memo = {} if memo is None else memo
+    if id(d) in memo:
+        return memo[id(d)]
+    pn = d.get("ParentName") or ""
+    parent = (named(pn, d) if callable(named) else named.get(pn)) if pn else None
+    if parent is None or parent is d or id(parent) in _stack or len(_stack) > 50:
+        res = d
+    else:
+        res = copy.deepcopy(resolve_inheritance(parent, named, memo, _stack + (id(d),)))
+        _overlay(d, res)
+    memo[id(d)] = res
+    return res
 
 
 def _steam_roots() -> list[str]:
@@ -66,10 +119,78 @@ def _config_dirs() -> list[str]:
                                                "~/.var/app/com.valvesoftware.Steam/config/unity3d")]
 
 
+@dataclass(frozen=True)
+class Package:
+    """One content pack in RimWorld's load order (Core, a DLC or a mod)."""
+    key: str                # realpath of the folder
+    path: str
+    package_id: str
+    active: bool
+
+
+@dataclass
+class NamePool:
+    """All ``Name="..."`` nodes of every package, for ``ParentName`` lookups.
+    ``own[pkg][name]``: the package's own node (first definition in its load order);
+    ``order[pkg]``: load position (active packages 0..n, inactive ones None);
+    ``origin[id(node)]``: the package a pooled node comes from."""
+    own: dict
+    order: dict
+    origin: dict
+
+    def best(self, name: str, asking_pkg: str | None):
+        """RimWorld's ``XmlInheritance.GetBestParentFor``: the asking package's own node
+        wins; otherwise the node of the LATEST loaded active package that loads no later
+        than the asking package; if there is none, the earliest active one after it.
+        Inactive packages are only used when no active package defines the name."""
+        own = self.own.get(asking_pkg, {}).get(name) if asking_pkg else None
+        if own is not None:
+            return own
+        limit = self.order.get(asking_pkg)
+        limit = float("inf") if limit is None else limit
+        before, after, inactive = None, None, None
+        for pkg, names in self.own.items():
+            node = names.get(name)
+            if node is None:
+                continue
+            pos = self.order.get(pkg)
+            if pos is None:
+                inactive = inactive if inactive is not None else node
+            elif pos <= limit:
+                if before is None or pos > before[0]:
+                    before = (pos, node)
+            elif after is None or pos < after[0]:
+                after = (pos, node)
+        hit = before or after
+        return hit[1] if hit else inactive
+
+    def lookup(self, mine: dict, mine_pkg: str | None = None):
+        """Resolver for :func:`resolve_inheritance` while extracting one mod whose own
+        (freshly parsed) named nodes are ``mine``. Parents of pooled nodes are resolved
+        from that node's own package position (as the game does)."""
+        def find(name, node):
+            pkg = self.origin.get(id(node))
+            if pkg is None:                          # a node of the mod being extracted
+                hit = mine.get(name)
+                return hit if hit is not None else self.best(name, mine_pkg)
+            return self.best(name, pkg)
+        return find
+
+
+def _mtime(p: str) -> float:
+    try:
+        return os.stat(p).st_mtime
+    except OSError:
+        return 0.0
+
+
 class RimWorldPlugin(GamePlugin):
     id = "rimworld"
     name = "RimWorld"
     languages = LANGUAGES
+
+    def __init__(self) -> None:
+        self._pool_cache: tuple | None = None       # (signature, NamePool)
 
     # ---------------------------------------------------------------- detect
     def detect(self, settings: dict) -> list[GameInstall]:
@@ -90,12 +211,67 @@ class RimWorldPlugin(GamePlugin):
         return found
 
     # ------------------------------------------------------------- mod list
-    def _active(self, install: GameInstall) -> set[str]:
-        p = os.path.join(install.extra.get("config", ""), "Config", "ModsConfig.xml")
+    @staticmethod
+    def _mods_config(install: GameInstall) -> str:
+        return os.path.join(install.extra.get("config", ""), "Config", "ModsConfig.xml")
+
+    def _active_list(self, install: GameInstall) -> list[str] | None:
+        """packageIds of ModsConfig.xml ``activeMods`` in their listed (= load) order,
+        lower case; None without a readable ModsConfig.xml."""
         try:
-            return {li.text.strip().lower() for li in ET.parse(p).getroot().find("activeMods")}
+            node = ET.parse(self._mods_config(install)).getroot().find("activeMods")
         except Exception:
-            return set()
+            return None
+        if node is None:
+            return None
+        return [(li.text or "").strip().lower() for li in node if (li.text or "").strip()]
+
+    def _active(self, install: GameInstall) -> set[str]:
+        return set(self._active_list(install) or [])
+
+    def _packages(self, install: GameInstall) -> list[Package]:
+        """Every content pack in RimWorld's load order: Core first, then the DLCs from
+        <game>/Data, then the active mods as listed in ModsConfig.xml, then inactive mods
+        in folder order (Mods/, then Workshop). Without ModsConfig.xml every DLC counts
+        as active and every mod as inactive."""
+        listed = self._active_list(install)
+        pos: dict[str, int] = {}
+        for i, pid in enumerate(listed or []):
+            pos.setdefault(pid, i)
+            if pid.endswith("_steam"):                # Workshop copy of a mod that also exists locally
+                pos.setdefault(pid[:-6], i)
+        found: dict[str, list] = {"data": [], "mods": []}
+        for group, base in (("data", os.path.join(install.path, "Data")), ("mods", os.path.join(install.path, "Mods")),
+                            ("mods", install.extra.get("workshop", ""))):
+            if not base or not os.path.isdir(base):
+                continue
+            for d in sorted(os.listdir(base)):
+                p = os.path.join(base, d)
+                about = os.path.join(p, "About", "About.xml")
+                if not os.path.isfile(about):
+                    if group == "data" and d == "Core" and os.path.isdir(os.path.join(p, "Defs")):
+                        found[group].append((p, "ludeon.rimworld"))
+                    continue
+                try:
+                    pid = (ET.parse(about).getroot().findtext("packageId") or "").strip().lower()
+                except ET.ParseError:
+                    continue
+                found[group].append((p, pid))
+        # One load order for everything (DLCs can be listed between mods). Core loads
+        # first if ModsConfig does not list it; without ModsConfig all DLCs count as active.
+        taken, active, inactive = set(), [], []
+        for group in ("data", "mods"):
+            for i, (p, pid) in enumerate(found[group]):
+                if pid and pid not in taken and (pid in pos or pid == "ludeon.rimworld"
+                                                 or (listed is None and group == "data")):
+                    taken.add(pid)
+                    default = -1 if pid == "ludeon.rimworld" else 10_000 + i
+                    active.append((pos.get(pid, default), p, pid))
+                else:
+                    inactive.append((p, pid))
+        out = [Package(os.path.realpath(p), p, pid, True) for _, p, pid in sorted(active, key=lambda e: e[0])]
+        out += [Package(os.path.realpath(p), p, pid, False) for p, pid in inactive]
+        return out
 
     def list_mods(self, install: GameInstall, settings: dict) -> list[ModInfo]:
         target = self.target_dir_name(settings)
@@ -126,8 +302,9 @@ class RimWorldPlugin(GamePlugin):
         return m.group(1) if m else "1.6"
 
     def _load_folders(self, mod_path: str, ver: str, active: set[str]) -> list[str]:
-        lf = os.path.join(mod_path, "LoadFolders.xml")
-        if os.path.exists(lf):
+        lf = next((os.path.join(mod_path, f) for f in sorted(os.listdir(mod_path))
+                   if f.lower() == "loadfolders.xml"), "")       # RimWorld matches the name case-insensitively
+        if lf and os.path.isfile(lf):
             r = ET.parse(lf).getroot()
             node = r.find("v" + ver)
             if node is None:
@@ -169,66 +346,113 @@ class RimWorldPlugin(GamePlugin):
                 RimWorldPlugin._walk(ch, p, out, meta)
                 continue
             t = (ch.text or "").strip()
-            if not t:
+            is_rule = ch.tag == "li" and bool(path) and path[-1] in RULE_LISTS
+            if not t and not is_rule:
                 continue
-            is_rule = ch.tag == "li" and path and path[-1] in RULE_LISTS and "->" in t
-            if is_rule or (ch.tag in TEXT_TAGS and not NOT_TEXT.fullmatch(t)):
+            if is_rule or (ch.tag in TEXT_TAGS and is_translatable(t)):
+                # every rule list item is kept: the injected list replaces the whole original list
                 out.append((".".join(p), t, "rule" if is_rule else ch.tag))
+
+    def _xml_files(self, mod_path: str, ver: str, active: set[str], keyed: bool = True) -> list[tuple[str, str]]:
+        """(kind, path) in RimWorld's load order (ModContentPack.foldersToLoadDescendingOrder +
+        DirectXmlLoader.XmlAssetsInModFolder): the most specific load folder first (the last
+        one listed in LoadFolders.xml, by default the version folder, then Common, then the
+        root), files sorted by relative path inside each folder. Of several files with the
+        same relative path only the one from the most specific folder is loaded."""
+        by_rel: dict = {}
+        subs = [("Defs", "def")] + ([(os.path.join("Languages", "English", "Keyed"), "keyed")] if keyed else [])
+        for f in reversed(self._load_folders(mod_path, ver, active)):
+            b = os.path.join(mod_path, f) if f else mod_path
+            for sub, kind in subs:
+                root = os.path.join(b, sub)
+                rels = sorted(os.path.relpath(os.path.join(dp, x), root)
+                              for dp, _, fn in os.walk(root) for x in fn if x.endswith(".xml"))
+                for rel in rels:
+                    by_rel.setdefault((kind, rel), os.path.join(root, rel))
+        return [(kind, path) for (kind, _), path in by_rel.items()]
+
+    @staticmethod
+    def _parse(path: str):
+        """Root element of an XML file, None if it is broken."""
+        try:
+            return ET.parse(path).getroot()
+        except (ET.ParseError, OSError):
+            return None
+
+    # ------------------------------------------------------- name pool
+    def begin_scan(self, install: GameInstall, settings: dict) -> None:
+        self._pool_cache = None                      # files may have changed since the last scan
+
+    def _pool(self, install: GameInstall) -> NamePool:
+        """The global pool of named nodes (Core, DLCs and all mods), computed once and
+        reused while the packages, their folders and ModsConfig.xml stay unchanged."""
+        pkgs = self._packages(install)
+        sig = (os.path.realpath(install.path), install.version, _mtime(self._mods_config(install)),
+               tuple((p.key, p.active, _mtime(p.path)) for p in pkgs))
+        if self._pool_cache is not None and self._pool_cache[0] == sig:
+            return self._pool_cache[1]
+        ver, active = self._version(install), self._active(install)
+        own, origin = {}, {}
+        for pkg in pkgs:
+            names: dict = {}
+            try:
+                files = self._xml_files(pkg.path, ver, active, keyed=False)
+            except (OSError, ET.ParseError):
+                files = []
+            for _, f in files:
+                r = self._parse(f)
+                for d in (r if r is not None else []):
+                    n = d.get("Name") if isinstance(d.tag, str) else None
+                    if n and n not in names:         # RimWorld rejects a second use of a Name inside one mod
+                        names[n] = d
+                        origin[id(d)] = pkg.key
+            own[pkg.key] = names
+        order, n = {}, 0
+        for pkg in pkgs:
+            order[pkg.key] = n if pkg.active else None
+            n += pkg.active
+        pool = NamePool(own, order, origin)
+        self._pool_cache = (sig, pool)
+        return pool
 
     def extract(self, install: GameInstall, mod: ModInfo) -> list[TextUnit]:
         ver, active = self._version(install), self._active(install)
-        files, abstract, defs, units = [], {}, [], []
-        for f in self._load_folders(mod.path, ver, active):
-            b = os.path.join(mod.path, f) if f else mod.path
-            for sub, kind in (("Defs", "def"), (os.path.join("Languages", "English", "Keyed"), "keyed")):
-                for dp, _, fn in os.walk(os.path.join(b, sub)):
-                    files += [(kind, os.path.join(dp, x)) for x in sorted(fn) if x.endswith(".xml")]
-        seen = set()
-        for kind, f in files:
-            if f in seen:
-                continue
-            seen.add(f)
-            try:
-                r = ET.parse(f).getroot()
-            except ET.ParseError:
+        pool = self._pool(install)
+        named, defs, units = {}, {}, []
+        for kind, f in self._xml_files(mod.path, ver, active):
+            r = self._parse(f)
+            if r is None:
                 continue
             if kind == "keyed":
                 for e in r:
                     t = (e.text or "").strip() if isinstance(e.tag, str) else ""
-                    if t and not NOT_TEXT.fullmatch(t):
+                    if is_translatable(t):
                         units.append(TextUnit(mod.mod_id, "keyed", e.tag, t, context="ui"))
                 continue
             for d in r:
-                if isinstance(d.tag, str):
-                    if d.get("Name"):
-                        abstract[d.get("Name")] = d
-                    defs.append(d)
-        for d in defs:
-            dn = (d.findtext("defName") or "").strip()
-            if not dn or d.get("Abstract", "").lower() == "true":
-                continue
+                if not isinstance(d.tag, str):
+                    continue
+                if d.get("Name"):
+                    named.setdefault(d.get("Name"), d)
+                dn = (d.findtext("defName") or "").strip()
+                if dn and d.get("Abstract", "").lower() != "true":
+                    # Inside ONE mod RimWorld keeps the first definition in load order
+                    # (DefDatabase.AddAllInMods: "Mod X has multiple ...s named Y. Skipping.");
+                    # across mods the later loaded one wins (handled in build).
+                    defs.setdefault((d.tag, dn), d)
+        memo: dict = {}
+        find = pool.lookup(named, os.path.realpath(mod.path))
+        for (typ, dn), d in defs.items():
             found: list = []
-            self._walk(d, [], found, None)
-            have = {k for k, _, _ in found}
-            parent, depth = d.get("ParentName"), 0
-            while parent and parent in abstract and depth < 10:
-                par = abstract[parent]
-                pf: list = []
-                self._walk(par, [], pf, None)
-                for k, t, c in pf:
-                    if k not in have and d.find(k.split(".")[0]) is None:
-                        found.append((k, t, c))
-                        have.add(k)
-                parent, depth = par.get("ParentName"), depth + 1
+            self._walk(resolve_inheritance(d, find, memo), [], found, None)
+            extra = {"type": typ, "defName": dn}
             for key, text, ctx in found:
-                prefix, src = "", text
                 if ctx == "rule":
-                    m = RULE.match(text)
-                    if m:
-                        prefix, src = m.group(1), m.group(2)
-                if src.strip() and not NOT_TEXT.fullmatch(src.strip()):
-                    units.append(TextUnit(mod.mod_id, "def", f"{dn}.{key}", src, prefix, ctx,
-                                          {"type": d.tag, "defName": dn}))
+                    prefix, src = split_rule(text)
+                    units.append(TextUnit(mod.mod_id, "def", f"{dn}.{key}", src, prefix, ctx, dict(extra),
+                                          translatable=bool(prefix) and is_translatable(src, rule=True)))
+                elif is_translatable(text):
+                    units.append(TextUnit(mod.mod_id, "def", f"{dn}.{key}", text, "", ctx, dict(extra)))
         return units
 
     # ----------------------------------------------------------------- build
@@ -246,13 +470,17 @@ class RimWorldPlugin(GamePlugin):
         lang_dir = final_dir + ".building"          # written here first, swapped in at the end
         shutil.rmtree(lang_dir, ignore_errors=True)
         os.makedirs(lang_dir)
-        keyed_seen, def_seen, summary, total = set(), set(), [], 0
+        # A def defined by several packages: RimWorld keeps the LAST loaded one, so only that
+        # package's entries are written (lists as a whole, never spliced from several mods;
+        # its untranslated items keep their source). Keyed: the first key wins.
+        owner = self._def_owners(install, units, mods)
+        keyed_seen, def_seen, list_seen, summary, total = set(), set(), set(), [], 0
         for mod_id, mod_units in units.items():
             mod = mods[mod_id]
             prefix = re.sub(r"[^A-Za-z0-9]", "", mod.name)[:24] or re.sub(r"[^A-Za-z0-9]", "", mod_id)
             keyed, defs, lists, n = [], collections.defaultdict(list), collections.OrderedDict(), 0
             for u in mod_units:
-                dst = memory.translation(u.source)
+                dst = memory.translation(u.source) if u.translatable else None
                 if u.kind == "keyed":
                     if dst is None or u.key in keyed_seen:
                         continue
@@ -260,20 +488,25 @@ class RimWorldPlugin(GamePlugin):
                     keyed.append(f"\t<{u.key}>{escape(dst)}</{u.key}>\n")
                     n += 1
                     continue
-                sig = (u.extra["type"], u.key)
-                if sig in def_seen:
-                    continue
-                def_seen.add(sig)
+                if owner.get((u.extra.get("type"), u.extra.get("defName")), mod_id) != mod_id:
+                    continue                         # a later loaded mod replaces this def
                 lm = re.match(r"(.*\.(?:%s))\.(\d+)$" % "|".join(RULE_LISTS), u.key)
                 if lm:
                     lists.setdefault((u.extra["type"], lm.group(1)), []).append((int(lm.group(2)), u, dst))
                     continue
-                if dst is not None:
+                sig = (u.extra["type"], u.key)
+                if sig in def_seen:
+                    continue
+                if dst is not None:                  # non-text outside rule lists is never injected
+                    def_seen.add(sig)
                     defs[u.extra["type"]].append(f"\t<{u.key}>{escape(dst)}</{u.key}>\n")
                     n += 1
             for (typ, base), items in lists.items():
-                if all(dst is None for *_, dst in items):
+                if (typ, base) in list_seen or all(dst is None for *_, dst in items):
                     continue
+                if sorted(i for i, *_ in items) != list(range(len(items))):
+                    continue                         # incomplete (scan from an older version): would drop rules
+                list_seen.add((typ, base))
                 s = f"\t<{base}>\n"
                 for _, u, dst in sorted(items, key=lambda x: x[0]):
                     s += f"\t\t<li>{escape(u.prefix + (dst if dst is not None else u.source))}</li>\n"
@@ -308,6 +541,23 @@ class RimWorldPlugin(GamePlugin):
         os.replace(lang_dir, final_dir)
         self._write_about(target, lang, folder, [mods[m] for m in units if any(s == mods[m].name for s, _ in summary)], summary)
         return BuildResult(target, total, summary, backup, errors)
+
+    def _def_owners(self, install, units, mods) -> dict:
+        """(type, defName) -> mod_id of the last loaded package that defines it."""
+        try:
+            order = {p.key: (p.active, i) for i, p in enumerate(self._packages(install))}
+        except OSError:
+            order = {}
+        def rank(item):                              # inactive mods are never loaded: they lose to any active one
+            n, mid = item
+            m = mods.get(mid)
+            return (order.get(os.path.realpath(m.path), (False, -1)) if m else (False, -1)), n
+        owner: dict = {}
+        for _, mid in sorted(enumerate(units), key=rank):
+            for u in units[mid]:
+                if u.kind == "def" and u.extra.get("defName"):
+                    owner[(u.extra.get("type"), u.extra["defName"])] = mid
+        return owner
 
     @staticmethod
     def _write_about(target, lang, folder, mods, summary) -> None:

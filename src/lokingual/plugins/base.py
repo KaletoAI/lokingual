@@ -39,6 +39,9 @@ class GamePlugin(ABC):
     def list_mods(self, install: GameInstall, settings: dict) -> list[ModInfo]:
         """All translatable packages. For games without mods: one entry for the game itself."""
 
+    def begin_scan(self, install: GameInstall, settings: dict) -> None:
+        """Called once before the extract calls of a scan (e.g. to drop caches)."""
+
     @abstractmethod
     def extract(self, install: GameInstall, mod: ModInfo) -> list[TextUnit]:
         """Read the source strings of one package."""

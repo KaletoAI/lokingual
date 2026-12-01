@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog,
 from ..core.config import Config
 from ..core.workspace import LANG_NAMES, PackageStatus, Workspace, WorkspaceError
 from ..plugins import load_plugins
-from .util import estimate_cost, format_cost
+from .util import OUTPUT_FACTOR, estimate_cost, format_cost, model_price
 from .workers import Job
 
 SETTINGS_ORG = "Lokingual"
@@ -40,11 +40,11 @@ class PackageModel(QAbstractTableModel):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self._rows: list[PackageStatus] = []
-        self._price: float | None = None
+        self._price: dict | None = None             # {"in", "out"} USD per 1M tokens
 
-    def set_rows(self, rows: list[PackageStatus], price_per_1k: float | None) -> None:
+    def set_rows(self, rows: list[PackageStatus], price: dict | None) -> None:
         self.beginResetModel()
-        self._rows, self._price = list(rows), price_per_1k
+        self._rows, self._price = list(rows), price
         self.endResetModel()
 
     def row_status(self, row: int) -> PackageStatus:
@@ -85,7 +85,7 @@ class PackageModel(QAbstractTableModel):
     def _value(self, st: PackageStatus, column: int) -> Any:
         if column < len(self.FIELDS):
             return getattr(st, self.FIELDS[column])
-        return estimate_cost(st.tokens, self._price)
+        return estimate_tokens_cost(st.tokens, self._price)
 
     def _display(self, value: Any, column: int) -> str:
         if column == 0:
@@ -93,6 +93,11 @@ class PackageModel(QAbstractTableModel):
         if column >= len(self.FIELDS):
             return format_cost(value)
         return f"{value:,}"
+
+
+def estimate_tokens_cost(input_tokens: int, price: dict | None) -> float | None:
+    """Estimated USD cost of translating `input_tokens` (output ≈ input × OUTPUT_FACTOR)."""
+    return estimate_cost(input_tokens, int(input_tokens * OUTPUT_FACTOR), price)
 
 
 def load_status(ws: Workspace) -> tuple[str, Any]:
@@ -408,7 +413,7 @@ class MainWindow(QMainWindow):
 
     def _show_rows(self, rows: list[PackageStatus]) -> None:
         selected = set(self.selected_packages() or [])
-        self.model.set_rows(rows, self.price_per_1k())
+        self.model.set_rows(rows, self.default_price())
         self.table.resizeColumnsToContents()
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self._restore_selection(selected)
@@ -423,13 +428,14 @@ class MainWindow(QMainWindow):
             if index.data() in names:
                 sel.select(index, sel.SelectionFlag.Select | sel.SelectionFlag.Rows)
 
-    def price_per_1k(self) -> float | None:
-        provider = self.cfg.get("providers", {}).get(self.cfg.get("default_provider") or "", {})
-        price = provider.get("price_per_1k")
-        try:
-            return float(price) if price not in (None, "") else None
-        except (TypeError, ValueError):
+    def default_price(self) -> dict | None:
+        """Price of the default provider's first (primary) model, USD per 1M tokens; None if unknown."""
+        providers = self.cfg.get("providers")
+        provider = providers.get(self.cfg.get("default_provider") or "") if isinstance(providers, dict) else None
+        models = provider.get("models") if isinstance(provider, dict) else None
+        if not isinstance(models, list) or not models or not isinstance(models[0], str):
             return None
+        return model_price(provider, models[0])
 
     # ------------------------------------------------------------------ labels
     def selected_packages(self) -> list[str] | None:
@@ -464,7 +470,7 @@ class MainWindow(QMainWindow):
         count = len(selected) if selected else self.model.rowCount()
         scope = "Selection" if selected else "Total"
         text = f"{scope}: {count} packages · {todo:,} unique strings to do · ~{tokens:,} tokens"
-        price = format_cost(estimate_cost(tokens, self.price_per_1k()))
+        price = format_cost(estimate_tokens_cost(tokens, self.default_price()))
         if price:
             text += f" · ~{price}"
         self.totals_label.setText(text)

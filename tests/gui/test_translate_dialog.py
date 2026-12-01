@@ -34,12 +34,13 @@ def statuses(workspace, packages=None):
 
 
 def test_header_and_defaults(qtbot, workspace, no_boxes):
-    workspace.cfg["providers"]["fake"]["price_per_1k"] = 0.5
+    workspace.cfg["providers"]["fake"]["prices"] = {"fake-model": {"in": 0.5, "out": 1.5}}
     dlg = make(qtbot, workspace, ["Alpha Mod"])
     assert dlg.provider_combo.currentText() == "fake"
     assert dlg.model_combo.currentText() == "fake-model"
     text = dlg.header.text()
-    assert "Alpha Mod" in text and "4 strings" in text and " €" in text and "EUR" not in text
+    assert "Alpha Mod" in text and "4 strings" in text and "$" in text and "€" not in text
+    assert "price unknown" not in text
     assert dlg.stop_btn.isEnabled() is False
 
 
@@ -198,16 +199,68 @@ def test_error_is_shown(qtbot, workspace, no_boxes, monkeypatch):
 
 def test_cost_uses_shared_format(qtbot, workspace, fake_llm, no_boxes):
     from lokingual.gui.util import estimate_cost, format_cost
-    workspace.cfg["providers"]["fake"]["price_per_1k"] = 0.5
+    price = {"in": 500.0, "out": 1000.0}
+    workspace.cfg["providers"]["fake"]["prices"] = {"fake-model": price}
     dlg = make(qtbot, workspace, ["Alpha Mod"])
     _, tokens = workspace.total_todo(["Alpha Mod"])
-    assert format_cost(estimate_cost(tokens, 0.5)) in dlg.header.text()
+    assert format_cost(estimate_cost(tokens, int(tokens * 1.3), price)) in dlg.header.text()
     run(qtbot, dlg)
     st = dlg.last_result.stats
-    expected = format_cost(estimate_cost(st.usage.prompt_tokens, 0.5))
+    expected = format_cost(estimate_cost(st.usage.prompt_tokens, st.usage.completion_tokens, price))
+    assert expected.startswith("$")
     assert f"Cost so far: ~{expected}" in dlg.counters.text()
     assert f"Cost: ~{expected}." in dlg.summary.text()
-    assert "EUR" not in dlg.counters.text() + dlg.summary.text()
+    assert "€" not in dlg.counters.text() + dlg.summary.text()
+
+
+def test_estimate_uses_primary_model_price(qtbot, workspace, no_boxes):
+    workspace.cfg["providers"]["fake"]["prices"] = {"fake-model": {"in": 1.0, "out": 2.0},
+                                                    "fake-fallback": {"in": 100.0, "out": 200.0}}
+    dlg = make(qtbot, workspace, ["Alpha Mod"])
+    _, tokens = workspace.total_todo(["Alpha Mod"])
+    expected = (tokens * 1.0 + int(tokens * 1.3) * 2.0) / 1e6
+    assert dlg.estimate(tokens) == pytest.approx(expected)
+    dlg.model_combo.setCurrentText("fake-fallback")            # header follows the primary model
+    assert dlg.estimate(tokens) == pytest.approx((tokens * 100.0 + int(tokens * 1.3) * 200.0) / 1e6)
+    dlg.model_combo.setCurrentText("unpriced-model")
+    assert dlg.estimate(tokens) is None and "price unknown" in dlg.header.text()
+
+
+def test_header_price_unknown_without_prices(qtbot, workspace, no_boxes):
+    dlg = make(qtbot, workspace, ["Alpha Mod"])
+    assert "price unknown" in dlg.header.text() and "$" not in dlg.header.text()
+
+
+def test_live_cost_with_two_models_of_different_prices(qtbot, workspace, fake_llm, no_boxes):
+    """Refused strings go to the fallback; each model's tokens are charged at its own price."""
+    from lokingual.gui.util import format_cost
+    workspace.cfg["providers"]["fake"]["models"] = ["refuser", "fake-model"]
+    workspace.cfg["providers"]["fake"]["prices"] = {"refuser": {"in": 1000.0, "out": 2000.0},
+                                                    "fake-model": {"in": 10.0, "out": 30.0}}
+    dlg = make(qtbot, workspace, ["Alpha Mod"])
+    dlg.fallback_combo.setCurrentText("fake-model")
+    dlg.add_btn.click()
+    assert dlg.models() == ["refuser", "fake-model"]
+    run(qtbot, dlg)
+    by_model = dlg.last_result.stats.by_model
+    assert set(by_model) == {"refuser", "fake-model"}
+    (rp, rc), (fp, fc) = by_model["refuser"], by_model["fake-model"]
+    assert (fp, fc) != (0, 0) and fc / fp == pytest.approx(12 / 10)         # fake_llm: Usage(10, 12) per batch
+    expected = (rp * 1000.0 + rc * 2000.0 + fp * 10.0 + fc * 30.0) / 1e6
+    assert dlg.run_cost(by_model) == pytest.approx(expected)
+    assert f"Cost so far: ~{format_cost(expected)}" in dlg.counters.text()
+    assert f"Cost: ~{format_cost(expected)}." in dlg.summary.text()
+
+
+def test_live_cost_unknown_price_shows_tokens_only(qtbot, workspace, fake_llm, no_boxes):
+    workspace.cfg["providers"]["fake"]["prices"] = {"fake-model": {"in": 1.0, "out": 2.0}}
+    workspace.cfg["providers"]["fake"]["models"] = ["refuser", "fake-model"]
+    dlg = make(qtbot, workspace, ["Alpha Mod"])
+    dlg.fallback_combo.setCurrentText("fake-model")
+    dlg.add_btn.click()
+    run(qtbot, dlg)
+    assert "Tokens used:" in dlg.counters.text() and "Cost" not in dlg.counters.text()
+    assert "Cost" not in dlg.summary.text()
 
 
 def test_no_provider_configured(qtbot, workspace, fake_llm, no_boxes):
@@ -247,3 +300,44 @@ def test_translate_called_with_valid_kwargs(qtbot, workspace, fake_llm, no_boxes
     run(qtbot, dlg)
     assert calls and calls[0]["max_tokens"] == 100000 and "token_budget" not in calls[0]
     assert dlg.last_result is not None and "Finished" in dlg.summary.text()
+
+
+# ---------------------------------------------------------------- searchable model combos
+def test_model_combos_are_searchable(qtbot, workspace, no_boxes):
+    from PySide6.QtCore import Qt
+    dlg = make(qtbot, workspace)
+    for combo in (dlg.model_combo, dlg.fallback_combo):
+        completer = combo.completer()
+        assert completer.filterMode() == Qt.MatchFlag.MatchContains
+        assert completer.caseSensitivity() == Qt.CaseSensitivity.CaseInsensitive
+        assert combo.items() == ["fake-model", "fake-fallback"]
+    dlg.fallback_combo.lineEdit().clear()
+    qtbot.keyClicks(dlg.fallback_combo.lineEdit(), "FALL")
+    c = dlg.fallback_combo.completer()
+    assert [c.completionModel().index(i, 0).data() for i in range(c.completionCount())] == ["fake-fallback"]
+    c.activated[str].emit("fake-fallback")                         # picked from the search popup
+    qtbot.waitUntil(lambda: dlg.fallback_models() == ["fake-fallback"], timeout=2000)
+    dlg.fallback_combo.setCurrentText("typed-fallback")
+    qtbot.keyClick(dlg.fallback_combo, Qt.Key.Key_Return)          # Enter adds free text, no run starts
+    assert dlg.fallback_models() == ["fake-fallback", "typed-fallback"]
+    assert not dlg.is_running()
+    assert dlg.load_models_btn.isHidden()                         # models are stored for "fake"
+
+
+def test_load_models_from_server_when_none_stored(qtbot, workspace, no_boxes, monkeypatch):
+    from lokingual.core.llm import ModelInfo, OpenAICompatible
+    calls = []
+    infos = [ModelInfo("b-model", 1.0, 2.0), ModelInfo("a-model"), ModelInfo("speech", chat=False)]
+    monkeypatch.setattr(OpenAICompatible, "list_model_infos",
+                        lambda self, timeout=20: calls.append((self.base_url, self.api_key)) or infos)
+    workspace.cfg["providers"]["fake"].pop("models")
+    dlg = make(qtbot, workspace)
+    assert dlg.model_combo.currentText() == "" and not dlg.load_models_btn.isHidden()
+    dlg.load_models_btn.click()
+    qtbot.waitUntil(lambda: dlg._fetch_job is None, timeout=5000)
+    assert calls == [("http://fake.invalid/v1", "test-key")]
+    assert dlg.model_combo.items() == ["b-model", "a-model"] and dlg.fallback_combo.items() == ["b-model", "a-model"]
+    assert dlg.load_models_btn.isEnabled() and not no_boxes
+    assert dlg.model_combo.entries() == ["b-model  —  In $1.00 / Out $2.00 per 1M", "a-model  —  price unknown"]
+    dlg.model_combo.setCurrentText("b-model")                      # loaded prices feed the estimate
+    assert "price unknown" not in dlg.header.text()
