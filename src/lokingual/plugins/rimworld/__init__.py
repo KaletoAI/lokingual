@@ -4,18 +4,22 @@ from __future__ import annotations
 
 import collections
 import copy
+import hashlib
 import os
 import re
 import shutil
 import sys
+import tempfile
 import time
+import zipfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from xml.sax.saxutils import escape
 
 from ...core.memory import TranslationMemory
 from ...core.units import ModInfo, TextUnit, is_translatable
-from ..base import BuildResult, GameInstall, GamePlugin
+from ..base import (AUTHOR_FOLDER, EXPORT_FORMATS, LOKINGUAL_FILE, STANDALONE_MOD, BuildResult, GameInstall,
+                    GamePlugin, check_dest, export_base_name, license_files, permission_lines, safe_name)
 
 APP_ID = "294100"
 TEXT_TAGS = {
@@ -470,6 +474,35 @@ class RimWorldPlugin(GamePlugin):
         lang_dir = final_dir + ".building"          # written here first, swapped in at the end
         shutil.rmtree(lang_dir, ignore_errors=True)
         os.makedirs(lang_dir)
+        files, summary, total = self._render(install, units, mods, memory)
+        for rel, text in files.items():
+            os.makedirs(os.path.dirname(os.path.join(lang_dir, rel)), exist_ok=True)
+            with open(os.path.join(lang_dir, rel), "w", encoding="utf-8") as f:
+                f.write(text)
+        errors = []
+        for dp, _, fn in os.walk(lang_dir):
+            for f in fn:
+                try:
+                    ET.parse(os.path.join(dp, f))
+                except ET.ParseError as e:
+                    errors.append(f"{os.path.join(dp, f).replace(lang_dir, final_dir)}: {e}")
+        if errors:                                   # keep the working translation, leave the broken build aside
+            return BuildResult(target, total, summary, "", errors + [f"Build kept in {lang_dir}; old version untouched."])
+        backup = ""
+        if os.path.isdir(final_dir):
+            backup = os.path.join(backup_dir, time.strftime("%Y%m%d-%H%M%S"))
+            os.makedirs(backup_dir, exist_ok=True)
+            shutil.move(final_dir, backup)
+        os.replace(lang_dir, final_dir)
+        self._write_about(target, lang, folder, [mods[m] for m in units if any(s == mods[m].name for s, _ in summary)], summary)
+        return BuildResult(target, total, summary, backup, errors)
+
+    def _render(self, install, units, mods, memory: TranslationMemory, keyed_name=None) -> tuple[dict, list, int]:
+        """The language folder content for ``units`` as ``{relative path: XML text}`` (paths below
+        Languages/<Language>/), plus the (mod name, entries) summary and the total.
+        ``keyed_name(mod_id, key)`` may give the Keyed file (relative to Keyed/) of a key;
+        default: one <ModName>.xml per package."""
+        files: dict[str, str] = {}
         # A def defined by several packages: RimWorld keeps the LAST loaded one, so only that
         # package's entries are written (lists as a whole, never spliced from several mods;
         # its untranslated items keep their source). Keyed: the first key wins.
@@ -485,7 +518,7 @@ class RimWorldPlugin(GamePlugin):
                     if dst is None or u.key in keyed_seen:
                         continue
                     keyed_seen.add(u.key)
-                    keyed.append(f"\t<{u.key}>{escape(dst)}</{u.key}>\n")
+                    keyed.append((u.key, f"\t<{u.key}>{escape(dst)}</{u.key}>\n"))
                     n += 1
                     continue
                 if owner.get((u.extra.get("type"), u.extra.get("defName")), mod_id) != mod_id:
@@ -512,35 +545,19 @@ class RimWorldPlugin(GamePlugin):
                     s += f"\t\t<li>{escape(u.prefix + (dst if dst is not None else u.source))}</li>\n"
                     n += dst is not None
                 defs[typ].append(s + f"\t</{base}>\n")
-            if keyed:
-                os.makedirs(os.path.join(lang_dir, "Keyed"), exist_ok=True)
-                with open(os.path.join(lang_dir, "Keyed", prefix + ".xml"), "w", encoding="utf-8") as f:
-                    f.write('<?xml version="1.0" encoding="utf-8"?>\n<LanguageData>\n' + "".join(keyed) + "</LanguageData>\n")
+            by_file: dict[str, list[str]] = collections.OrderedDict()
+            for key, line in keyed:
+                name = (keyed_name(mod_id, key) if keyed_name else None) or prefix + ".xml"
+                by_file.setdefault(os.path.join("Keyed", name), []).append(line)
             for typ, lines in defs.items():
-                d = os.path.join(lang_dir, "DefInjected", typ)
-                os.makedirs(d, exist_ok=True)
-                with open(os.path.join(d, f"{prefix}_{typ}.xml"), "w", encoding="utf-8") as f:
-                    f.write('<?xml version="1.0" encoding="utf-8"?>\n<LanguageData>\n' + "".join(lines) + "</LanguageData>\n")
+                by_file[os.path.join("DefInjected", typ, f"{prefix}_{typ}.xml")] = lines
+            for rel, lines in by_file.items():
+                head = files.pop(rel, '<?xml version="1.0" encoding="utf-8"?>\n<LanguageData>\n')
+                files[rel] = head.removesuffix("</LanguageData>\n") + "".join(lines) + "</LanguageData>\n"
             if n:
                 summary.append((mod.name, n))
                 total += n
-        errors = []
-        for dp, _, fn in os.walk(lang_dir):
-            for f in fn:
-                try:
-                    ET.parse(os.path.join(dp, f))
-                except ET.ParseError as e:
-                    errors.append(f"{os.path.join(dp, f).replace(lang_dir, final_dir)}: {e}")
-        if errors:                                   # keep the working translation, leave the broken build aside
-            return BuildResult(target, total, summary, "", errors + [f"Build kept in {lang_dir}; old version untouched."])
-        backup = ""
-        if os.path.isdir(final_dir):
-            backup = os.path.join(backup_dir, time.strftime("%Y%m%d-%H%M%S"))
-            os.makedirs(backup_dir, exist_ok=True)
-            shutil.move(final_dir, backup)
-        os.replace(lang_dir, final_dir)
-        self._write_about(target, lang, folder, [mods[m] for m in units if any(s == mods[m].name for s, _ in summary)], summary)
-        return BuildResult(target, total, summary, backup, errors)
+        return files, summary, total
 
     def _def_owners(self, install, units, mods) -> dict:
         """(type, defName) -> mod_id of the last loaded package that defines it."""
@@ -583,3 +600,238 @@ class RimWorldPlugin(GamePlugin):
 \t</loadAfter>
 </ModMetaData>
 """)
+
+    # ---------------------------------------------------------------- export
+    # Formats:
+    #  author_folder  <dest>/<ModName>/Languages/<Language>/{Keyed,DefInjected}/... + CREDITS.txt, ready to be
+    #                 copied into the original mod. The files go into the mod's ROOT Languages folder, which
+    #                 RimWorld loads for every game version, so one export serves all version folders. Only if
+    #                 the mod's LoadFolders.xml does not load the root folder for the current version, they go
+    #                 into its "Common" folder (or the last listed load folder). Keyed files keep the names
+    #                 of the mod's English Keyed files.
+    #  standalone_mod <dest>/<ModName> <Language> translation/ : About/About.xml (packageId
+    #                 lokingual.<lang>.<package id>, loadAfter + dependency on the package, the package's
+    #                 supportedVersions), Languages/<Language>/..., CREDITS.txt.
+    #  lokingual_file <dest>/<ModName>.<lang>.lokingual.json (see core.exchange; base class).
+    # Every package is exported on its own (independent of the user's load order). A folder or ZIP of
+    # the same name is only replaced if it is an earlier Lokingual export; otherwise " (2)" … is added.
+    export_formats = EXPORT_FORMATS
+
+    def export_hints(self, mod: ModInfo) -> dict:
+        hints = super().export_hints(mod)
+        r = self._parse(os.path.join(mod.path, "About", "About.xml"))
+        if r is not None:
+            authors = [(li.text or "").strip() for li in r.findall("authors/li") if (li.text or "").strip()]
+            hints["author"] = (r.findtext("author") or "").strip() or ", ".join(authors) or hints["author"]
+            hints["url"] = (r.findtext("url") or "").strip() or hints["url"]
+            hints["license_lines"] = permission_lines(r.findtext("description") or "")
+        hints["license_files"] = sorted(set(hints["license_files"]) |
+                                        {"About/" + f for f in license_files(os.path.join(mod.path, "About"))})
+        return hints
+
+    def export(self, install, units, mods, memory: TranslationMemory, lang, packages, fmt, dest_dir,
+               zip: bool = False, log=None) -> list[str]:
+        if fmt == LOKINGUAL_FILE:
+            return super().export(install, units, mods, memory, lang, packages, fmt, dest_dir, zip, log)
+        if fmt not in (AUTHOR_FOLDER, STANDALONE_MOD):
+            raise ValueError(f"Unknown export format '{fmt}'")
+        folder = self.languages.get(lang)
+        if not folder:
+            raise ValueError(f"RimWorld has no language folder for '{lang}'")
+        from ...core.exchange import credits_text, done_entries
+        log = log or (lambda _m: None)
+        for mid in packages:
+            if mid not in mods or mid not in units:
+                raise ValueError(f"Unknown package '{mid}'")
+        dest_dir = os.path.abspath(dest_dir)
+        check_dest(dest_dir, install, mods)
+        os.makedirs(dest_dir, exist_ok=True)
+        lang_name = folder.split(" (")[0]
+        out: list[str] = []
+        for mid in packages:
+            mod = mods[mid]
+            entries = done_entries(units[mid], memory)
+            keyed_map = self._keyed_files(install, mod) if fmt == AUTHOR_FOLDER else {}
+            files, _summary, total = self._render(install, {mid: units[mid]}, {mid: mod}, memory,
+                                                  keyed_name=lambda _m, key: keyed_map.get(key))
+            if not entries or not total:
+                log(f"{mod.name}: nothing translated – skipped")
+                continue
+            bad = []
+            for rel, text in files.items():
+                try:
+                    ET.fromstring(text.encode("utf-8"))
+                except ET.ParseError as e:
+                    bad.append(f"{rel}: {e}")
+            if bad:
+                log(f"{mod.name}: invalid XML, skipped – " + "; ".join(bad))
+                continue
+            if fmt == AUTHOR_FOLDER:
+                base = export_base_name(mod, mods)
+                lang_rel = os.path.join(self._languages_root(install, mod), "Languages", folder)
+            else:
+                base = export_base_name(mod, mods, f"{mod.name} {lang_name} translation")
+                lang_rel = os.path.join("Languages", folder)
+            staging = tempfile.mkdtemp(prefix=".lokingual-export-", dir=dest_dir)
+            try:
+                root = os.path.join(staging, base)
+                for rel, text in files.items():
+                    path = os.path.join(root, lang_rel, rel)
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(text)
+                credits = credits_text(mod, lang_name, entries)
+                with open(os.path.join(root, "CREDITS.txt"), "w", encoding="utf-8") as f:
+                    f.write(credits)
+                if fmt == STANDALONE_MOD:
+                    self._write_export_about(root, install, mod, lang, lang_name, credits)
+                if zip:
+                    target = self._free_path(os.path.join(dest_dir, base + ".zip"), base)
+                    tmp_zip = os.path.join(staging, "out.zip")
+                    with zipfile.ZipFile(tmp_zip, "w", zipfile.ZIP_DEFLATED) as z:
+                        for dp, _dirs, fn in os.walk(root):
+                            for name in sorted(fn):
+                                full = os.path.join(dp, name)
+                                z.write(full, os.path.relpath(full, staging))
+                    os.replace(tmp_zip, target)
+                else:
+                    target = self._free_path(os.path.join(dest_dir, base), base)
+                    if os.path.isdir(target):
+                        shutil.rmtree(target)       # an earlier Lokingual export of this package
+                    os.replace(root, target)
+            finally:
+                shutil.rmtree(staging, ignore_errors=True)
+            out.append(target)
+            log(f"{mod.name}: {total} entries -> {target}")
+        return out
+
+    def _keyed_files(self, install, mod: ModInfo) -> dict[str, str]:
+        """Keyed key -> its file relative to the mod's English Keyed folder (first one in load order)."""
+        out: dict[str, str] = {}
+        try:
+            files = self._xml_files(mod.path, self._version(install), self._active(install))
+        except (OSError, ET.ParseError):
+            return out
+        marker = os.path.join("English", "Keyed") + os.sep
+        for kind, f in files:
+            if kind != "keyed" or marker not in f:
+                continue
+            rel = f.rpartition(marker)[2]
+            r = self._parse(f)
+            for e in (r if r is not None else []):
+                if isinstance(e.tag, str):
+                    out.setdefault(e.tag, rel)
+        return out
+
+    def _languages_root(self, install, mod: ModInfo) -> str:
+        """Folder (relative to the mod) whose Languages folder receives an author export: the root,
+        unless the mod's LoadFolders.xml does not load the root for the current version."""
+        has_lf = any(f.lower() == "loadfolders.xml" for f in os.listdir(mod.path)) if os.path.isdir(mod.path) else False
+        if not has_lf:
+            return ""
+        try:
+            folders = self._load_folders(mod.path, self._version(install), self._active(install))
+        except (OSError, ET.ParseError):
+            return ""
+        if not folders or "" in folders:
+            return ""
+        common = next((f for f in folders if f.lower() == "common"), None)
+        return common or folders[-1]
+
+    EXPORT_AUTHOR = "Lokingual (machine translation)"
+
+    @classmethod
+    def _export_entry_ok(cls, rel: str, read) -> bool:
+        """``rel`` (relative to an export folder, "/" separated) is something an export writes."""
+        parts = [p for p in rel.split("/") if p]
+        if parts == ["CREDITS.txt"]:
+            return True
+        if "Languages" in parts[:-1] and parts.index("Languages") <= 2:
+            return True                              # Languages/… or <load folder>/Languages/…
+        if parts == ["About", "About.xml"]:
+            return f"<author>{cls.EXPORT_AUTHOR}</author>" in read()
+        return False
+
+    @classmethod
+    def _is_lokingual_export(cls, path: str, base: str) -> bool:
+        """An earlier export: CREDITS.txt with the Lokingual line and NOTHING else than what an
+        export writes. A real mod (own About.xml, Defs, Assemblies …) is never one, even when an
+        author-folder export was copied into it."""
+        marker = "Machine translated with Lokingual"
+        try:
+            if os.path.isdir(path):
+                with open(os.path.join(path, "CREDITS.txt"), encoding="utf-8") as f:
+                    if marker not in f.read():
+                        return False
+                for dp, _dirs, fn in os.walk(path):
+                    for name in fn:
+                        full = os.path.join(dp, name)
+                        rel = os.path.relpath(full, path).replace(os.sep, "/")
+                        if not cls._export_entry_ok(rel, lambda: open(full, encoding="utf-8", errors="replace").read()):
+                            return False
+                return True
+            if os.path.isfile(path) and path.endswith(".zip"):
+                with zipfile.ZipFile(path) as z:
+                    if marker not in z.read(f"{base}/CREDITS.txt").decode("utf-8", "replace"):
+                        return False
+                    for name in z.namelist():
+                        if name.endswith("/"):
+                            continue
+                        head, _, rel = name.partition("/")
+                        if head != base or not cls._export_entry_ok(
+                                rel, lambda n=name: z.read(n).decode("utf-8", "replace")):
+                            return False
+                    return True
+        except (OSError, KeyError, zipfile.BadZipFile, UnicodeDecodeError):
+            return False
+        return False
+
+    def _free_path(self, path: str, base: str) -> str:
+        """``path`` if it is free or an earlier Lokingual export, else ``name (2)`` …"""
+        if not os.path.exists(path) or self._is_lokingual_export(path, base):
+            return path
+        stem, ext = (path[:-4], ".zip") if path.endswith(".zip") else (path, "")
+        n = 2
+        while os.path.exists(f"{stem} ({n}){ext}"):
+            n += 1
+        return f"{stem} ({n}){ext}"
+
+    @staticmethod
+    def export_package_id(lang: str, package_id: str, mod_id: str = "") -> str:
+        """``lokingual.<lang>.<package id>`` reduced to what RimWorld accepts (letters, digits,
+        single dots, at most 60 characters)."""
+        lang_s = re.sub(r"[^a-z0-9]", "", lang.lower()) or "lang"
+        pid = re.sub(r"\.+", ".", re.sub(r"[^a-z0-9.]", "", (package_id or mod_id).lower())).strip(".") or "package"
+        full = f"lokingual.{lang_s}.{pid}"
+        if len(full) > 60:
+            digest = hashlib.sha1(full.encode()).hexdigest()[:8]
+            full = full[:51].rstrip(".") + "." + digest
+        return full
+
+    def _write_export_about(self, root, install, mod: ModInfo, lang, lang_name, credits) -> None:
+        orig = self._parse(os.path.join(mod.path, "About", "About.xml"))
+        versions = [(li.text or "").strip() for li in (orig.findall("supportedVersions/li") if orig is not None else [])]
+        versions = [v for v in versions if v] or [self._version(install)]
+        meta = ET.Element("ModMetaData")
+        ET.SubElement(meta, "name").text = f"{mod.name} – {lang_name} translation"
+        ET.SubElement(meta, "author").text = self.EXPORT_AUTHOR
+        ET.SubElement(meta, "packageId").text = self.export_package_id(lang, mod.package_id, mod.mod_id)
+        sv = ET.SubElement(meta, "supportedVersions")
+        for v in versions:
+            ET.SubElement(sv, "li").text = v
+        ET.SubElement(meta, "description").text = (
+            f"{lang_name} translation of {mod.name}. Requires the original mod; load it after the original.\n\n"
+            + credits)
+        if mod.package_id:
+            deps = ET.SubElement(ET.SubElement(meta, "modDependencies"), "li")
+            ET.SubElement(deps, "packageId").text = mod.package_id
+            ET.SubElement(deps, "displayName").text = mod.name
+            if "steamcommunity.com" in (mod.url or ""):
+                ET.SubElement(deps, "steamWorkshopUrl").text = mod.url
+            elif mod.url:
+                ET.SubElement(deps, "downloadUrl").text = mod.url
+            ET.SubElement(ET.SubElement(meta, "loadAfter"), "li").text = mod.package_id
+        ET.indent(meta, "\t")
+        os.makedirs(os.path.join(root, "About"), exist_ok=True)
+        with open(os.path.join(root, "About", "About.xml"), "w", encoding="utf-8") as f:
+            f.write('<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(meta, encoding="unicode") + "\n")

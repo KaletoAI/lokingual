@@ -1,20 +1,22 @@
 """Review and edit translations of a workspace (one row per unique source string)."""
 from __future__ import annotations
 
+import html
+import re
 from typing import Any
 
 from PySide6.QtCore import (QAbstractTableModel, QEvent, QItemSelectionModel, QModelIndex, QObject, QSize,
                             QPersistentModelIndex, QSortFilterProxyModel, Qt, Signal)
-from PySide6.QtGui import QBrush, QColor, QKeyEvent, QKeySequence, QShortcut
+from PySide6.QtGui import QBrush, QColor, QHelpEvent, QKeyEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFormLayout, QHBoxLayout, QHeaderView, QLabel,
                                QFrame, QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea,
-                               QSplitter, QTableView, QVBoxLayout, QWidget)
+                               QSplitter, QTableView, QToolTip, QVBoxLayout, QWidget)
 
 from ..core.config import short_model
 from ..core.masking import placeholders, placeholders_ok
 from ..core.memory import DONE, LEGACY, STATUSES
-from ..core.workspace import Workspace
-from .util import NO_MODEL, model_label
+from ..core.workspace import Workspace, _suggestion
+from .util import NO_MODEL, FitScrollBody, model_label
 
 COLUMNS = ("Status", "Source", "Translation", "Model", "Packages")
 COL_STATUS, COL_SOURCE, COL_TRANSLATION, COL_MODEL, COL_PACKAGES = range(len(COLUMNS))
@@ -24,6 +26,16 @@ ALL_MODELS = None                                  # model filter: any model
 STATUS_COLORS = {"open": "#9e9e9e", "translated": "#4caf50", "reviewed": "#2196f3", "refused": "#ff9800",
                  "failed": "#f44336", "stale": "#9c27b0"}
 ROW_ROLE = Qt.ItemDataRole.UserRole + 1
+RULE_REF = re.compile(r"\[([A-Za-z_][\w.]*)\]")      # [keyword] in grammar rule texts (as in core.units)
+NOT_TRANSLATED = "not translated yet"
+RULE_TIP_VALUES = 12                               # values shown per keyword in a tooltip
+RULE_INFO_VALUES = 4                               # ... and in the info panel
+SUGGESTION_BUTTONS = {                             # suggestion_source -> (button text, what it is)
+    "previous": ("Use previous translation", "The translation before it was replaced or reset"),
+    "stale": ("Use stale suggestion", "The translation of the old source text (the source changed since)"),
+    "last_output": ("Use last model output", "What the model returned in the last failed attempt "
+                                             "(rejected by the checks – review it carefully)"),
+}
 
 
 def _one_line(text: str) -> str:
@@ -154,7 +166,21 @@ def model_info(r: dict) -> str:
         text += f" · provider: {r['provider']}"
     if r.get("backfilled"):
         text += " (assigned afterwards – the real model is unknown)"
+    if r.get("revalidated"):
+        text += " (accepted later: the output passes the current checks)"
     return text
+
+
+def context_text(r: dict) -> str:
+    """The "Context:" value; grammar rule lines are explained (the raw value is just "rule")."""
+    ctx = r.get("context") or ""
+    if ctx == "rule":
+        kw, where = r.get("rule_keyword") or "", r.get("def") or ""
+        text = "grammar rule line"
+        if kw:
+            text += f" – defines [{kw}]"
+        return text + (f" ({where})" if where else "")
+    return ctx or "–"
 
 
 def attempt_info(r: dict) -> str:
@@ -168,17 +194,36 @@ def attempt_info(r: dict) -> str:
     return f"{text} ({r.get('status')})"
 
 
-def row_fields(e: dict) -> dict:
-    """Row values (as in Workspace.strings) of a memory entry."""
+def row_fields(e: dict, source: str = "") -> dict:
+    """Row values (as in Workspace.strings) of a memory entry for ``source``."""
     status = e.get("status", "open")
     done = status in DONE
-    return {"translation": e.get("dst", ""), "status": status,
+    fields = {"translation": e.get("dst", ""), "status": status,
             "model": e.get("model", "") if done else "", "provider": e.get("provider", "") if done else "",
             "attempt_model": "" if done else (e.get("attempt_model") or e.get("model", "")),
             "attempt_provider": "" if done else (e.get("attempt_provider") or e.get("provider", "")),
             "backfilled": bool(e.get("backfilled")),
             "previous": dict(e.get("previous") or {}), "suggestion": e.get("suggestion", ""),
-            "last_output": e.get("last_output", ""), "refused_by": list(e.get("refused_by", []))}
+            "last_output": e.get("last_output", ""), "refused_by": list(e.get("refused_by", [])),
+            "revalidated": bool(e.get("revalidated"))}
+    fields["suggestion_source"], fields["suggestion_text"] = _suggestion({**fields, "source": source})
+    return fields
+
+
+def rule_lines(values: list[tuple[str, str | None]], limit: int) -> list[str]:
+    """'english → translation' (or 'not translated yet') per value, at most ``limit`` (+ '… N more')."""
+    out = [f"{en} → {tr if tr else NOT_TRANSLATED}" for en, tr in values[:limit]]
+    if len(values) > limit:
+        out.append(f"… {len(values) - limit} more")
+    return out
+
+
+def keyword_at(text: str, column: int) -> str | None:
+    """The [keyword] at ``column`` of a line (the cursor may sit on either side of a character)."""
+    for m in RULE_REF.finditer(text):
+        if m.start() <= column <= m.end():
+            return m.group(1)
+    return None
 
 
 class ReviewFilter(QSortFilterProxyModel):
@@ -242,6 +287,7 @@ class ReviewWindow(QWidget):
         self._next_target: int | None = None       # source row "Next" goes to when nothing is selected
         self._next_hint = 0                        # fallback proxy row for "Next" when nothing is selected
         self._syncing = False                      # True while the window moves the selection itself
+        self._rule_cache: dict[str, dict] = {}     # source -> Workspace.rule_values (for the shown row)
         self._build_ui()
         self._fill_packages()
         self._fill_models()
@@ -261,7 +307,7 @@ class ReviewWindow(QWidget):
         editor_scroll.setWidgetResizable(True)
         editor_scroll.setFrameShape(QFrame.Shape.NoFrame)
         editor_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        editor_scroll.setWidget(self._build_editor())
+        editor_scroll.setWidget(self._build_editor())      # sized by need, not by the editors' preferred size
         editor_scroll.setMinimumHeight(120)
         self.editor_scroll = editor_scroll
         splitter.addWidget(editor_scroll)
@@ -334,7 +380,7 @@ class ReviewWindow(QWidget):
         return self.table
 
     def _build_editor(self) -> QWidget:
-        box = QWidget(self)
+        box = FitScrollBody(self)
         layout = QVBoxLayout(box)
         layout.setContentsMargins(0, 0, 0, 0)
         self.source_edit = CompactEdit(4, box)
@@ -342,6 +388,8 @@ class ReviewWindow(QWidget):
         self.translation_edit = CompactEdit(5, box)
         self.translation_edit.setPlaceholderText("Translation")
         self.translation_edit.installEventFilter(self)
+        for edit in (self.source_edit, self.translation_edit):
+            edit.viewport().installEventFilter(self)       # tooltips with the values of [keywords]
         self.context_label = self._info_label(box)
         self.refused_label = self._info_label(box)
         self.model_info_label = self._info_label(box)
@@ -349,10 +397,14 @@ class ReviewWindow(QWidget):
         self.previous_label = self._info_label(box)
         self.suggestion_label = self._info_label(box)
         self.last_output_label = self._info_label(box)
+        self.rule_words_label = self._info_label(box)
+        self.rule_words_label.setToolTip("Values of the [keywords] the source uses (grammar rules) and their "
+                                         "translations – hover a [keyword] in the text for all of them")
         form = QFormLayout()
         form.addRow("Source:", self.source_edit)
         form.addRow("Translation:", self.translation_edit)
         form.addRow("Context:", self.context_label)
+        form.addRow("Rule words:", self.rule_words_label)
         self._editor_form = form
         form.addRow("Translated by:", self.model_info_label)
         form.addRow("Last attempt:", self.attempt_label)
@@ -364,13 +416,62 @@ class ReviewWindow(QWidget):
         return box
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:
-        """Ctrl+Enter inside the editor = save as reviewed and next (also works without an active window)."""
+        """Ctrl+Enter inside the editor = save as reviewed and next (also works without an active window);
+        hovering a [keyword] in the source or translation shows its rule values."""
+        if event.type() == QEvent.Type.ToolTip and isinstance(event, QHelpEvent):
+            for edit in (self.source_edit, self.translation_edit):
+                if obj is edit.viewport():
+                    tip = self.rule_tooltip_at(edit, event.pos())
+                    if tip:
+                        QToolTip.showText(event.globalPos(), tip, obj)
+                    else:
+                        QToolTip.hideText()
+                    return True
         if (obj is self.translation_edit and event.type() == QEvent.Type.KeyPress
                 and isinstance(event, QKeyEvent) and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
                 and event.modifiers() & Qt.KeyboardModifier.ControlModifier):
             self.save_and_next()
             return True
         return super().eventFilter(obj, event)
+
+    # ---------------------------------------------------------- rule words
+    def rule_values(self, source: str | None = None) -> dict[str, list[tuple[str, str | None]]]:
+        """Workspace.rule_values of ``source`` (default: the shown row), cached per source."""
+        if source is None:
+            r = self.current_row()
+            if r is None:
+                return {}
+            source = r["source"]
+        if source not in self._rule_cache:
+            try:
+                self._rule_cache[source] = self.ws.rule_values(source) or {}
+            except Exception:                      # never let a tooltip break the window
+                self._rule_cache[source] = {}
+        return self._rule_cache[source]
+
+    def rule_tooltip(self, keyword: str) -> str:
+        """Rich-text tooltip for [keyword] of the shown row ('' if it is no rule keyword of the source)."""
+        values = self.rule_values().get(keyword)
+        if not values:
+            return ""
+        lines = [html.escape(line).replace(html.escape(NOT_TRANSLATED), f"<i>{NOT_TRANSLATED}</i>")
+                 for line in rule_lines(values, RULE_TIP_VALUES)]
+        return f"<b>[{html.escape(keyword)}]</b><br>" + "<br>".join(lines)
+
+    def rule_tooltip_at(self, edit: QPlainTextEdit, pos) -> str:
+        cursor = edit.cursorForPosition(pos)
+        rect = edit.cursorRect(cursor)
+        if abs(rect.center().y() - pos.y()) > rect.height():      # below the last line
+            return ""
+        keyword = keyword_at(cursor.block().text(), cursor.positionInBlock())
+        return self.rule_tooltip(keyword) if keyword else ""
+
+    def _show_rule_words(self, r: dict) -> None:
+        values = self.rule_values(r["source"]) if r else {}
+        lines = [f"[{kw}]: " + "; ".join(rule_lines(vals, RULE_INFO_VALUES))
+                 for kw, vals in values.items() if vals]
+        self.rule_words_label.setText("\n".join(lines))
+        self._editor_form.setRowVisible(self.rule_words_label, bool(lines))
 
     @staticmethod
     def _info_label(parent: QWidget) -> QLabel:
@@ -576,7 +677,7 @@ class ReviewWindow(QWidget):
 
     def _show_info(self, r: dict | None) -> None:
         r = r or {}
-        self.context_label.setText(r.get("context") or "–")
+        self.context_label.setText(context_text(r))
         self.refused_label.setText(", ".join(r.get("refused_by") or []) or "–")
         self.model_info_label.setText(model_info(r) if r else "–")
         self.attempt_label.setText(attempt_info(r) if r else "–")
@@ -587,9 +688,29 @@ class ReviewWindow(QWidget):
                                         f"{prev.get('status', '')})")
         else:
             self.previous_label.setText("–")
+        self._editor_form.setRowVisible(self.previous_label, self.previous_label.text() != "–")
         self.suggestion_label.setText(r.get("suggestion") or "–")
         self.last_output_label.setText(r.get("last_output") or "–")
-        self.use_suggestion_btn.setEnabled(bool(r.get("suggestion")))
+        for label in (self.refused_label, self.suggestion_label, self.last_output_label):
+            self._editor_form.setRowVisible(label, label.text() != "–")      # empty rows take no room
+        self._show_rule_words(r)
+        self._update_suggestion_button(r)
+
+    def suggestion(self, r: dict | None = None) -> tuple[str, str]:
+        """(suggestion_source, text) the "Use …" button offers for a row ("", "" = none)."""
+        r = self.current_row() if r is None else r
+        if not r:
+            return "", ""
+        if "suggestion_source" not in r:                    # rows built elsewhere: compute like the workspace
+            return _suggestion({"previous": {}, "suggestion": "", "last_output": "", **r})
+        return r.get("suggestion_source") or "", r.get("suggestion_text") or ""
+
+    def _update_suggestion_button(self, r: dict) -> None:
+        kind, text = self.suggestion(r) if r else ("", "")
+        label, what = SUGGESTION_BUTTONS.get(kind, ("Use suggestion", ""))
+        self.use_suggestion_btn.setText(label)
+        self.use_suggestion_btn.setEnabled(bool(text))
+        self.use_suggestion_btn.setToolTip(f"{what}:\n{text}" if text else "No suggestion for this string")
 
     def _next_source(self) -> int | None:
         """Source row "Next" goes to, determined before any action that may re-sort or filter."""
@@ -607,9 +728,10 @@ class ReviewWindow(QWidget):
 
     # --------------------------------------------------------------- actions
     def use_suggestion(self) -> None:
-        r = self.current_row()
-        if r and r.get("suggestion"):
-            self.translation_edit.setPlainText(r["suggestion"])
+        """Put the offered suggestion (previous translation, stale suggestion or last output) into the editor."""
+        _kind, text = self.suggestion()
+        if text:
+            self.translation_edit.setPlainText(text)
 
     def save_current(self) -> bool:
         """Save the editor text as human-reviewed. Returns True if saved."""
@@ -677,7 +799,7 @@ class ReviewWindow(QWidget):
                 row = self.model.row_dict(i)
                 e = self.ws.memory.get(row["source"]) or {}
                 status, dst = e.get("status", "open"), e.get("dst", "")
-                fields = row_fields(e)
+                fields = row_fields(e, row["source"])
                 if any(row.get(k) != v for k, v in fields.items()):
                     self.model.update_row(i, **fields)
         finally:
@@ -686,12 +808,13 @@ class ReviewWindow(QWidget):
 
     def reload_from_memory(self) -> None:
         """After a translation run: show the new memory state in all rows (unsaved edits stay)."""
+        self._rule_cache.clear()                   # translations of rule words may have changed
         self._sync_rows_from_memory()
         if self._current is not None and not self.is_dirty():
             e = self.ws.memory.get(self.model.row_dict(self._current)["source"]) or {}
             self._syncing = True
             try:
-                self.model.update_row(self._current, **row_fields(e))
+                self.model.update_row(self._current, **row_fields(e, self.model.row_dict(self._current)["source"]))
             finally:
                 self._syncing = False
             row, self._current = self._current, None
@@ -745,10 +868,11 @@ class ReviewWindow(QWidget):
             return
         old_proxy_row = self._proxy_of(row)
         source = self.model.row_dict(row)["source"]
+        self._rule_cache.clear()                   # the saved text may be a value of a rule word
         e = self.ws.memory.get(source) or {}
         self._syncing = True                       # the row may leave the filter; keep the editor on it
         try:
-            self.model.update_row(row, **row_fields(e))
+            self.model.update_row(row, **row_fields(e, source))
         finally:
             self._syncing = False
         proxy_row = self._proxy_of(row)

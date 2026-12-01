@@ -6,15 +6,15 @@ from typing import Any, Callable
 
 from PySide6.QtCore import (QAbstractTableModel, QByteArray, QCoreApplication, QModelIndex, QPersistentModelIndex, QSettings,
                             QSortFilterProxyModel, Qt, Signal)
-from PySide6.QtGui import QAction, QCloseEvent, QKeySequence
+from PySide6.QtGui import QAction, QCloseEvent, QKeySequence, QResizeEvent
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QDockWidget, QHBoxLayout, QHeaderView,
                                QLabel, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
-                               QStackedWidget, QTableView, QToolBar, QVBoxLayout, QWidget)
+                               QSizePolicy, QStackedWidget, QTableView, QToolBar, QVBoxLayout, QWidget)
 
 from ..core.config import Config
 from ..core.workspace import LANG_NAMES, PackageStatus, Workspace, WorkspaceError
 from ..plugins import load_plugins
-from .util import OUTPUT_FACTOR, approx_cost, clean_price, estimate_cost, format_cost
+from .util import OUTPUT_FACTOR, ElidedCombo, approx_cost, clean_price, estimate_cost, format_cost
 from .workers import Job
 
 SETTINGS_ORG = "Lokingual"
@@ -149,6 +149,67 @@ class WaitDialog(QDialog):
             event.ignore()
 
 
+# ---------------------------------------------------------------------------- status bar
+class ElidedLabel(QLabel):
+    """One line of segments; segments marked elidable (paths) are shortened in the middle to fit, the
+    others stay whole. ``text()`` and the tooltip give the full text."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._segments: list[tuple[str, bool]] = []
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(40)
+
+    def set_segments(self, segments: list[tuple[str, bool]], tooltip: str | None = None) -> None:
+        self._segments = [(str(t), bool(e)) for t, e in segments]
+        self.setToolTip(tooltip if tooltip is not None else self.text())
+        self._relayout()
+
+    def setText(self, text: str) -> None:       # noqa: N802 (Qt name)
+        self.set_segments([(text, True)])
+
+    def text(self) -> str:                         # noqa: D401 – the full, unelided text
+        return "".join(t for t, _ in self._segments)
+
+    def shown_text(self) -> str:
+        """What is actually displayed (possibly elided)."""
+        return super().text()
+
+    def minimumSizeHint(self):
+        hint = super().minimumSizeHint()
+        hint.setWidth(40)
+        return hint
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._relayout()
+
+    def _relayout(self) -> None:
+        fm = self.fontMetrics()
+        width = max(0, self.contentsRect().width() - 4)
+        full = self.text()
+        if fm.horizontalAdvance(full) <= width:
+            QLabel.setText(self, full)
+            return
+        fixed = sum(fm.horizontalAdvance(t) for t, e in self._segments if not e)
+        elidable = [t for t, e in self._segments if e]
+        total = sum(fm.horizontalAdvance(t) for t in elidable) or 1
+        room = max(0, width - fixed)
+        parts = []
+        for t, e in self._segments:
+            if e:
+                share = int(room * fm.horizontalAdvance(t) / total)
+                parts.append(fm.elidedText(t, Qt.TextElideMode.ElideMiddle, max(share, fm.horizontalAdvance("…"))))
+            else:
+                parts.append(t)
+        text = "".join(parts)
+        if fm.horizontalAdvance(text) > width:          # even the fixed parts do not fit: cut at the end
+            text = fm.elidedText(text, Qt.TextElideMode.ElideRight, width)
+        QLabel.setText(self, text)
+
+
 # ---------------------------------------------------------------------------- main window
 class MainWindow(QMainWindow):
     workspace_changed = Signal()
@@ -212,8 +273,9 @@ class MainWindow(QMainWindow):
             self.stack.addWidget(page)
         self.setCentralWidget(self.stack)
         self._build_log_dock()
-        self.status_label = QLabel()
-        self.status_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        # paths are elided in the middle; "Target: …" is a permanent widget at the right and never overlapped
+        self.status_label = ElidedLabel()
+        self.status_label.setContentsMargins(6, 0, 0, 0)         # not glued to the window edge
         self.statusBar().addWidget(self.status_label, 1)
         self.resize(1000, 650)
 
@@ -223,7 +285,13 @@ class MainWindow(QMainWindow):
         bar.setMovable(False)
         self.addToolBar(bar)
         bar.addWidget(QLabel(" Game: "))
-        self.game_combo = QComboBox()
+        # "RimWorld (1.6.4871 rev600)" is shortened in the middle when the window is narrow, so the
+        # actions (Settings… last) stay in the toolbar instead of moving into the "»" overflow
+        self.game_combo = ElidedCombo()
+        self.game_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.game_combo.setMinimumContentsLength(11)
+        self.toolbar = bar
+        self.game_combo.currentTextChanged.connect(self.game_combo.setToolTip)
         self._fill_games()
         self.game_combo.currentIndexChanged.connect(self._on_game_changed)
         bar.addWidget(self.game_combo)
@@ -238,6 +306,9 @@ class MainWindow(QMainWindow):
         self.build_action = self._action(bar, "Deploy", self.start_build,
                                          "Deploy: write the translation mod into the game")
         self.deploy_action = self.build_action
+        self.export_action = self._action(bar, "Export…", self.open_export,
+                                          "Export translations of the selected packages to share them "
+                                          "(folder for the mod author, standalone mod or Lokingual file)")
         bar.addSeparator()
         self.settings_action = self._action(bar, "Settings…", self.open_settings, "Paths, language, providers")
         spacer = QWidget()
@@ -245,6 +316,7 @@ class MainWindow(QMainWindow):
         bar.addWidget(spacer)
         # the target language lives in the status bar, so a narrow window never hides it in the toolbar overflow
         self.language_label = QLabel()
+        self.language_label.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
         self.statusBar().addPermanentWidget(self.language_label)
         self._build_menu()
 
@@ -262,6 +334,7 @@ class MainWindow(QMainWindow):
         menu.addAction(self.translate_action)
         menu.addAction(self.review_action)
         menu.addAction(self.build_action)
+        menu.addAction(self.export_action)
         menu.setToolTipsVisible(True)
         self.translation_menu = menu
         tools = self.menuBar().addMenu("&Tools")
@@ -276,6 +349,28 @@ class MainWindow(QMainWindow):
         help_menu = self.menuBar().addMenu("&Help")
         self.about_action = help_menu.addAction("About Lokingual")
         self.about_action.triggered.connect(lambda _checked=False: self.show_about())
+
+    def resizeEvent(self, event: QResizeEvent) -> None:      # noqa: N802 (Qt name)
+        super().resizeEvent(event)
+        self._fit_game_combo()
+
+    def _fit_game_combo(self) -> None:
+        """The game combo takes what the toolbar has left (its full text if possible, else it is
+        elided), so the actions never move into the "»" overflow menu."""
+        combo = getattr(self, "game_combo", None)
+        if combo is None:
+            return
+        texts = [combo.itemText(i) for i in range(combo.count())] or [""]
+        full = combo.minimumSizeHint().width() + max(combo.fontMetrics().horizontalAdvance(t) for t in texts) \
+            - combo.fontMetrics().horizontalAdvance("x" * combo.minimumContentsLength())
+        bar = self.toolbar
+        items = [bar.widgetForAction(a) for a in bar.actions() if a.isVisible()]     # hidden in "»" too
+        items = [w for w in items if w is not None and w is not combo
+                 and w.sizePolicy().horizontalPolicy() != QSizePolicy.Policy.Expanding]
+        spacing = bar.layout().spacing() if bar.layout() else 4
+        others = sum(w.sizeHint().width() + spacing for w in items)
+        room = bar.width() - others - 2 * bar.contentsMargins().left() - 24
+        combo.setFixedWidth(max(combo.minimumSizeHint().width(), min(full, room)))
 
     def show_about(self) -> None:
         QMessageBox.about(self, "About Lokingual",
@@ -376,6 +471,9 @@ class MainWindow(QMainWindow):
         if current is not None:
             self._select_game(current)
         self.game_combo.blockSignals(False)
+        self.game_combo.setToolTip(self.game_combo.currentText())
+        if hasattr(self, "toolbar"):
+            self._fit_game_combo()
 
     def _detected_version(self, pid: str) -> str:
         try:
@@ -542,6 +640,7 @@ class MainWindow(QMainWindow):
     def _update_language_label(self) -> None:
         lang = self.cfg.get("target_language", "")
         self.language_label.setText(f"Target: {LANG_NAMES.get(lang, lang)} ({lang}) ")
+        self.language_label.setToolTip("Target language (change it in Settings > General)")
 
     def _update_status_bar(self) -> None:
         ws = self.workspace
@@ -550,8 +649,10 @@ class MainWindow(QMainWindow):
             return
         mem = ws.memory
         version = f" ({ws.install.version})" if ws.install.version else ""
-        self.status_label.setText(f"{ws.install.path}{version}  ·  Memory: {mem.path}  ·  "
-                                  f"{len(mem.entries):,} strings in memory")
+        count = f"{len(mem.entries):,} strings in memory"
+        self.status_label.set_segments(
+            [(ws.install.path, True), (f"{version}  ·  Memory: ", False), (mem.path, True), (f"  ·  {count}", False)],
+            tooltip=f"Game: {ws.install.path}{version}\nMemory file: {mem.path}\n{count}")
 
     def _update_actions(self) -> None:
         busy = self.is_busy()
@@ -563,6 +664,7 @@ class MainWindow(QMainWindow):
         self.translate_action.setEnabled(scanned and not busy and not reviewing)
         self.review_action.setEnabled(scanned and not busy)
         self.build_action.setEnabled(scanned and not busy and not reviewing)
+        self.export_action.setEnabled(scanned and not busy)
         self.backfill_action.setEnabled(has_ws and not busy and not reviewing)
         self.settings_action.setEnabled(not busy and not reviewing)
         self.game_combo.setEnabled(not busy and not reviewing)
@@ -712,6 +814,17 @@ class MainWindow(QMainWindow):
         review = self._review
         if review is not None and hasattr(review, "reload_from_memory"):
             review.reload_from_memory()
+
+    def open_export(self) -> QWidget | None:
+        """Translation > Export…: the selected packages are preselected in the export dialog."""
+        if self.workspace is None or self.is_busy() or not self._scanned:
+            return None
+        from .export_dialog import ExportDialog
+        dialog = ExportDialog(self.workspace, self.selected_packages(), self)
+        dialog.finished.connect(lambda _result: (self._forget(dialog), dialog.deleteLater()))
+        self._keep(dialog)
+        dialog.open()
+        return dialog
 
     def open_backfill(self) -> None:
         """Tools > Assign model to translations without model…: count first, then the user confirms."""

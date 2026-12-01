@@ -7,33 +7,47 @@ provider (URL, and the key when OK is pressed) so only another model has to be p
 All config edits happen on a deep copy and are written back only on OK.
 API keys are the exception: they go straight to the OS keyring when "Save key" is pressed.
 Enter never closes the dialog (OK only by click or Ctrl+Enter).
+
+Reasoning: "Test reasoning…" sends a few tiny requests (after a cost confirmation) to find out which
+request switch the provider's model honours; the result and the chosen mode are stored in the draft
+(``providers[name]["reasoning"]``). A manual ``request_extra`` from the config file is shown and kept.
 """
 from __future__ import annotations
 
 import copy
+import json
 import math
 import os
 from decimal import Decimal
 from urllib.parse import urlsplit
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QKeyEvent
+from PySide6.QtGui import QColor, QKeyEvent
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QLabel,
-    QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
-    QTabWidget, QVBoxLayout, QWidget,
+    QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGroupBox,
+    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
+    QScrollArea, QSizePolicy, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
+from ..core import reasoning
 from ..core import secrets as keystore
-from ..core.config import Config, clean_price, duplicate_name, is_legacy_provider, make_provider, \
-    short_model
+from ..core.config import Config, clean_context, clean_price, duplicate_name, is_legacy_provider, \
+    make_provider, short_model
 from ..plugins import load_plugins
-from ..core.llm import ModelInfo
+from ..core.llm import ModelInfo, OpenAICompatible
+from ..core.workspace import LANG_NAMES
 from .model_picker import INFO_ROLE, InfoDelegate, SearchableCombo, chat_models, fetch_models, info_price
-from .util import format_price, short_price
+from .util import approx_cost, format_price, short_price
+from .workers import Job
 
 BATCH_MIN, BATCH_MAX = 200, 20000
-FORM_KEYS = ("url", "model", "price", "context")          # provider settings edited by the form; others are kept
+DEFAULT_BATCH = 2000
+# provider settings edited by the form; others (reasoning, request_extra, …) are kept
+FORM_KEYS = ("url", "model", "price", "context", "batch_tokens")
+DUPLICATE_DROPS = ("reasoning",)                          # not copied by "Duplicate" (tested for another model)
+REASONING_LABELS = {"default": "Model default", "off": "Off", "low": "Low", "medium": "Medium", "high": "High"}
+RUN_TEST_FIRST = "Run the test first"
+BATCH_HINT = "Smaller batches finish faster (gateway timeouts), larger batches have less overhead"
 OBSOLETE_KEYS = ("models", "prices", "price_per_1k")      # old multi-model settings, dropped when saved
 
 
@@ -89,7 +103,7 @@ def price_text(value: float | None) -> str:
 
 
 def parse_provider(name: str, url: str, model: str, price_in: object = None, price_out: object = None,
-                   context: object = None) -> tuple[str, dict]:
+                   context: object = None, batch_tokens: object = None) -> tuple[str, dict]:
     """Validate form input and return (name, provider settings). Raises ProviderError.
 
     Prices are USD per 1M tokens; both empty = unknown. Only one of them filled is an error (the other
@@ -102,7 +116,15 @@ def parse_provider(name: str, url: str, model: str, price_in: object = None, pri
     if (p_in is None) != (p_out is None):
         raise ProviderError("Enter both the input and the output price, or leave both empty (price unknown).")
     price = {"in": p_in, "out": p_out} if p_in is not None else None
-    return name, make_provider(url, (model or "").strip(), price, context)
+    return name, _with_batch(make_provider(url, (model or "").strip(), price, context), batch_tokens)
+
+
+def _with_batch(provider: dict, batch_tokens: object) -> dict:
+    """Add the provider's own batch size (tokens) if set; 0/None/invalid = the general default."""
+    value = clean_context(batch_tokens)
+    if value is not None:
+        provider["batch_tokens"] = value
+    return provider
 
 
 def form_part(data: dict) -> dict:
@@ -110,7 +132,54 @@ def form_part(data: dict) -> dict:
     data = data if isinstance(data, dict) else {}
     url = data.get("url") if isinstance(data.get("url"), str) else ""
     model = data.get("model") if isinstance(data.get("model"), str) else ""
-    return make_provider(url.strip().rstrip("/"), model, data.get("price"), data.get("context"))
+    return _with_batch(make_provider(url.strip().rstrip("/"), model, data.get("price"), data.get("context")),
+                       data.get("batch_tokens"))
+
+
+def custom_extra_text(pcfg: dict) -> str:
+    """'custom: {...}' for a manual request_extra of a provider ('' if none)."""
+    extra = (pcfg or {}).get("request_extra")
+    if not isinstance(extra, dict) or not extra:
+        return ""
+    return "custom: " + json.dumps(extra, ensure_ascii=False, sort_keys=True)
+
+
+def request_text(pcfg: dict) -> str:
+    """What is added to every request of a provider: the effective body (reasoning switch of the
+    stored test + manual request_extra, merged), then where each part comes from. '' if nothing."""
+    extra, suffix, _note, mode = reasoning.request_options(pcfg or {})
+    if not extra and not suffix:
+        return ""
+    head = json.dumps(extra, ensure_ascii=False, sort_keys=True) if extra else "{}"
+    if suffix:
+        head += f' + prompt suffix "{suffix}"'
+    parts = []
+    if mode != "default":
+        r = (pcfg or {}).get("reasoning") or {}
+        labels = {v.name: v.label for v in reasoning.VARIANTS}
+        how = labels.get(r.get("off_variant", ""), "") if mode == "off" else r.get("effort_variant", "")
+        parts.append(f"reasoning {mode}" + (f": {how}" if how else ""))
+    custom = custom_extra_text(pcfg)
+    if custom:
+        parts.append(custom)
+    return head + ("\n(" + " · ".join(parts) + ")" if parts else "")
+
+
+def variant_works(r: "reasoning.VariantResult", base: "reasoning.VariantResult") -> str:
+    """Text for the "Works?" column of the reasoning test table."""
+    if r.status == "skipped":
+        return "skipped"
+    if r.status != "ok":
+        return "not supported" if r.status == "unsupported" else "error"
+    if not r.output_ok:
+        return "no (broken output)"
+    if r.level:
+        return "answered"
+    if r.kind == "hide":
+        return "hides only"
+    if base.status == "ok" and reasoning._clearly_lower(r, base):
+        return "yes"
+    return "no (ignored)"
 
 
 def _no_auto_default(widget: QWidget) -> None:
@@ -139,6 +208,8 @@ class ProvidersTab(QWidget):
         self.pending_key_copies: dict[str, str] = {}   # provider -> provider whose key is copied on OK
         self._fetch_job = None
         self._fetch_url = ""
+        self._probe_job: Job | None = None
+        self.last_probe: reasoning.ProbeResult | None = None
         self._build_ui()
         self._reload_list()
 
@@ -168,6 +239,7 @@ class ProvidersTab(QWidget):
         right = QVBoxLayout(right_box)
         right.setContentsMargins(0, 0, 0, 0)
         right.addWidget(self._provider_box())
+        right.addWidget(self._reasoning_box())
         right.addWidget(self._key_box())
         right.addStretch(1)
         # small windows: the form scrolls vertically instead of squashing its rows
@@ -188,7 +260,7 @@ class ProvidersTab(QWidget):
         outer.addLayout(top)
         outer.addLayout(default_row)
         _fit(self.new_btn, self.duplicate_btn, self.remove_btn, self.load_models_btn, self.apply_btn,
-             self.save_key_btn, self.remove_key_btn)
+             self.save_key_btn, self.remove_key_btn, self.test_reasoning_btn)
         _no_auto_default(self)
 
     def _provider_box(self) -> QGroupBox:
@@ -208,7 +280,75 @@ class ProvidersTab(QWidget):
         self.context_label = QLabel()
         self.context_label.setToolTip("Context length reported by the server (read-only)")
         form.addRow("Context:", self.context_label)
+        form.addRow("Batch size (tokens):", self._batch_widget())
         form.addRow("", self.apply_btn)
+        return box
+
+    def _batch_widget(self) -> QWidget:
+        """Provider's own batch size; the lowest value ("default") = the size from General."""
+        self.batch_spin = QSpinBox()
+        self.batch_spin.setRange(0, BATCH_MAX)
+        self.batch_spin.setSingleStep(100)
+        self.batch_spin.setSuffix(" tokens")
+        self.batch_spin.setToolTip("Input tokens per request for this provider. \"default\" = the batch size "
+                                   "from General.\n" + BATCH_HINT)
+        self._update_batch_default()
+        hint = QLabel(BATCH_HINT + ".")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: palette(placeholder-text);")
+        self.batch_hint = hint
+        box = QWidget()
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        row = QHBoxLayout()
+        row.addWidget(self.batch_spin)
+        row.addStretch(1)
+        lay.addLayout(row)
+        lay.addWidget(hint)
+        return box
+
+    def _general_batch(self) -> int:
+        return clean_context(self.draft.get("batch_tokens")) or DEFAULT_BATCH
+
+    def _update_batch_default(self) -> None:
+        """The empty value shows the general batch size (it may change in the General tab)."""
+        self.batch_spin.setSpecialValueText(f"default ({self._general_batch():,} tokens)")
+
+    def form_batch(self) -> int | None:
+        return self.batch_spin.value() or None
+
+    def set_batch(self, value: int | None) -> None:
+        value = clean_context(value) or 0
+        self.batch_spin.setMaximum(max(BATCH_MAX, value))      # a bigger size from the config file stays as is
+        self.batch_spin.setValue(value)
+
+    def _reasoning_box(self) -> QGroupBox:
+        box = QGroupBox("Reasoning")
+        form = QFormLayout(box)
+        self.reasoning_combo = QComboBox()
+        for mode in reasoning.MODES:
+            self.reasoning_combo.addItem(REASONING_LABELS[mode], mode)
+        self.reasoning_combo.setToolTip("How much the model may \"think\" before answering. Off/Low/Medium/High "
+                                        "need a test that found a working switch for this model.")
+        self.reasoning_combo.currentIndexChanged.connect(lambda _i: self._on_reasoning_mode())
+        self.test_reasoning_btn = QPushButton("Test reasoning…")
+        self.test_reasoning_btn.setToolTip("Send a few tiny requests to find out which reasoning switch this "
+                                           "provider's model honours (asks first, shows the estimated cost)")
+        self.test_reasoning_btn.clicked.connect(self.on_test_button)
+        row = QHBoxLayout()
+        row.addWidget(self.reasoning_combo, 1)
+        row.addWidget(self.test_reasoning_btn)
+        self.reasoning_status = QLabel()
+        self.reasoning_status.setWordWrap(True)
+        self.custom_extra_label = QLabel()
+        self.custom_extra_label.setWordWrap(True)
+        self.custom_extra_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.custom_extra_label.setToolTip("Everything added to each request body: the reasoning switch chosen "
+                                           "above plus a manual \"request_extra\" from the config file (kept).")
+        form.addRow("Mode:", row)
+        form.addRow("", self.reasoning_status)
+        form.addRow("Request:", self.custom_extra_label)
+        self._reasoning_form = form
         return box
 
     def _model_widget(self) -> QWidget:
@@ -219,7 +359,8 @@ class ProvidersTab(QWidget):
         self.model_picker.entered.connect(self.choose_model)
         self.model_picker.picked.connect(self.choose_model)
         self.load_models_btn = QPushButton("Load models")
-        self.load_models_btn.setToolTip("Fetch the model list from the server (uses the URL above and the API key)")
+        self.load_models_btn.setToolTip("Fetch the model list from the server to choose another model "
+                                        "(uses the URL above and the API key)")
         self.load_models_btn.clicked.connect(self.load_models)
         self.models_status = QLabel()
         self.models_status.setWordWrap(True)
@@ -347,7 +488,9 @@ class ProvidersTab(QWidget):
         self.name_edit.setText(name)
         self.url_edit.setText(data["url"])
         self._set_form(data["model"], data.get("price"), data.get("context"))
+        self.set_batch(data.get("batch_tokens"))
         self._update_key_state()
+        self._update_reasoning()
 
     def _set_form(self, model: str, price: dict | None, context: int | None) -> None:
         self.model_picker.setCurrentText(model)
@@ -419,7 +562,7 @@ class ProvidersTab(QWidget):
             if self._duplicate_of is not None:
                 return True                         # a started duplicate counts as unapplied
             fields = (self.name_edit, self.url_edit, self.price_in_edit, self.price_out_edit)
-            return any(f.text().strip() for f in fields) or bool(self.form_model())
+            return any(f.text().strip() for f in fields) or bool(self.form_model()) or bool(self.form_batch())
         try:
             name, data = self._parse_form()
         except ProviderError:
@@ -428,7 +571,8 @@ class ProvidersTab(QWidget):
 
     def _parse_form(self) -> tuple[str, dict]:
         return parse_provider(self.name_edit.text(), self.url_edit.text(), self.form_model(),
-                              self.price_in_edit.text(), self.price_out_edit.text(), self._form_context)
+                              self.price_in_edit.text(), self.price_out_edit.text(), self._form_context,
+                              self.form_batch())
 
     # ------------------------------------------------------------ model
     def form_model(self) -> str:
@@ -445,12 +589,16 @@ class ProvidersTab(QWidget):
         loaded = self._loaded_for_url()
         if loaded is not None:
             self.model_picker.set_model_infos(loaded)
-            self.models_status.setText(f"{len(loaded)} chat models available on the server – type to search.")
+            self._set_models_status(f"{len(loaded)} chat models available on the server – type to search.")
         else:
             self.model_picker.set_models([])
-            self.models_status.setText("Press \"Load models\" to choose another model from the server."
+            self._set_models_status(""            # hint in the Load models tooltip: saves a line
                                        if self.form_model() else
                                        "Type a model name, or press \"Load models\" to pick from the server.")
+
+    def _set_models_status(self, text: str) -> None:
+        self.models_status.setText(text)
+        self.models_status.setVisible(bool(text))
 
     def choose_model(self, name: str) -> None:
         """A model was picked (or typed + Enter): take the server's price/context unless typed by hand."""
@@ -513,6 +661,7 @@ class ProvidersTab(QWidget):
             p_out = parse_price(self.price_out_edit.text(), "output")
         except ProviderError as e:
             self.price_status.setText(str(e))
+            self.price_status.setVisible(True)
             return
         if p_in is None and p_out is None:
             self.price_status.setText("Price unknown – no cost estimate.")
@@ -520,6 +669,8 @@ class ProvidersTab(QWidget):
             self.price_status.setText("Enter both prices, or leave both empty.")
         else:
             self.price_status.setText(short_price({"in": p_in, "out": p_out}) + " per 1M tokens")
+        # a valid price only repeats the two fields: the line is hidden then (saves height)
+        self.price_status.setVisible(p_in is None or p_out is None)
 
     # ------------------------------------------------------- load models
     def _fetch_key(self) -> str:
@@ -548,7 +699,7 @@ class ProvidersTab(QWidget):
             key = self._fetch_key()
         except Exception as e:                      # keyring failure: try without a key
             key = ""
-            self.models_status.setText(f"Keyring error ({e}) – trying without a key.")
+            self._set_models_status(f"Keyring error ({e}) – trying without a key.")
         self.load_models_btn.setEnabled(False)
         self.load_models_btn.setText("Loading…")
         self.setCursor(Qt.CursorShape.BusyCursor)
@@ -594,6 +745,179 @@ class ProvidersTab(QWidget):
         self.load_models_btn.setText("Load models")
         self.unsetCursor()
 
+    # ---------------------------------------------------------- reasoning
+    def reasoning_state(self) -> reasoning.ReasoningState | None:
+        """Reasoning state of the stored provider shown in the form (None for a new provider)."""
+        if self.current not in self.providers:
+            return None
+        return reasoning.state(self.providers[self.current])
+
+    def reasoning_mode(self) -> str:
+        return self.reasoning_combo.currentData() or "default"
+
+    def _update_reasoning(self) -> None:
+        """Combo (untested options disabled), test status and a manual request_extra of the provider."""
+        st = self.reasoning_state()
+        allowed = set(st.modes) if st is not None else {"default"}
+        tested = st is not None and bool(st.tested) and not st.stale
+        model = self.reasoning_combo.model()
+        self.reasoning_combo.blockSignals(True)
+        for i in range(self.reasoning_combo.count()):
+            mode = self.reasoning_combo.itemData(i)
+            item = model.item(i)
+            ok = mode in allowed
+            item.setEnabled(ok)
+            if ok:
+                tip = ""
+            elif tested:
+                tip = "The last test found no working switch for this – run the test again to retry"
+            else:
+                tip = RUN_TEST_FIRST
+            item.setToolTip(tip)
+        mode = st.mode if st is not None else "default"
+        self.reasoning_combo.setCurrentIndex(max(0, self.reasoning_combo.findData(mode)))
+        self.reasoning_combo.blockSignals(False)
+        stored = st is not None
+        self.reasoning_combo.setEnabled(stored and not self.is_testing())
+        self.test_reasoning_btn.setEnabled(stored or self.is_testing())
+        self.reasoning_status.setText(self._reasoning_text(st))
+        custom = request_text(self.providers.get(self.current, {})) if stored else ""
+        self.custom_extra_label.setText(custom)
+        self._reasoning_form.setRowVisible(self.custom_extra_label, bool(custom))
+
+    def _reasoning_text(self, st: reasoning.ReasoningState | None) -> str:
+        if self.is_testing():
+            return "Testing… (the result is stored in the draft – press OK to save it)"
+        if st is None:
+            return "Apply the provider first, then run the test."
+        if st.stale or st.note:
+            return st.note
+        if not st.tested:
+            return "Not tested yet – the model's default is used. " + RUN_TEST_FIRST + " to switch reasoning off."
+        found = []
+        if "off" in st.modes:
+            labels = {v.name: v.label for v in reasoning.VARIANTS}
+            found.append(f"off via {labels.get(st.off_variant, st.off_variant) or 'a switch'}")
+        if any(m in st.modes for m in reasoning.LEVELS):
+            found.append(f"effort levels via {st.effort_variant}")
+        what = "; ".join(found) if found else "no working switch found"
+        return f"Tested {st.tested} with {st.model}: {what}."
+
+    def _on_reasoning_mode(self) -> None:
+        if self.current not in self.providers:
+            return
+        try:
+            reasoning.set_mode(self.providers[self.current], self.reasoning_mode())
+        except ValueError as e:
+            QMessageBox.warning(self, "Reasoning", str(e))
+        self._update_reasoning()
+
+    def set_reasoning_mode(self, mode: str) -> bool:
+        """Choose a mode like the user would (False if that option is disabled)."""
+        index = self.reasoning_combo.findData(mode)
+        if index < 0 or not self.reasoning_combo.model().item(index).isEnabled():
+            return False
+        self.reasoning_combo.setCurrentIndex(index)
+        return True
+
+    def is_testing(self) -> bool:
+        return self._probe_job is not None
+
+    def on_test_button(self) -> None:
+        if self.is_testing():
+            self.stop_test()
+        else:
+            self.test_reasoning()
+
+    def confirm_probe(self, model: str, est: reasoning.ProbeEstimate) -> bool:
+        """Ask before the test sends requests (tests patch this)."""
+        cost = approx_cost(est.usd) if est.usd is not None else "unknown (no price set)"
+        answer = QMessageBox.question(
+            self, "Test reasoning",
+            f"The test sends up to {est.requests} small requests to {model} "
+            f"(about {est.prompt_tokens:,} input + {est.completion_tokens:,} output tokens at most).\n\n"
+            f"Estimated cost: {cost}\n\nRun the test?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+        return answer == QMessageBox.StandardButton.Yes
+
+    def test_reasoning(self) -> bool:
+        """Confirm the cost, then probe the stored provider's model in the background. False = not started."""
+        if self.is_testing():
+            return False
+        if self.form_dirty() and not self.apply_form():
+            return False
+        name = self.current
+        if name not in self.providers:
+            QMessageBox.warning(self, "Test reasoning", "Apply the provider first.")
+            return False
+        data = form_part(self.providers[name])
+        if not data["model"]:
+            QMessageBox.warning(self, "Test reasoning", "Choose a model for this provider first.")
+            return False
+        est = reasoning.estimate_probe_cost(data.get("price"))
+        if not self.confirm_probe(data["model"], est):
+            return False
+        try:
+            key = self._fetch_key()
+        except Exception:                           # keyring failure: try without a key
+            key = ""
+        lang = self.draft.get("target_language", "")
+        language = LANG_NAMES.get(lang, lang) or "German"
+        client = OpenAICompatible(data["url"], key)             # without the provider's current switches
+        model = data["model"]
+
+        def run(log, should_stop):
+            return reasoning.probe(client, model, language=language, log=log, should_stop=should_stop)
+        job = Job(run, self)
+        job.done.connect(lambda result, n=name: self._on_probe_done(n, result))
+        job.failed.connect(self._on_probe_failed)
+        job.finished.connect(self._on_probe_finished)
+        self._probe_job = job
+        self.test_reasoning_btn.setText("Stop test")
+        self._update_reasoning()
+        self.setCursor(Qt.CursorShape.BusyCursor)
+        job.start()
+        return True
+
+    def stop_test(self) -> None:
+        if self._probe_job is not None:
+            self._probe_job.cancel()
+            self.reasoning_status.setText("Stopping after the current request…")
+            self.test_reasoning_btn.setEnabled(False)
+
+    def wait_for_test(self, ms: int = 30000) -> None:
+        """Stop a running test and wait for it (closing the dialog)."""
+        job = self._probe_job
+        if job is not None:
+            job.cancel()
+            job.wait(ms)
+
+    def _on_probe_done(self, name: str, result: object) -> None:
+        if not isinstance(result, reasoning.ProbeResult):
+            return
+        self.last_probe = result
+        if name in self.providers:
+            stored = self.providers[name]
+            if stored.get("model") == result.model:     # the form may have changed the model meanwhile
+                stored["reasoning"] = result.to_config()
+        self.show_probe_result(result)
+
+    def show_probe_result(self, result: reasoning.ProbeResult) -> None:
+        """Result table (tests patch this to avoid the modal dialog)."""
+        ProbeResultDialog(result, self).exec()
+
+    def _on_probe_failed(self, message: str) -> None:
+        QMessageBox.warning(self, "Test reasoning", f"The reasoning test failed.\n\n{message}")
+
+    def _on_probe_finished(self) -> None:
+        job, self._probe_job = self._probe_job, None
+        if job is not None:
+            job.wait(5000)
+            job.deleteLater()
+        self.unsetCursor()
+        self.test_reasoning_btn.setText("Test reasoning…")
+        self._update_reasoning()
+
     # ------------------------------------------------------------ actions
     def on_new(self) -> None:
         """"New" button: keep unapplied edits unless the user applies or discards them."""
@@ -607,8 +931,10 @@ class ProvidersTab(QWidget):
         for f in (self.name_edit, self.url_edit):
             f.clear()
         self._set_form("", None, None)
+        self.set_batch(None)
         self.name_edit.setFocus()
         self._update_key_state()
+        self._update_reasoning()
 
     def duplicate_provider(self) -> None:
         """Start a copy of the selected provider: same URL (and API key on OK), pick another model."""
@@ -619,10 +945,11 @@ class ProvidersTab(QWidget):
         self.new_provider()
         self._duplicate_of = source
         self.url_edit.setText(data["url"])
+        self.set_batch(data.get("batch_tokens"))
         self._auto_name = duplicate_name(source, "", self.providers)
         self.name_edit.setText(self._auto_name)
         self._update_key_state()
-        self.models_status.setText("Pick the model for the copy." if self._loaded_for_url() is not None
+        self._set_models_status("Pick the model for the copy." if self._loaded_for_url() is not None
                                    else "Pick the model for the copy – press \"Load models\" to list them.")
         self.open_picker()
         if self._loaded_for_url() is None and self.isVisible():
@@ -643,6 +970,14 @@ class ProvidersTab(QWidget):
         extra = {}
         if old is not None:
             extra = {k: v for k, v in self.providers[old].items() if k not in FORM_KEYS + OBSOLETE_KEYS}
+        elif self._duplicate_of in self.providers:
+            # a copy keeps manual request fields, but not the reasoning test (made for the other model)
+            source = self.providers[self._duplicate_of]
+            extra = {k: copy.deepcopy(v) for k, v in source.items()
+                     if k not in FORM_KEYS + OBSOLETE_KEYS + DUPLICATE_DROPS}
+            test = source.get("reasoning")
+            if isinstance(test, dict) and test.get("model") == data["model"]:
+                extra["reasoning"] = copy.deepcopy(test)        # same model: the test still applies
         if old is not None and old != name:
             self.providers.pop(old)
             if self.draft.get("default_provider") == old:
@@ -745,6 +1080,98 @@ class ProvidersTab(QWidget):
             except Exception as e:
                 self._key_error(e)
         self._update_key_state()                    # status reflects what is actually stored
+
+
+class ProbeResultDialog(QDialog):
+    """Table of a reasoning test: variant, works?, reasoning tokens, output tokens, seconds."""
+    HEADERS = ("Variant", "Works?", "Reasoning tokens", "Output tokens", "Seconds")
+
+    def __init__(self, result: reasoning.ProbeResult, parent=None):
+        super().__init__(parent)
+        self.result = result
+        self.setWindowTitle(f"Reasoning test – {result.model}")
+        lay = QVBoxLayout(self)
+        head = QLabel(self._headline(result))
+        head.setWordWrap(True)
+        lay.addWidget(head)
+        rows = self.rows(result)
+        self.table = QTableWidget(len(rows), len(self.HEADERS))
+        self.table.setHorizontalHeaderLabels(list(self.HEADERS))
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setFocusPolicy(Qt.FocusPolicy.NoFocus)      # no "focused" first cell on open
+        chosen_bg = QColor(46, 160, 67, 60)
+        for r, values in enumerate(rows):
+            chosen = "chosen" in values[1] or values[1] == "yes (used)"
+            for c, v in enumerate(values):
+                item = QTableWidgetItem(v)
+                if c >= 2:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                if chosen:                                       # the switch that will be used
+                    f = item.font()
+                    f.setBold(True)
+                    item.setFont(f)
+                    item.setBackground(chosen_bg)
+                self.table.setItem(r, c, item)
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for c in range(1, len(self.HEADERS)):
+            hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
+        # as tall as the rows (up to 14, then it scrolls): no half-empty table
+        fit = hdr.sizeHint().height() + self.table.verticalHeader().defaultSectionSize() * min(len(rows), 14) \
+            + 2 * self.table.frameWidth() + 6
+        self.table.setMinimumHeight(min(fit, 260))
+        self.table.setMaximumHeight(fit)
+        lay.addWidget(self.table)
+        notes = [n for n in result.notes]
+        if notes:
+            note = QLabel("\n".join(notes))
+            note.setWordWrap(True)
+            lay.addWidget(note)
+        foot = QLabel("The result is stored in the settings draft – press OK in Settings to save it.")
+        foot.setWordWrap(True)
+        lay.addWidget(foot)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.reject)
+        buttons.accepted.connect(self.accept)
+        lay.addWidget(buttons)
+        buttons.button(QDialogButtonBox.StandardButton.Close).setFocus()
+        self.resize(720, self.sizeHint().height())
+
+    @staticmethod
+    def _headline(r: reasoning.ProbeResult) -> str:
+        parts = []
+        parts.append(f"Best 'off' switch: {r.off.label}." if r.off else "No working 'off' switch found.")
+        parts.append(f"Effort levels via {r.effort_variant}." if r.effort else "No working effort levels found.")
+        if r.stopped:
+            parts.append("The test was stopped early.")
+        pt, ct = r.usage
+        parts.append(f"Tokens used by the test: {pt:,} in / {ct:,} out.")
+        return " ".join(parts)
+
+    @staticmethod
+    def rows(r: reasoning.ProbeResult) -> list[tuple[str, ...]]:
+        def row(v: reasoning.VariantResult, label: str, works: str) -> tuple[str, ...]:
+            ok = v.status == "ok"
+            # a timeout/HTTP error took real time; "not supported" was answered at once
+            secs = f"{v.seconds:.1f}" if ok or v.status == "http_error" else "–"
+            return (label, works, f"{v.reasoning_tokens:,}" if ok else "–",
+                    f"{v.completion_tokens:,}" if ok else "–", secs)
+        base = r.baseline
+        out = [row(base, "Baseline (no switch)", "baseline" if base.status == "ok" else variant_works(base, base))]
+        chosen = r.off.name if r.off else ""
+        for v in r.results:
+            works = variant_works(v, base)
+            if v.name == chosen:
+                works += " (chosen)"
+            out.append(row(v, v.label, works))
+        for v in r.effort_results:
+            works = variant_works(v, base)
+            if r.effort and v.name == r.effort_variant:
+                works = "yes (used)"
+            out.append(row(v, f"{v.label} = {v.level}", works))
+        return out
 
 
 class GamesTab(QWidget):
@@ -864,6 +1291,7 @@ class SettingsDialog(QDialog):
         self.tabs.addTab(self.providers_tab, "Providers")
         self.tabs.addTab(self.games_tab, "Games")
         self.tabs.addTab(self.general_tab, "General")
+        self.tabs.currentChanged.connect(lambda _i: self._sync_batch_default())
         self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         self.buttons.accepted.connect(self.accept)
         self.buttons.rejected.connect(self.reject)
@@ -872,6 +1300,11 @@ class SettingsDialog(QDialog):
         lay.addWidget(self.tabs)
         lay.addWidget(self.buttons)
         _no_auto_default(self)
+
+    def _sync_batch_default(self) -> None:
+        """The provider's "default" batch text follows the (unsaved) General batch size."""
+        self.draft["batch_tokens"] = self.general_tab.batch_spin.value()
+        self.providers_tab._update_batch_default()
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -893,8 +1326,36 @@ class SettingsDialog(QDialog):
                                       b.Save | b.Discard | b.Cancel, b.Save)
         return {b.Save: "save", b.Discard: "discard"}.get(answer, "cancel")
 
+    def _test_running(self) -> bool:
+        """A reasoning test runs: the dialog stays open (offers to stop it)."""
+        tab = self.providers_tab
+        if not tab.is_testing():
+            return False
+        self.tabs.setCurrentWidget(tab)
+        answer = QMessageBox.question(self, "Reasoning test running",
+                                      "A reasoning test is still running. Stop it?",
+                                      QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                      QMessageBox.StandardButton.No)
+        if answer == QMessageBox.StandardButton.Yes:
+            tab.stop_test()
+        return True
+
+    def reject(self) -> None:
+        if self._test_running():
+            return
+        super().reject()
+
+    def closeEvent(self, event) -> None:
+        if self.providers_tab.is_testing():
+            event.ignore()
+            self._test_running()
+            return
+        super().closeEvent(event)
+
     def accept(self) -> None:
         tab = self.providers_tab
+        if self._test_running():
+            return
         if tab.key_edit.text().strip():
             choice = self.ask_save_typed_key()
             if choice == "cancel" or (choice == "save" and not tab.save_key()):

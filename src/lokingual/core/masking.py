@@ -34,8 +34,47 @@ def placeholders(text: str) -> set[str]:
     return {p for p in PLACEHOLDER.findall(text) if "?" not in p}
 
 
+_PAWN_SYMBOL = re.compile(r"^([\[{])([A-Z][A-Z0-9]*)_(\w+)[\]}]$")
+# symbols RimWorld defines for every pawn (GrammarUtility.RulesForPawn / NamedArgument)
+PAWN_SYMBOLS = frozenset("""
+    nameFull nameFullDef nameShort nameShortDef nameDef nameIndef name label labelShort labelDef labelIndef
+    definite indefinite pronoun possessive objective
+    kind kindDef kindIndef kindPlural kindPluralDef kindPluralIndef kindBase kindBaseDef kindBaseIndef
+    kindBasePlural kindBasePluralDef kindBasePluralIndef
+    factionName factionPawnSingular factionPawnSingularDef factionPawnSingularIndef
+    factionPawnsPlural factionPawnsPluralDef factionPawnsPluralIndef factionRoyalFavorLabel
+    title titleDef titleIndef bestRoyalTitle bestRoyalTitleDef bestRoyalTitleIndef
+    royalTitleInCurrentFaction royalTitleInCurrentFactionDef royalTitleInCurrentFactionIndef
+    age chronologicalAge relationInfo humanlike gender
+""".split())
+
+
+def _pawn_symbol(placeholder: str) -> tuple[str, str, str] | None:
+    """``[RECIPIENT_nameDef]`` -> ("[", "RECIPIENT", "nameDef"); None for anything else."""
+    m = _PAWN_SYMBOL.match(placeholder)
+    if not m or (m.group(1) == "[") != placeholder.endswith("]"):
+        return None
+    return m.group(1), m.group(2), m.group(3)
+
+
 def placeholders_ok(source: str, translation: str) -> bool:
-    return placeholders(source) == placeholders(translation)
+    """Every placeholder of the source must be kept. Extra placeholders in the translation are
+    only allowed when they are pawn symbols of a pawn that occurs in the source, written with the
+    same brackets as that pawn there (``[..]`` in rule strings, ``{..}`` in keyed strings) and with
+    a symbol RimWorld knows, e.g. source ``[RECIPIENT_nameDef]`` -> ``[RECIPIENT_pronoun]`` /
+    ``[RECIPIENT_possessive]`` (German grammar often needs a pronoun where English has none)."""
+    src, dst = placeholders(source), placeholders(translation)
+    if not src <= dst:
+        return False
+    pawns = {(p[0], p[1]) for p in map(_pawn_symbol, src) if p}           # (bracket, pawn)
+    used = {p[2] for p in map(_pawn_symbol, src) if p}
+    for extra in dst - src:
+        sym = _pawn_symbol(extra)
+        if sym is None or (sym[0], sym[1]) not in pawns:
+            return False
+        if sym[2] not in PAWN_SYMBOLS and sym[2] not in used:
+            return False
+    return True
 
 
 def to_line(text: str) -> str:

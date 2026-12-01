@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import math
 
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QComboBox, QStyle, QStyleOptionComboBox, QStylePainter, QWidget
+
 OUTPUT_FACTOR = 1.3          # expected output tokens per input token (translations are a bit longer)
 
 
@@ -107,3 +110,35 @@ def provider_label(info) -> str:
     price = {"in": info.price_in, "out": info.price_out} if info.price_in is not None \
         and info.price_out is not None else None
     return f"{info.name} — {info.model or '(no model)'} — {short_price(price)}"
+
+
+
+class ElidedCombo(QComboBox):
+    """Non-editable combo whose shown text is shortened in the middle when it does not fit
+    (e.g. "fake — trustedrouter/ab…-flash — In $0.50 / Out $1.50": the price at the end stays)."""
+
+    def paintEvent(self, _event) -> None:                # noqa: N802 (Qt name)
+        p = QStylePainter(self)
+        opt = QStyleOptionComboBox()
+        self.initStyleOption(opt)
+        p.drawComplexControl(QStyle.ComplexControl.CC_ComboBox, opt)
+        field = self.style().subControlRect(QStyle.ComplexControl.CC_ComboBox, opt,
+                                            QStyle.SubControl.SC_ComboBoxEditField, self)
+        opt.currentText = self.fontMetrics().elidedText(opt.currentText, Qt.TextElideMode.ElideMiddle,
+                                                        max(0, field.width() - 4))
+        p.drawControl(QStyle.ControlElement.CE_ComboBoxLabel, opt)
+
+
+class FitScrollBody(QWidget):
+    """Body widget of a resizable QScrollArea. The area asks ``heightForWidth`` – the PREFERRED
+    height of every child (an editor's 5 lines, a log's 190 px) – and shows a scrollbar whenever
+    that exceeds the viewport. This returns the height the body really needs at that width
+    (wrapped labels included), so the scrollbar only appears when the content does not fit and
+    stretchable children shrink first."""
+
+    def heightForWidth(self, width: int) -> int:          # noqa: N802 (Qt name)
+        preferred = super().heightForWidth(width)
+        if preferred < 0:
+            return preferred
+        slack = max(0, self.sizeHint().height() - self.minimumSizeHint().height())
+        return max(self.minimumSizeHint().height(), preferred - slack)

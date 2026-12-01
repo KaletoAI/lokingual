@@ -171,7 +171,9 @@ class TranslationMemory:
             if model:
                 e["attempt_model"], e["attempt_provider"] = model, provider or ""
             if dst is not None:
+                # the maker of this output: a later attempt without output must not take its credit
                 e["last_output"] = dst[:500]
+                e["last_output_model"], e["last_output_provider"] = model or "", provider or ""
         has_good = old_status in DONE and bool(e.get("dst"))
         if status not in DONE and has_good:
             return                                   # keep the old translation active (ts unchanged:
@@ -184,6 +186,7 @@ class TranslationMemory:
                                  "provider": e.get("provider", "")}
             e["dst"] = dst
             e.pop("backfilled", None)
+            e.pop("revalidated", None)
             e["model"], e["provider"] = model or e.get("model", ""), provider or ""
         e.update(status=status, ts=time.time())
 
@@ -196,6 +199,7 @@ class TranslationMemory:
                              "provider": e.get("provider", "")}
         e.update(dst=dst, status=REVIEWED, model=HUMAN, provider="", ts=time.time())
         e.pop("backfilled", None)
+        e.pop("revalidated", None)
 
     def reset(self, source: str) -> None:
         """Back to open (e.g. a bad translation); keeps the old text as suggestion."""
@@ -207,7 +211,7 @@ class TranslationMemory:
             self._overwrote[h] = e.get("ts", 0)      # deliberate: the reset beats that review in a merge
         if e.get("dst"):
             e["suggestion"] = e.pop("dst")
-        for k in ("refused_by", "model", "provider", "backfilled"):
+        for k in ("refused_by", "model", "provider", "backfilled", "revalidated"):
             e.pop(k, None)
         e.update(status=OPEN, ts=time.time())
 
@@ -285,6 +289,29 @@ class TranslationMemory:
             if e.get("status") == TRANSLATED and (e.get("model") or "") in only:
                 e.update(model=model, provider=provider, backfilled=True, ts=time.time())
                 n += 1
+        return n
+
+    def revalidate(self, checker) -> int:
+        """Re-check failed entries against the current rules: an entry whose ``last_output`` now
+        passes ``checker(source, output) -> bool`` becomes translated with it (model/provider =
+        the attempt that produced it, marked ``revalidated``). Outputs at the 500 character cut
+        may be truncated and are skipped. Returns the number of promoted entries (save() after)."""
+        n = 0
+        for e in self.entries.values():
+            out, src = e.get("last_output") or "", e.get("src")
+            if e.get("status") != FAILED or not out or not src or len(out) >= 500:
+                continue
+            if not checker(src, out):
+                continue
+            if "last_output_model" in e:
+                model, provider = e["last_output_model"], e.get("last_output_provider", "")
+            else:                                     # older memory: best guess
+                model, provider = e.get("attempt_model") or e.get("model", ""), \
+                    e.get("attempt_provider") or e.get("provider", "")
+            e.update(dst=out, status=TRANSLATED, model=model, provider=provider, revalidated=True,
+                     ts=time.time())
+            e.pop("backfilled", None)
+            n += 1
         return n
 
     def counts(self, units: Iterable[TextUnit]) -> dict[str, int]:

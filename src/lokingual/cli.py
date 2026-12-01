@@ -8,9 +8,9 @@ import os
 import shlex
 import sys
 
-from .core import secrets
-from .core.config import Config
-from .core.llm import AuthError, BadRequest
+from .core import reasoning, secrets
+from .core.config import Config, clean_context
+from .core.llm import AuthError, BadRequest, OpenAICompatible
 from .core.memory import REVIEWED, STATUSES, TODO, TRANSLATED, Selection
 from .core.workspace import Workspace, WorkspaceError
 from .plugins import load_plugins
@@ -115,6 +115,9 @@ def cmd_translate(cfg, a):
     ws = Workspace(cfg, a.game)
     sel = selection_from_args(a, cfg)
     name = ws.provider_info(provider).name
+    n, batches, avg, _ = ws.batch_plan(sel, name, a.tokens)
+    if n:
+        print(f"{n} texts -> ~{batches} batches of ~{avg:g} texts")
     try:
         st = ws.translate(name, sel, max_batches=a.max, batch_tokens=a.tokens)
     except AuthError as e:
@@ -170,6 +173,54 @@ def cmd_provider(cfg, a):
         print(f"Provider '{new}' saved (model {cfg.provider(new)['model'] or '-'}).")
         if not copied:
             print(f"The API key was not copied. Set it: lokingual key set {new}")
+    elif a.action == "reasoning":
+        _known(cfg, a.name)
+        if a.url:
+            try:
+                reasoning.set_mode(cfg["providers"][a.name], a.url)
+            except ValueError as e:
+                raise WorkspaceError(f"{e} (modes: {', '.join(reasoning.MODES)})") from None
+            cfg.save()
+        st = reasoning.state(cfg.provider(a.name))
+        print(f"reasoning: {st.mode} (applied: {st.effective}); tested: {st.tested or 'never'}"
+              + (f" with {st.model}" if st.model else "") + f"; available: {', '.join(st.modes)}")
+        if st.note:
+            print(st.note)
+    elif a.action == "test-reasoning":
+        _known(cfg, a.name)
+        p = cfg.provider(a.name)
+        if not p["model"]:
+            raise WorkspaceError(f"Provider '{a.name}' has no model set.")
+        est = reasoning.estimate_probe_cost(p.get("price"), not a.no_effort)
+        cost = f", at most ${est.usd:.4f}" if est.usd is not None else ""
+        print(f"Testing reasoning switches of {p['model']}: up to {est.requests} tiny requests{cost}.")
+        if not a.yes and not _confirm():
+            print("Nothing sent.")
+            return
+        client = OpenAICompatible(p["url"], secrets.get_key(a.name))
+        try:
+            res = reasoning.probe(client, p["model"], include_effort=not a.no_effort, log=print)
+        except AuthError as e:
+            raise WorkspaceError(f"{e}\nSet the key: lokingual key set {a.name}") from None
+        for line in res.summary():
+            print(" ", line)
+        cfg["providers"][a.name]["reasoning"] = res.to_config(a.mode)
+        cfg.save()
+        print(f"Saved. Reasoning mode: {cfg['providers'][a.name]['reasoning']['mode']}")
+    elif a.action == "batch":
+        _known(cfg, a.name)
+        entry = cfg["providers"][a.name]
+        if a.url is not None:
+            v = clean_context(a.url) if a.url not in ("0", "default") else None
+            if v is None and a.url not in ("0", "default"):
+                raise WorkspaceError("Give a positive number of tokens, or 0 for the default.")
+            if v is None:
+                entry.pop("batch_tokens", None)
+            else:
+                entry["batch_tokens"] = v
+            cfg.save()
+        own = entry.get("batch_tokens")
+        print(f"batch size of {a.name}: {own or cfg['batch_tokens']} tokens" + ("" if own else " (default)"))
     elif a.action == "list":
         missing = set(cfg.get("keys_to_reenter") or [])
         for n in cfg.provider_names():
@@ -179,6 +230,18 @@ def cmd_provider(cfg, a):
             price = f"  ${price['in']:g}/${price['out']:g} per 1M" if price else ""
             key = "yes" if secrets.get_key(n) else ("re-enter!" if n in missing else "no")
             print(f"{mark} {n:20} {p['model'] or '-':30} {p['url']}  key: {key}{price}")
+
+
+def _known(cfg, name):
+    if not name or name not in cfg.provider_names():
+        raise WorkspaceError(f"Unknown provider '{name}'.")
+
+
+def _confirm() -> bool:
+    try:
+        return input("Continue? [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
 
 
 def cmd_backfill_model(cfg, a):
@@ -262,9 +325,15 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--provider", help="provider whose model is recorded (default: the default provider)")
     x.add_argument("-y", "--yes", action="store_true", help="do not ask")
     x = s.add_parser("provider", help="manage LLM endpoints (one provider = one model)")
-    x.add_argument("action", choices=["add", "list", "duplicate"])
+    x.add_argument("action", choices=["add", "list", "duplicate", "reasoning", "test-reasoning", "batch"],
+                   help="reasoning NAME [MODE]: show/set default|off|low|medium|high; "
+                        "test-reasoning NAME: find the working reasoning switch; batch NAME [TOKENS]: own batch size")
     x.add_argument("name", nargs="?", help="add: NAME, duplicate: SOURCE")
-    x.add_argument("url", nargs="?", help="add: URL, duplicate: NEW name (optional)")
+    x.add_argument("url", nargs="?", help="add: URL, duplicate: NEW name (optional), reasoning: MODE, "
+                                          "batch: TOKENS (0 = default)")
+    x.add_argument("--mode", choices=reasoning.MODES, help="test-reasoning: mode to store (default: off if found)")
+    x.add_argument("--no-effort", action="store_true", help="test-reasoning: skip the effort levels")
+    x.add_argument("-y", "--yes", action="store_true", help="test-reasoning: do not ask")
     x.add_argument("--model")
     x.add_argument("--price-in", type=float, help="USD per 1M input tokens")
     x.add_argument("--price-out", type=float, help="USD per 1M output tokens")

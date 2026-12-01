@@ -39,6 +39,22 @@ def is_translatable(text: str, rule: bool = False) -> bool:
     return True
 
 
+_RULE_KEY = re.compile(r"^\s*([\w.]+)\s*(?:\([^()]*\)\s*)*->")
+_RULE_REF = re.compile(r"\[([A-Za-z_][\w.]*)\]")
+
+
+def rule_keyword(prefix: str) -> str:
+    """Keyword a grammar rule item defines: ``"saw(p=2)->"`` -> ``"saw"``; "" if ``prefix`` is no rule key."""
+    m = _RULE_KEY.match(prefix or "")
+    return m.group(1) if m else ""
+
+
+def rule_refs(text: str) -> list[str]:
+    """Names inside ``[...]`` in order of appearance, unique (rule keywords and pawn symbols alike;
+    the caller decides which of them are known rule keywords)."""
+    return list(dict.fromkeys(_RULE_REF.findall(text or "")))
+
+
 def text_hash(text: str) -> str:
     return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
 
@@ -62,6 +78,18 @@ class TextUnit:
     @property
     def uid(self) -> str:
         return f"{self.mod_id}|{self.kind}|{self.extra.get('type', '')}|{self.key}"
+
+    @property
+    def rule_keyword(self) -> str:
+        """Keyword this unit defines when it is a grammar rule item (``saw->...`` -> "saw"), else ""."""
+        return rule_keyword(self.prefix) if self.prefix else ""
+
+    @property
+    def def_key(self) -> tuple[str, str] | None:
+        """(def type, defName) for units inside a def (rule packs are grouped by it), else None."""
+        if self.extra.get("defName"):
+            return self.extra.get("type", ""), self.extra["defName"]
+        return None
 
     @property
     def hash(self) -> str:

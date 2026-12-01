@@ -160,6 +160,20 @@ class SearchableCombo(QComboBox):
         if text and text.strip():
             self.picked.emit(text.strip())
 
+    # ---------------------------------------------------------------- display
+    def setCurrentText(self, text: str) -> None:            # noqa: N802 (Qt name)
+        """Long model ids ("provider/org/model") show their start, not their end, when not edited."""
+        super().setCurrentText(text)
+        self.show_start()
+
+    def show_start(self) -> None:
+        if not self.lineEdit().hasFocus():
+            self.lineEdit().setCursorPosition(0)
+
+    def focusOutEvent(self, event) -> None:                  # noqa: N802
+        super().focusOutEvent(event)
+        self.lineEdit().setCursorPosition(0)
+
     # ---------------------------------------------------------------- models
     def set_models(self, models: list[str], text: str | None = None, info: dict[str, str] | None = None,
                    tips: dict[str, str] | None = None) -> None:

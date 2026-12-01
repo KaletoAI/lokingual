@@ -18,13 +18,17 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFormLayout, QFram
 from ..core import secrets
 from ..core.memory import FAILED, LEGACY, OPEN, REFUSED, REVIEWED, STALE, TODO, TRANSLATED, Selection
 from ..core.workspace import ProviderInfo, Workspace, WorkspaceError
-from .util import NO_MODEL, OUTPUT_FACTOR, approx_cost, model_label, plural, provider_label
+from .settings_dialog import BATCH_HINT, BATCH_MAX, BATCH_MIN
+from .util import NO_MODEL, OUTPUT_FACTOR, ElidedCombo, FitScrollBody, approx_cost, model_label, plural, provider_label
 from .workers import Job
 
 NO_PROVIDER_TEXT = "No LLM provider configured – open Settings to add one."
 STATUS_CHOICES = ((OPEN, "Open"), (FAILED, "Failed"), (STALE, "Stale"), (REFUSED, "Refused"),
                   (TRANSLATED, "Translated"), (REVIEWED, "Reviewed"))
 MODEL_ROLE = Qt.ItemDataRole.UserRole + 2
+REASONING_WARN_SHARE = 0.3          # warn when reasoning tokens exceed this share of the output tokens
+REASONING_WARNING = ("This model spends most output tokens on reasoning. Turn reasoning off: "
+                     "Settings > Providers > Test reasoning…, then Mode: Off.")
 
 
 @dataclass
@@ -39,6 +43,9 @@ class Progress:
     batch_count: int
     model: str
     by_model: dict = field(default_factory=dict)   # model -> (prompt_tokens, completion_tokens)
+    reasoning_tokens: int = 0                      # part of completion_tokens spent on reasoning
+    plan_total: int = 0                            # batches of the full plan (0 = unknown: batch_count)
+    limit: int = 0                                 # "Max batches" of the run (0 = unlimited)
 
 
 @dataclass
@@ -63,6 +70,7 @@ class TranslateDialog(QDialog):
         self._todo: tuple[int, int] | None = None  # (strings, input tokens) the current selection sends
         self._retry: list[str] = []                # strings the last run's provider refused
         self._retry_from = ""                      # ... and that provider
+        self._plan: tuple[int, int, float, int] | None = None   # (texts, batches, texts/batch, tokens)
         self.last_result: RunResult | None = None
         self.setWindowTitle("Translate" if self.texts is None else "Re-translate selected strings")
         self.resize(700, 760)
@@ -80,7 +88,7 @@ class TranslateDialog(QDialog):
         self.header.setTextFormat(Qt.TextFormat.RichText)      # every interpolated value is html-escaped
         outer.addWidget(self.header)
         # the body scrolls on small screens; header and the Start/Stop/Close row stay visible
-        body = QWidget()
+        body = FitScrollBody()
         lay = QVBoxLayout(body)
         lay.setContentsMargins(0, 0, 0, 0)
         self.notice = QLabel()
@@ -111,7 +119,7 @@ class TranslateDialog(QDialog):
     def _provider_box(self) -> QGroupBox:
         box = QGroupBox("Provider")
         form = QFormLayout(box)
-        self.provider_combo = QComboBox()
+        self.provider_combo = ElidedCombo()
         # long "name — model — price" entries must not force the dialog wider than the screen
         self.provider_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.provider_combo.setMinimumContentsLength(30)
@@ -157,10 +165,26 @@ class TranslateDialog(QDialog):
     def _options_box(self) -> QGroupBox:
         box = QGroupBox("Options")
         form = QFormLayout(box)
+        self.batch_spin = QSpinBox(minimum=BATCH_MIN, maximum=BATCH_MAX, singleStep=100)
+        self.batch_spin.setSuffix(" tokens")
+        self.batch_spin.setToolTip("Input tokens per request for this run (prefilled from the provider, else "
+                                   "from Settings > General).\n" + BATCH_HINT + ".")
+        self.batch_spin.valueChanged.connect(lambda _v: self._update_plan())
+        self.plan_label = QLabel()
+        self.plan_label.setWordWrap(True)
+        batch_row = QHBoxLayout()
+        batch_row.addWidget(self.batch_spin)
+        batch_row.addWidget(self.plan_label, 1)
+        form.addRow("Batch size:", batch_row)
         self.max_batches = QSpinBox(minimum=0, maximum=100000)
         self.max_batches.setSpecialValueText("unlimited")
         self.max_batches.setToolTip("Limit the number of batches, e.g. for a test run. 0 = unlimited.")
-        form.addRow("Max batches:", self.max_batches)
+        self.max_batches_of = QLabel()
+        max_row = QHBoxLayout()
+        max_row.addWidget(self.max_batches)
+        max_row.addWidget(self.max_batches_of)
+        max_row.addStretch(1)
+        form.addRow("Max batches:", max_row)
         self.token_budget = QSpinBox(minimum=0, maximum=2_000_000_000, singleStep=10000)
         self.token_budget.setSpecialValueText("unlimited")
         self.token_budget.setToolTip("Stop once this many tokens (input + output) were used. 0 = unlimited.")
@@ -179,7 +203,13 @@ class TranslateDialog(QDialog):
         self.progress.setValue(0)
         lay.addWidget(self.progress)
         self.counters = QLabel()
+        self.counters.setWordWrap(True)
         lay.addWidget(self.counters)
+        self.reasoning_warning = QLabel(REASONING_WARNING)
+        self.reasoning_warning.setWordWrap(True)
+        self.reasoning_warning.setStyleSheet("color: #b26a00; font-weight: bold;")
+        self.reasoning_warning.hide()
+        lay.addWidget(self.reasoning_warning)
         self._show_counters(Progress(0, 0, 0, 0, 0, 0, 0, ""))
         return box
 
@@ -192,7 +222,7 @@ class TranslateDialog(QDialog):
         self.refused_label.setWordWrap(True)
         lay.addWidget(self.refused_label)
         row = QHBoxLayout()
-        self.retry_combo = QComboBox()
+        self.retry_combo = ElidedCombo()
         self.retry_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.retry_combo.setMinimumContentsLength(20)
         self.retry_combo.currentIndexChanged.connect(lambda _i: self._update_retry())
@@ -273,9 +303,55 @@ class TranslateDialog(QDialog):
         problem = self._provider_problem()
         self.notice.setText(problem or "")
         self.notice.setVisible(problem is not None)
+        self._fill_batch_size()
         self._update_estimate()
         if not self.is_running():
             self.start_btn.setEnabled(problem is None)
+
+    # ------------------------------------------------------------ batches
+    def _fill_batch_size(self) -> None:
+        """Batch size of the chosen provider (its own, else the general one)."""
+        provider = self.provider() if self.provider_info() is not None else None
+        try:
+            value = self.ws.batch_tokens_for(provider)
+        except (WorkspaceError, KeyError, TypeError, ValueError):
+            value = self.cfg.get("batch_tokens") or 2000
+        value = max(1, int(value))
+        self.batch_spin.blockSignals(True)
+        # a smaller size set elsewhere (CLI, config file) is kept, never silently raised
+        self.batch_spin.setMinimum(min(BATCH_MIN, value))
+        self.batch_spin.setMaximum(max(BATCH_MAX, value))
+        self.batch_spin.setValue(value)
+        self.batch_spin.blockSignals(False)
+
+    def batch_tokens(self) -> int:
+        return self.batch_spin.value()
+
+    def plan(self) -> tuple[int, int, float, int] | None:
+        """(texts, batches, texts per batch, input tokens) of the current selection, None if unknown."""
+        return self._plan
+
+    def _update_plan(self) -> None:
+        if not hasattr(self, "plan_label"):
+            return
+        provider = self.provider() if self.provider_info() is not None else None
+        try:
+            self._plan = self.ws.batch_plan(self.selection(), provider, self.batch_tokens())
+        except WorkspaceError:
+            self._plan = None
+        if self._plan is None:
+            self.plan_label.setText("")
+            self.max_batches_of.setText("")
+            return
+        texts, batches, per_batch, tokens = self._plan
+        if not texts:
+            self.plan_label.setText("nothing to translate")
+            self.max_batches_of.setText("of 0")
+            return
+        per_tokens = round(tokens / batches) if batches else 0
+        self.plan_label.setText(f"{plural(texts, 'text')} → ~{plural(batches, 'batch', 'batches')} of "
+                                f"~{per_batch:g} texts (~{per_tokens:,} tokens each)")
+        self.max_batches_of.setText(f"of {batches:,}")
 
     # ------------------------------------------------------------ selection
     def _fill_models(self) -> None:
@@ -389,6 +465,7 @@ class TranslateDialog(QDialog):
         strings, tokens = self._todo
         self.header.setText(f"<b>Packages:</b> {what}<br><b>To translate:</b> "
                             + html.escape(self._estimate_text(strings, tokens, provider)))
+        self._update_plan()
 
     # ---------------------------------------------------------------- run
     def is_running(self) -> bool:
@@ -438,13 +515,20 @@ class TranslateDialog(QDialog):
         max_batches = self.max_batches.value() or None
         max_tokens = self.token_budget.value() or None
         deploy = self.deploy_check.isChecked()
+        batch_tokens = self.batch_tokens()
+        try:
+            plan_total = ws.batch_plan(selection, provider, batch_tokens)[1]
+        except WorkspaceError:
+            plan_total = 0
 
         def run(log, should_stop, progress) -> RunResult:
             def on_batch(st, n, total, model):
                 progress(Progress(st.ok, st.refused, st.failed, st.usage.prompt_tokens,
                                   st.usage.completion_tokens, n, total, model,
-                                  {m: tuple(v) for m, v in st.by_model.items()}))
-            stats = ws.translate(provider, selection, max_batches=max_batches, log=log,
+                                  {m: tuple(v) for m, v in st.by_model.items()},
+                                  getattr(st.usage, "reasoning_tokens", 0) or 0,
+                                  max(plan_total, total), max_batches or 0))
+            stats = ws.translate(provider, selection, max_batches=max_batches, batch_tokens=batch_tokens, log=log,
                                  should_stop=should_stop, max_tokens=max_tokens, on_batch=on_batch)
             if should_stop():
                 return RunResult(stats, stopped=True, provider=provider)
@@ -476,8 +560,17 @@ class TranslateDialog(QDialog):
             return
         self.progress.setRange(0, max(p.batch_count, 1))
         self.progress.setValue(p.batch_no)
-        self.progress.setFormat(f"{p.model}: batch {p.batch_no}/{p.batch_count}")
+        self.progress.setFormat(self.progress_text(p))
         self._show_counters(p)
+
+    @staticmethod
+    def progress_text(p: Progress) -> str:
+        """'model: Batch n / M' (M = the full plan) plus '(limit X)' when Max batches limits the run."""
+        total = p.plan_total or p.batch_count
+        text = f"Batch {p.batch_no} / {total}"
+        if p.limit and p.limit < total:
+            text += f" (limit {p.limit})"
+        return f"{p.model}: {text}" if p.model else text
 
     def run_cost(self, prompt_tokens: int, completion_tokens: int) -> float | None:
         """USD spent by the running/last run (its provider's price; None if unknown)."""
@@ -486,12 +579,18 @@ class TranslateDialog(QDialog):
 
     def _show_counters(self, p: Progress) -> None:
         tokens = p.prompt_tokens + p.completion_tokens
-        text = (f"Translated: {p.ok}   Refused: {p.refused}   Failed: {p.failed}   "
-                f"Tokens used: {tokens:,} ({p.prompt_tokens:,} in / {p.completion_tokens:,} out)")
+        out = f"{p.completion_tokens:,} out"
+        if p.reasoning_tokens:
+            out += f", of which reasoning: {p.reasoning_tokens:,}"
+        # two fixed lines (results / tokens + cost) instead of one that wraps at a random place
+        text = (f"Translated: {p.ok}   Refused: {p.refused}   Failed: {p.failed}\n"
+                f"Tokens used: {tokens:,} ({p.prompt_tokens:,} in / {out})")
         cost = self.run_cost(p.prompt_tokens, p.completion_tokens) if tokens else None
         if cost is not None:
-            text += f"   Cost so far: {approx_cost(cost)}"
+            text += f" · Cost so far: {approx_cost(cost)}"
         self.counters.setText(text)
+        heavy = p.completion_tokens > 0 and p.reasoning_tokens > REASONING_WARN_SHARE * p.completion_tokens
+        self.reasoning_warning.setVisible(heavy)
 
     def _on_done(self, result: object) -> None:
         if not isinstance(result, RunResult):
@@ -600,7 +699,7 @@ class TranslateDialog(QDialog):
 
     def _set_running(self, running: bool) -> None:
         widgets = [self.close_btn, self.provider_combo, self.model_list, self.max_batches, self.token_budget,
-                   self.deploy_check, self.retry_combo, *self.status_checks.values()]
+                   self.batch_spin, self.deploy_check, self.retry_combo, *self.status_checks.values()]
         for w in widgets:
             w.setEnabled(not running)
         if not running:

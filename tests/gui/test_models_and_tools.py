@@ -152,7 +152,7 @@ def test_deploy_wording_everywhere(qtbot, providers):
     texts = [a.text() for a in win.findChildren(QAction)]
     assert "Build" not in texts and "Deploy" in texts
     menu = [a.text() for a in win.translation_menu.actions() if not a.isSeparator()]
-    assert menu == ["Scan", "Translate…", "Review…", "Deploy"]
+    assert menu == ["Scan", "Translate…", "Review…", "Deploy", "Export…"]
     assert [a.text() for a in win.tools_menu.actions()] == ["Assign model to translations without model…"]
     assert [a.text() for a in win.menuBar().actions()] == ["&File", "&Translation", "&Tools", "&Help"]
     assert win.settings_action in win.file_menu.actions()

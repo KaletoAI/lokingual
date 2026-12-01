@@ -11,11 +11,14 @@ from typing import Callable
 from . import masking, refusal
 from .llm import AuthError, BadRequest, OpenAICompatible, ProviderError, Usage
 from .memory import FAILED, REFUSED, TRANSLATED, Selection, TranslationMemory
+from .rules import RuleIndex
 
 PROMPT = ("Translate texts from game mods ({audience}) into {language}. "
           "Input: one line per text, ID<TAB>text. Reply ONLY with the same lines as ID<TAB>translation, "
           "no other words. Keep everything inside [] and {{}} and every \\n exactly. "
-          "Keep lowercase starts lowercase.")
+          "Keep lowercase starts lowercase. A first line starting with # is context only "
+          "(translations of [terms] used in the texts): use it for consistent wording, never output it.")
+CONTEXT_HEAD = "# Terms already translated (context only, do not output this line): "
 _LINE = re.compile(r"^\s*([0-9a-z]+)\s*(?:\t|\s\|\s|:\s|\s{2,})(.*)$")
 
 
@@ -27,8 +30,14 @@ def estimate_tokens(text: str) -> int:
 class Batch:
     items: list[tuple[str, str, str, dict]]          # (id, source, masked, inverse)
 
-    def payload(self) -> str:
-        return "\n".join(f"{i}\t{m}" for i, _, m, _ in self.items)
+    def payload(self, context: str = "") -> str:
+        """The user message: optional context header line (not an item), then ID<TAB>text lines."""
+        body = "\n".join(f"{i}\t{m}" for i, _, m, _ in self.items)
+        return f"{CONTEXT_HEAD}{masking.to_line(context)}\n{body}" if context else body
+
+    @property
+    def sources(self) -> list[str]:
+        return [s for _, s, _, _ in self.items]
 
 
 @dataclass
@@ -43,6 +52,27 @@ class RunStats:
     refused_texts: list = field(default_factory=list)   # unique source texts refused in this run
     failed_texts: list = field(default_factory=list)    # unique source texts that failed in this run
     provider: str = ""
+
+
+def check_line(source: str, translation: str) -> str | None:
+    """None if ``translation`` is acceptable for ``source``, else "refused" or "failed"."""
+    problem = refusal.line_problem(source, translation)
+    if problem is None and not masking.placeholders_ok(source, translation):
+        problem = FAILED
+    return problem
+
+
+def plan_batches(texts: list[str], token_budget: int, rules: RuleIndex | None = None,
+                 memory: TranslationMemory | None = None) -> list[Batch]:
+    """Batches of a run. With ``rules`` the texts are ordered so that grammar building blocks
+    come first and texts using still untranslated building blocks of the same run come in later
+    batches (never in the same batch as those blocks)."""
+    if not rules or memory is None:
+        return make_batches(texts, token_budget)
+    out: list[Batch] = []
+    for level in rules.plan(texts, memory):
+        out += make_batches(level, token_budget)
+    return out
 
 
 def make_batches(texts: list[str], token_budget: int) -> list[Batch]:
@@ -86,9 +116,7 @@ def apply_response(batch: Batch, response: str, memory: TranslationMemory, model
             bad += 1
             continue
         dst = masking.from_line(masking.unmask(parsed[i], inv), src)
-        problem = refusal.line_problem(src, dst)
-        if problem is None and not masking.placeholders_ok(src, dst):
-            problem = FAILED
+        problem = check_line(src, dst)
         if problem == "refused":
             memory.set(src, dst, REFUSED, model, **kw)
             outcomes[src] = REFUSED
@@ -109,18 +137,24 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
               max_batches: int | None = None, log: Callable[[str], None] = print,
               should_stop: Callable[[], bool] = lambda: False, max_tokens: int | None = None,
               on_batch: Callable[[RunStats, int, int, str], None] | None = None,
-              selection: Selection | None = None, provider_name: str = "") -> RunStats:
+              selection: Selection | None = None, provider_name: str = "",
+              rules: RuleIndex | None = None) -> RunStats:
     """Translate the texts ``selection`` picks (default: open/failed/stale/refused). With several
     ``models`` each one gets what the previous ones refused (fallback chain; GUI/CLI pass one).
     Results are recorded with ``model`` and ``provider_name``.
 
     ``max_tokens`` stops the run once prompt+completion tokens reach the limit
     (budget). ``on_batch(stats, batch_no, batch_count, model)`` is called after
-    every batch for progress displays."""
+    every batch for progress displays (``batch_count`` = batches this run will send).
+
+    ``rules`` (default: built from ``units``) orders grammar building blocks before the
+    sentences that use them and adds their current translations as a context line."""
     system = PROMPT.format(language=language, audience=audience)
     stats = RunStats(provider=provider_name)
     selection = selection or Selection()
     units = list(units)
+    if rules is None:
+        rules = RuleIndex(units)
     outcomes: dict[str, str] = {}
 
     def finish() -> RunStats:
@@ -134,10 +168,12 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
             texts = [t for t in texts if outcomes.get(t) == REFUSED]
         if not texts:
             continue
-        batches = make_batches(texts, token_budget)
+        plan = plan_batches(texts, token_budget, rules, memory)
+        batches = plan
         if max_batches is not None:
-            batches = batches[:max(0, max_batches - stats.batches)]
-        log(f"[{model}] {len(texts)} texts in {len(batches)} batches")
+            batches = plan[:max(0, max_batches - stats.batches)]
+        log(f"[{model}] {len(texts)} texts in {len(plan)} batches"
+            + (f", running {len(batches)} of {len(plan)} batches (limit)" if len(batches) < len(plan) else ""))
         for n, b in enumerate(batches, 1):
             if should_stop():
                 log("stopped")
@@ -149,12 +185,14 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
                 memory.save()
                 return finish()
             try:
-                answer, usage = provider.chat(model, system, b.payload())
+                answer, usage = provider.chat(model, system, b.payload(rules.context(b.sources, memory)))
             except (AuthError, BadRequest):
                 memory.save()
                 raise
             except ProviderError as e:
-                log(f"  batch {n}: {e} – skipped, will be retried next run")
+                log(f"  batch {n}/{len(plan)}: {e} – skipped, will be retried next run")
+                if on_batch:                          # progress still moves on (stats unchanged)
+                    on_batch(stats, n, len(batches), model)
                 continue
             ok, ref, bad = apply_response(b, answer, memory, model, provider_name,
                                           selection.include_reviewed, outcomes)
@@ -163,10 +201,11 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
             stats.batches += 1
             stats.usage.prompt_tokens += usage.prompt_tokens
             stats.usage.completion_tokens += usage.completion_tokens
+            stats.usage.reasoning_tokens += usage.reasoning_tokens
             m = stats.by_model.setdefault(model, [0, 0])
             m[0] += usage.prompt_tokens
             m[1] += usage.completion_tokens
-            log(f"  batch {n}/{len(batches)}: {ok} ok, {ref} refused, {bad} failed "
+            log(f"  batch {n}/{len(plan)}: {ok} ok, {ref} refused, {bad} failed "
                 f"(tokens {usage.prompt_tokens}+{usage.completion_tokens}"
                 + (f", of which {usage.reasoning_tokens} reasoning" if usage.reasoning_tokens else "") + ")")
             if on_batch:
