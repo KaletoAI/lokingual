@@ -131,7 +131,7 @@ def test_review_refused_row_has_no_translation_model(qtbot, providers, fake_llm,
     assert w.attempt_label.text() == "refuser · provider: strict (refused)" and w.attempt_label.isVisible()
     assert [w.model_combo.itemText(i) for i in range(w.model_combo.count())] == ["All models"]
     w.status_combo.setCurrentText("All")
-    assert [w.status_combo.itemText(i) for i in range(w.status_combo.count())][:3] == ["All", "Open", "Translated"]
+    assert [w.status_combo.itemText(i) for i in range(w.status_combo.count())][:3] == ["All", "Failed + refused", "Open"]
 
 
 def test_review_window_small_size_keeps_search_usable(qtbot, providers, fake_llm, monkeypatch):

@@ -21,6 +21,8 @@ from .util import NO_MODEL, FitScrollBody, model_label
 COLUMNS = ("Status", "Source", "Translation", "Model", "Packages")
 COL_STATUS, COL_SOURCE, COL_TRANSLATION, COL_MODEL, COL_PACKAGES = range(len(COLUMNS))
 ALL = "All"
+ATTENTION = "attention"                              # status filter: failed + refused (needs a decision)
+ATTENTION_STATUSES = ("failed", "refused")
 ALL_PACKAGES = "All packages"
 ALL_MODELS = None                                  # model filter: any model
 STATUS_COLORS = {"open": "#9e9e9e", "translated": "#4caf50", "reviewed": "#2196f3", "refused": "#ff9800",
@@ -259,7 +261,10 @@ class ReviewFilter(QSortFilterProxyModel):
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex | QPersistentModelIndex) -> bool:
         model: ReviewModel = self.sourceModel()  # type: ignore[assignment]
         r = model.row_dict(source_row)
-        if self._status != ALL and r["status"] != self._status:
+        if self._status == ATTENTION:
+            if r["status"] not in ATTENTION_STATUSES:
+                return False
+        elif self._status != ALL and r["status"] != self._status:
             return False
         if self._package and self._package not in r["packages"]:
             return False
@@ -293,8 +298,15 @@ class ReviewWindow(QWidget):
         self._fill_models()
         self._update_count()
         self._show_row(None)
+        if self.attention_count():                 # open on what needs a decision first
+            self.status_combo.setCurrentIndex(self.status_combo.findData(ATTENTION))
         if self.proxy.rowCount():
             self.select_proxy_row(0)
+
+    def attention_count(self) -> int:
+        """Rows that are failed or refused."""
+        return sum(1 for i in range(self.model.rowCount())
+                   if self.model.row_dict(i)["status"] in ATTENTION_STATUSES)
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
@@ -326,6 +338,9 @@ class ReviewWindow(QWidget):
         row = QHBoxLayout()
         self.status_combo = QComboBox(self)
         self.status_combo.addItem(ALL, ALL)
+        self.status_combo.addItem("Failed + refused", ATTENTION)
+        self.status_combo.setItemData(1, "Strings the model could not translate or refused – "
+                                         "fix them by hand or re-translate them", Qt.ItemDataRole.ToolTipRole)
         for status in STATUSES:
             self.status_combo.addItem(status.capitalize(), status)
         self.status_combo.currentIndexChanged.connect(

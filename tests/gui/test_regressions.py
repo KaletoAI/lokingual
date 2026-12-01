@@ -198,3 +198,22 @@ def test_translate_dialog_reasoning_override_and_selected_mode(qtbot, workspace,
     d.start()
     qtbot.waitUntil(lambda: not d.is_running(), timeout=10000)
     assert seen["mode"] == "high"
+
+
+def test_review_opens_on_failed_and_refused(qtbot, workspace):
+    from lokingual.gui.review_window import ReviewWindow, ATTENTION
+    workspace.memory.set("happy alpha", "kaputt", "failed", "m")
+    workspace.memory.set("happy beta", "I'm sorry, I can't", "refused", "m")
+    workspace.memory.save()
+    w = ReviewWindow(workspace, None); qtbot.addWidget(w)
+    assert w.status_combo.currentData() == ATTENTION
+    shown = {w.proxy.index(i, 1).data() for i in range(w.proxy.rowCount())}
+    assert shown == {"happy alpha", "happy beta"}
+    w.status_combo.setCurrentIndex(0)                          # "All" still available
+    assert w.proxy.rowCount() > 2
+
+
+def test_review_opens_on_all_without_problems(qtbot, workspace):
+    from lokingual.gui.review_window import ReviewWindow, ALL
+    w = ReviewWindow(workspace, None); qtbot.addWidget(w)
+    assert w.status_combo.currentData() == ALL
