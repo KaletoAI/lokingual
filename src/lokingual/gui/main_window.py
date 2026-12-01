@@ -258,16 +258,18 @@ class MainWindow(QMainWindow):
         self.quit_action.setShortcut(QKeySequence(QKeySequence.StandardKey.Quit))
         self.quit_action.triggered.connect(lambda _checked=False: self.close())
         menu = self.menuBar().addMenu("&Translation")
-        self.tools_menu = menu
         menu.addAction(self.scan_action)
         menu.addAction(self.translate_action)
         menu.addAction(self.review_action)
         menu.addAction(self.build_action)
-        menu.addSeparator()
-        self.backfill_action = menu.addAction("Assign model to translations without model…")
+        menu.setToolTipsVisible(True)
+        self.translation_menu = menu
+        tools = self.menuBar().addMenu("&Tools")
+        self.tools_menu = tools
+        self.backfill_action = tools.addAction("Assign model to translations without model…")
         self.backfill_action.setToolTip("Record a provider's model on old translations that have none")
         self.backfill_action.triggered.connect(lambda _checked=False: self.open_backfill())
-        menu.setToolTipsVisible(True)
+        tools.setToolTipsVisible(True)
         # old names: "Re-translate…" is the Translate dialog ("What to translate" chooses by status/model)
         self.retranslate_action = self.translate_action
         self.deploy_menu_action = self.build_action
