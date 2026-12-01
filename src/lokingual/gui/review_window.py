@@ -3,21 +3,24 @@ from __future__ import annotations
 
 from typing import Any
 
-from PySide6.QtCore import (QAbstractTableModel, QEvent, QItemSelectionModel, QModelIndex, QObject,
+from PySide6.QtCore import (QAbstractTableModel, QEvent, QItemSelectionModel, QModelIndex, QObject, QSize,
                             QPersistentModelIndex, QSortFilterProxyModel, Qt, Signal)
 from PySide6.QtGui import QBrush, QColor, QKeyEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFormLayout, QHBoxLayout, QHeaderView, QLabel,
-                               QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QSplitter, QTableView,
-                               QVBoxLayout, QWidget)
+                               QFrame, QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea,
+                               QSplitter, QTableView, QVBoxLayout, QWidget)
 
+from ..core.config import short_model
 from ..core.masking import placeholders, placeholders_ok
-from ..core.memory import STATUSES
+from ..core.memory import DONE, LEGACY, STATUSES
 from ..core.workspace import Workspace
+from .util import NO_MODEL, model_label
 
 COLUMNS = ("Status", "Source", "Translation", "Model", "Packages")
 COL_STATUS, COL_SOURCE, COL_TRANSLATION, COL_MODEL, COL_PACKAGES = range(len(COLUMNS))
 ALL = "All"
 ALL_PACKAGES = "All packages"
+ALL_MODELS = None                                  # model filter: any model
 STATUS_COLORS = {"open": "#9e9e9e", "translated": "#4caf50", "reviewed": "#2196f3", "refused": "#ff9800",
                  "failed": "#f44336", "stale": "#9c27b0"}
 ROW_ROLE = Qt.ItemDataRole.UserRole + 1
@@ -25,6 +28,31 @@ ROW_ROLE = Qt.ItemDataRole.UserRole + 1
 
 def _one_line(text: str) -> str:
     return text.replace("\r", "").replace("\n", " ⏎ ")
+
+
+def row_model(r: dict) -> str:
+    """Model of a row's translation; old entries without one ("" or "legacy") -> NO_MODEL."""
+    m = r.get("model") or ""
+    return NO_MODEL if m == LEGACY else m
+
+
+class CompactEdit(QPlainTextEdit):
+    """A text editor that asks for about ``lines`` lines (QPlainTextEdit's default hint is ~12 lines);
+    it still grows with the available space."""
+
+    def __init__(self, lines: int, parent=None):
+        super().__init__(parent)
+        self._lines = lines
+
+    def _height(self, lines: int) -> int:
+        margins = self.contentsMargins().top() + self.contentsMargins().bottom()
+        return self.fontMetrics().lineSpacing() * lines + 2 * int(self.document().documentMargin()) + margins
+
+    def sizeHint(self) -> QSize:
+        return QSize(super().sizeHint().width(), self._height(self._lines))
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(super().minimumSizeHint().width(), self._height(2))
 
 
 class ReviewModel(QAbstractTableModel):
@@ -62,6 +90,15 @@ class ReviewModel(QAbstractTableModel):
     def packages(self) -> list[str]:
         return sorted({p for r in self._rows for p in r["packages"]})
 
+    def models(self) -> dict[str, int]:
+        """Model of the current translation -> number of translated/reviewed rows ("" = no model recorded)."""
+        out: dict[str, int] = {}
+        for r in self._rows:
+            if r["status"] in DONE:
+                key = row_model(r)
+                out[key] = out.get(key, 0) + 1
+        return out
+
     # ------------------------------------------------------- Qt interface
     def rowCount(self, parent: QModelIndex | QPersistentModelIndex = QModelIndex()) -> int:
         return 0 if parent.isValid() else len(self._rows)
@@ -82,6 +119,8 @@ class ReviewModel(QAbstractTableModel):
             return self._display(r, c)
         if role == Qt.ItemDataRole.ToolTipRole and c in (COL_SOURCE, COL_TRANSLATION):
             return r["source"] if c == COL_SOURCE else r.get("translation", "")
+        if role == Qt.ItemDataRole.ToolTipRole and c == COL_MODEL:
+            return model_info(r) if r["status"] in DONE else f"No translation. Last attempt: {attempt_info(r)}"
         if role == Qt.ItemDataRole.BackgroundRole and c == COL_STATUS:
             return QBrush(QColor(STATUS_COLORS.get(r["status"], "#9e9e9e")))
         if role == Qt.ItemDataRole.ForegroundRole and c == COL_STATUS:
@@ -98,18 +137,64 @@ class ReviewModel(QAbstractTableModel):
             return _one_line(r["source"])
         if c == COL_TRANSLATION:
             return _one_line(r.get("translation") or "")
-        if c == COL_MODEL:
-            return r.get("model", "")
+        if c == COL_MODEL:                      # the maker of the current translation only
+            if r["status"] not in DONE:
+                return ""
+            return short_model(r.get("model", "")) + (" *" if r.get("backfilled") else "")
         return ", ".join(r["packages"])
 
 
+def model_info(r: dict) -> str:
+    """Maker of the current translation: 'x · provider: y (assigned afterwards)'; '–' without one."""
+    model = r.get("model") or ""
+    if r.get("status") not in DONE or not model:
+        return "–"
+    text = model_label(row_model(r))
+    if r.get("provider"):
+        text += f" · provider: {r['provider']}"
+    if r.get("backfilled"):
+        text += " (assigned afterwards – the real model is unknown)"
+    return text
+
+
+def attempt_info(r: dict) -> str:
+    """The last model that tried a string without a usable result: 'x · provider: y (refused)'; '–' if none."""
+    model = r.get("attempt_model") or ""
+    if r.get("status") in DONE or not model:
+        return "–"
+    text = model
+    if r.get("attempt_provider"):
+        text += f" · provider: {r['attempt_provider']}"
+    return f"{text} ({r.get('status')})"
+
+
+def row_fields(e: dict) -> dict:
+    """Row values (as in Workspace.strings) of a memory entry."""
+    status = e.get("status", "open")
+    done = status in DONE
+    return {"translation": e.get("dst", ""), "status": status,
+            "model": e.get("model", "") if done else "", "provider": e.get("provider", "") if done else "",
+            "attempt_model": "" if done else (e.get("attempt_model") or e.get("model", "")),
+            "attempt_provider": "" if done else (e.get("attempt_provider") or e.get("provider", "")),
+            "backfilled": bool(e.get("backfilled")),
+            "previous": dict(e.get("previous") or {}), "suggestion": e.get("suggestion", ""),
+            "last_output": e.get("last_output", ""), "refused_by": list(e.get("refused_by", []))}
+
+
 class ReviewFilter(QSortFilterProxyModel):
-    """Status / text / package filter on a ReviewModel."""
+    """Status / text / package / model filter on a ReviewModel."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._status, self._text, self._package = ALL, "", ""
+        self._model: str | None = ALL_MODELS
         self.setDynamicSortFilter(True)
+
+    def set_model(self, model: str | None) -> None:
+        """Only rows whose current translation was made by `model` (None = any; "" = no model recorded)."""
+        self.beginFilterChange()
+        self._model = model
+        self.endFilterChange()
 
     def set_status(self, status: str) -> None:
         self.beginFilterChange()
@@ -133,6 +218,8 @@ class ReviewFilter(QSortFilterProxyModel):
             return False
         if self._package and self._package not in r["packages"]:
             return False
+        if self._model is not None and (r["status"] not in DONE or row_model(r) != self._model):
+            return False
         return not self._text or self._text in model.haystack(source_row)
 
 
@@ -140,6 +227,7 @@ class ReviewWindow(QWidget):
     """Top-level window to review, edit, approve or reset translations."""
 
     changed = Signal()
+    retranslate_requested = Signal(list)           # source texts to re-translate (opens the Translate dialog)
 
     def __init__(self, workspace: Workspace, packages: list[str] | None, parent=None):
         super().__init__(parent, Qt.WindowType.Window)
@@ -156,6 +244,7 @@ class ReviewWindow(QWidget):
         self._syncing = False                      # True while the window moves the selection itself
         self._build_ui()
         self._fill_packages()
+        self._fill_models()
         self._update_count()
         self._show_row(None)
         if self.proxy.rowCount():
@@ -167,37 +256,69 @@ class ReviewWindow(QWidget):
         layout.addLayout(self._build_filters())
         splitter = QSplitter(Qt.Orientation.Vertical, self)
         splitter.addWidget(self._build_table())
-        splitter.addWidget(self._build_editor())
+        # the editor scrolls when the window is small, so the table keeps a usable number of rows
+        editor_scroll = QScrollArea(self)
+        editor_scroll.setWidgetResizable(True)
+        editor_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        editor_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        editor_scroll.setWidget(self._build_editor())
+        editor_scroll.setMinimumHeight(120)
+        self.editor_scroll = editor_scroll
+        splitter.addWidget(editor_scroll)
+        splitter.setChildrenCollapsible(False)
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
-        layout.addWidget(splitter)
+        splitter.setSizes([500, 500])               # table : editor = 1 : 1 at any window size
+        self.splitter = splitter
+        layout.addWidget(splitter, 1)
+        layout.addLayout(self._build_buttons(self))     # outside the scrolling editor: always visible
         for seq in ("Ctrl+Return", "Ctrl+Enter"):
             QShortcut(QKeySequence(seq), self, self.save_and_next)
 
-    def _build_filters(self) -> QHBoxLayout:
+    def _build_filters(self) -> QVBoxLayout:
+        """Search (+ count) on top, the Status/Model/Package filters below – fits narrow windows."""
         row = QHBoxLayout()
         self.status_combo = QComboBox(self)
-        self.status_combo.addItems([ALL, *STATUSES])
-        self.status_combo.currentTextChanged.connect(self._on_filter_status)
+        self.status_combo.addItem(ALL, ALL)
+        for status in STATUSES:
+            self.status_combo.addItem(status.capitalize(), status)
+        self.status_combo.currentIndexChanged.connect(
+            lambda _i: self._on_filter_status(self.status_combo.currentData() or ALL))
         self.search_edit = QLineEdit(self)
         self.search_edit.setPlaceholderText("Search source and translation…")
         self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.setMinimumWidth(160)
         self.search_edit.textChanged.connect(self._on_filter_text)
         self.package_combo = QComboBox(self)
         self.package_combo.currentTextChanged.connect(self._on_filter_package)
+        self.model_combo = QComboBox(self)
+        self.model_combo.setToolTip("Only translations made by this model")
+        # long model ids must not push the search field away: the popup still shows them in full
+        self.model_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.model_combo.setMinimumContentsLength(14)
+        self.model_combo.currentIndexChanged.connect(self._on_filter_model)
         self.count_label = QLabel(self)
-        for label, w in (("Status:", self.status_combo), ("Search:", self.search_edit),
+        search_row = QHBoxLayout()
+        search_row.addWidget(QLabel("Search:", self))
+        search_row.addWidget(self.search_edit, 1)
+        search_row.addWidget(self.count_label)
+        for label, w in (("Status:", self.status_combo), ("Model:", self.model_combo),
                          ("Package:", self.package_combo)):
             row.addWidget(QLabel(label, self))
-            row.addWidget(w, 2 if w is self.search_edit else 0)
-        row.addWidget(self.count_label)
-        return row
+            row.addWidget(w, 1 if w is self.model_combo else 0)
+        row.addStretch(1)
+        box = QVBoxLayout()
+        box.addLayout(search_row)
+        box.addLayout(row)
+        return box
 
     def _build_table(self) -> QTableView:
         self.table = QTableView(self)
         self.table.setModel(self.proxy)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._context_menu)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSortingEnabled(True)
         self.table.sortByColumn(-1, Qt.SortOrder.AscendingOrder)
@@ -216,24 +337,30 @@ class ReviewWindow(QWidget):
         box = QWidget(self)
         layout = QVBoxLayout(box)
         layout.setContentsMargins(0, 0, 0, 0)
-        self.source_edit = QPlainTextEdit(box)
+        self.source_edit = CompactEdit(4, box)
         self.source_edit.setReadOnly(True)
-        self.translation_edit = QPlainTextEdit(box)
+        self.translation_edit = CompactEdit(5, box)
         self.translation_edit.setPlaceholderText("Translation")
         self.translation_edit.installEventFilter(self)
         self.context_label = self._info_label(box)
         self.refused_label = self._info_label(box)
+        self.model_info_label = self._info_label(box)
+        self.attempt_label = self._info_label(box)
+        self.previous_label = self._info_label(box)
         self.suggestion_label = self._info_label(box)
         self.last_output_label = self._info_label(box)
         form = QFormLayout()
         form.addRow("Source:", self.source_edit)
         form.addRow("Translation:", self.translation_edit)
         form.addRow("Context:", self.context_label)
+        self._editor_form = form
+        form.addRow("Translated by:", self.model_info_label)
+        form.addRow("Last attempt:", self.attempt_label)
+        form.addRow("Previous:", self.previous_label)
         form.addRow("Refused by:", self.refused_label)
         form.addRow("Suggestion:", self.suggestion_label)
         form.addRow("Last output:", self.last_output_label)
         layout.addLayout(form)
-        layout.addLayout(self._build_buttons(box))
         return box
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:
@@ -263,11 +390,35 @@ class ReviewWindow(QWidget):
         self.save_btn.clicked.connect(self.save_current)
         self.next_btn = QPushButton("Next", parent)
         self.next_btn.clicked.connect(self.next_row)
+        self.retranslate_btn = QPushButton("Re-translate selected…", parent)
+        self.retranslate_btn.setToolTip("Open the Translate dialog for the selected rows (choose a provider there)")
+        self.retranslate_btn.clicked.connect(self.retranslate_selected)
         row.addWidget(self.use_suggestion_btn)
+        row.addWidget(self.retranslate_btn)
         row.addStretch(1)
         for b in (self.reset_btn, self.save_btn, self.next_btn):
             row.addWidget(b)
         return row
+
+    def _fill_models(self) -> None:
+        """Model filter entries: "All models" + each model of a translation, with counts."""
+        current = self.model_combo.currentData() if self.model_combo.count() else ALL_MODELS
+        self.model_combo.blockSignals(True)
+        self.model_combo.clear()
+        self.model_combo.addItem("All models", ALL_MODELS)
+        for model, n in sorted(self.model.models().items(), key=lambda kv: (-kv[1], kv[0])):
+            self.model_combo.addItem(model_label(model, n), model)
+        index = self.model_combo.findData(current) if current is not None else 0
+        self.model_combo.setCurrentIndex(max(index, 0))
+        self.model_combo.blockSignals(False)
+        if index < 0 and current is not None:      # the model has no translations any more
+            self._on_filter_model(0)
+
+    def set_model_filter(self, model: str | None) -> bool:
+        index = self.model_combo.findData(model) if model is not None else 0
+        if index >= 0:
+            self.model_combo.setCurrentIndex(index)
+        return index >= 0
 
     def _fill_packages(self) -> None:
         self.package_combo.blockSignals(True)
@@ -284,6 +435,9 @@ class ReviewWindow(QWidget):
 
     def _on_filter_package(self, package: str) -> None:
         self._apply_filter(self.proxy.set_package, package)
+
+    def _on_filter_model(self, _index: int) -> None:
+        self._apply_filter(self.proxy.set_model, self.model_combo.currentData())
 
     def _apply_filter(self, setter, value: str) -> None:
         """Change a filter without losing the editor's row: it stays selected while visible;
@@ -417,13 +571,22 @@ class ReviewWindow(QWidget):
         self.translation_edit.setPlainText((r.get("translation") or "") if r else "")
         self._baseline = self.translation_edit.toPlainText()
         self._show_info(r)
-        for b in (self.save_btn, self.reset_btn, self.next_btn, self.translation_edit):
+        for b in (self.save_btn, self.reset_btn, self.next_btn, self.translation_edit, self.retranslate_btn):
             b.setEnabled(r is not None)
 
     def _show_info(self, r: dict | None) -> None:
         r = r or {}
         self.context_label.setText(r.get("context") or "–")
         self.refused_label.setText(", ".join(r.get("refused_by") or []) or "–")
+        self.model_info_label.setText(model_info(r) if r else "–")
+        self.attempt_label.setText(attempt_info(r) if r else "–")
+        self._editor_form.setRowVisible(self.attempt_label, self.attempt_label.text() != "–")
+        prev = r.get("previous") or {}
+        if prev.get("dst"):
+            self.previous_label.setText(f"{prev['dst']}  ({model_label(prev.get('model') or '')}, "
+                                        f"{prev.get('status', '')})")
+        else:
+            self.previous_label.setText("–")
         self.suggestion_label.setText(r.get("suggestion") or "–")
         self.last_output_label.setText(r.get("last_output") or "–")
         self.use_suggestion_btn.setEnabled(bool(r.get("suggestion")))
@@ -514,13 +677,60 @@ class ReviewWindow(QWidget):
                 row = self.model.row_dict(i)
                 e = self.ws.memory.get(row["source"]) or {}
                 status, dst = e.get("status", "open"), e.get("dst", "")
-                if status != row.get("status") or dst != (row.get("translation") or ""):
-                    self.model.update_row(i, translation=dst, status=status, model=e.get("model", ""),
-                                          suggestion=e.get("suggestion", ""), last_output=e.get("last_output", ""),
-                                          refused_by=list(e.get("refused_by", [])))
+                fields = row_fields(e)
+                if any(row.get(k) != v for k, v in fields.items()):
+                    self.model.update_row(i, **fields)
         finally:
             self._syncing = False
         self._update_count()
+
+    def reload_from_memory(self) -> None:
+        """After a translation run: show the new memory state in all rows (unsaved edits stay)."""
+        self._sync_rows_from_memory()
+        if self._current is not None and not self.is_dirty():
+            e = self.ws.memory.get(self.model.row_dict(self._current)["source"]) or {}
+            self._syncing = True
+            try:
+                self.model.update_row(self._current, **row_fields(e))
+            finally:
+                self._syncing = False
+            row, self._current = self._current, None
+            self._show_row(row)
+        self._fill_models()
+        self._update_count()
+
+    # ------------------------------------------------------------ re-translate
+    def selected_sources(self) -> list[str]:
+        """Source texts of the selected rows (the current row if nothing else is selected)."""
+        sel = self.table.selectionModel()
+        rows = sorted({self.proxy.mapToSource(i).row() for i in sel.selectedRows()})
+        if not rows and self._current is not None:
+            rows = [self._current]
+        return [self.model.row_dict(r)["source"] for r in rows]
+
+    def shown_sources(self) -> list[str]:
+        """Source texts of all rows the filters show."""
+        return [self.model.row_dict(self._source_of(i))["source"] for i in range(self.proxy.rowCount())]
+
+    def retranslate_selected(self) -> None:
+        self._request_retranslate(self.selected_sources())
+
+    def retranslate_shown(self) -> None:
+        self._request_retranslate(self.shown_sources())
+
+    def _request_retranslate(self, texts: list[str]) -> None:
+        if not texts or not self._resolve_unsaved():
+            return
+        self.retranslate_requested.emit(texts)
+
+    def _context_menu(self, pos) -> None:
+        menu = QMenu(self)
+        n_sel, n_shown = len(self.selected_sources()), self.proxy.rowCount()
+        a_sel = menu.addAction(f"Re-translate selected ({n_sel:,})…", self.retranslate_selected)
+        a_sel.setEnabled(n_sel > 0)
+        a_shown = menu.addAction(f"Re-translate all shown ({n_shown:,})…", self.retranslate_shown)
+        a_shown.setEnabled(n_shown > 0)
+        menu.exec(self.table.viewport().mapToGlobal(pos))
 
     def save_and_next(self) -> None:
         nxt = self._next_source()                  # before saving: a sorted table re-sorts the saved row
@@ -538,10 +748,7 @@ class ReviewWindow(QWidget):
         e = self.ws.memory.get(source) or {}
         self._syncing = True                       # the row may leave the filter; keep the editor on it
         try:
-            self.model.update_row(row, translation=e.get("dst", ""), status=e.get("status", "open"),
-                                  model=e.get("model", ""), suggestion=e.get("suggestion", ""),
-                                  last_output=e.get("last_output", ""),
-                                  refused_by=list(e.get("refused_by", [])))
+            self.model.update_row(row, **row_fields(e))
         finally:
             self._syncing = False
         proxy_row = self._proxy_of(row)

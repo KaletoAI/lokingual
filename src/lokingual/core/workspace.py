@@ -6,15 +6,18 @@ them in a worker thread.
 """
 from __future__ import annotations
 
+import dataclasses
+
 import json
 import os
+from collections import Counter
 from dataclasses import dataclass
 from typing import Callable
 
 from . import secrets
 from .config import Config, data_dir
 from .llm import OpenAICompatible
-from .memory import TranslationMemory
+from .memory import DONE, REVIEWED, Selection, TranslationMemory
 from .translator import RunStats, estimate_tokens, translate
 from .units import ModInfo, TextUnit
 from ..plugins import load_plugins
@@ -27,6 +30,22 @@ LANG_NAMES = {"de": "German", "fr": "French", "es": "Spanish", "it": "Italian", 
 
 class WorkspaceError(Exception):
     """Error with a message meant for the user."""
+
+
+@dataclass
+class ProviderInfo:
+    """A configured provider: exactly one model. Prices in USD per 1M tokens (None = unknown)."""
+    name: str
+    url: str
+    model: str
+    price_in: float | None = None
+    price_out: float | None = None
+    context: int | None = None
+
+    def cost(self, prompt_tokens: int, completion_tokens: int) -> float | None:
+        if self.price_in is None or self.price_out is None:
+            return None
+        return (prompt_tokens * self.price_in + completion_tokens * self.price_out) / 1_000_000
 
 
 @dataclass
@@ -145,33 +164,111 @@ class Workspace:
                                       c["stale"], sum(estimate_tokens(t) for t in todo)))
         return rows
 
-    def total_todo(self, wanted=None) -> tuple[int, int]:
-        """(unique strings, estimated input tokens) still to translate."""
-        units = self.select(wanted)
-        todo = self.memory.pending([u for v in units.values() for u in v], model="")
+    def _selection(self, selection: Selection | list | str | None, wanted=None) -> Selection:
+        if isinstance(selection, Selection):
+            return selection
+        return Selection(packages=selection if selection is not None else wanted)
+
+    def _units(self, selection: Selection) -> list[TextUnit]:
+        return [u for v in self.select(selection.packages).values() for u in v]
+
+    def strings_for(self, selection: Selection | None = None, provider: str | None = None) -> list[str]:
+        """Unique source texts a run with ``selection`` and ``provider`` would send (without a
+        provider, refused strings count regardless of who refused them)."""
+        sel = self._selection(selection)
+        model = self.provider_info(provider).model if provider is not None else ""
+        return self.memory.select(self._units(sel), sel, model)
+
+    def estimate(self, selection: Selection | None = None, provider: str | None = None) -> tuple[int, int]:
+        """(unique strings, estimated input tokens) a run with ``selection``/``provider`` would send."""
+        todo = self.strings_for(selection, provider)
         return len(todo), sum(estimate_tokens(t) for t in todo)
 
-    # ------------------------------------------------------------ translate
-    def provider(self, name: str | None = None) -> tuple[str, OpenAICompatible]:
-        name = name or self.cfg.get("default_provider")
-        p = self.cfg["providers"].get(name or "")
-        if not p:
-            raise WorkspaceError("No LLM provider configured. Add one in the settings "
-                                 "(CLI: lokingual provider add NAME URL).")
-        return name, OpenAICompatible(p["url"], secrets.get_key(name))
+    def total_todo(self, wanted=None, selection: Selection | None = None,
+                   provider: str | None = None) -> tuple[int, int]:
+        """(unique strings, estimated input tokens) still to translate. ``wanted`` = packages
+        (or a Selection); default selection = open/failed/stale/refused."""
+        return self.estimate(selection or self._selection(wanted), provider)
 
-    def translate(self, models: list[str], provider: str | None = None, packages=None,
+    def models(self, packages=None) -> Counter:
+        """Model -> number of translated/reviewed strings (unique) made by it, within ``packages``.
+        "" = old entries without a known model, "human" = reviewed by hand."""
+        return self.memory.models(u for v in self.select(packages).values() for u in v)
+
+    # ------------------------------------------------------------ providers
+    def provider_info(self, name: str | None = None) -> ProviderInfo:
+        name = name or self.cfg.get("default_provider") or ""
+        try:
+            p = self.cfg.provider(name)
+        except KeyError:
+            if not name:
+                raise WorkspaceError("No LLM provider configured. Add one in the settings "
+                                     "(CLI: lokingual provider add NAME URL --model MODEL).") from None
+            raise WorkspaceError(f"Unknown provider '{name}'.") from None
+        price = p.get("price") or {}
+        return ProviderInfo(name, p.get("url", ""), p.get("model", ""), price.get("in"), price.get("out"),
+                            p.get("context"))
+
+    def provider(self, name: str | None = None) -> tuple[str, OpenAICompatible]:
+        info = self.provider_info(name)
+        return info.name, OpenAICompatible(info.url, secrets.get_key(info.name), extra_body=self._extra(info.name))
+
+    def _extra(self, name: str) -> dict:
+        """Provider-specific extra request fields (e.g. reasoning switch), stored as "request_extra"."""
+        extra = (self.cfg.get("providers", {}).get(name) or {}).get("request_extra")
+        return extra if isinstance(extra, dict) else {}
+
+    # ------------------------------------------------------------ translate
+    def translate(self, provider: str | None = None, selection: Selection | None = None, *, packages=None,
                   max_batches: int | None = None, batch_tokens: int | None = None,
                   log: Callable[[str], None] = print, should_stop: Callable[[], bool] = lambda: False,
                   max_tokens: int | None = None, on_batch=None) -> RunStats:
-        models = [m.strip() for m in models if m and m.strip()]
-        if not models:
-            raise WorkspaceError("No model selected.")
-        _, prov = self.provider(provider)
-        units = [u for v in self.select(packages).values() for u in v]
-        return translate(units, self.memory, prov, models, language=LANG_NAMES.get(self.lang, self.lang),
+        """One run with exactly one provider (= one model); never falls back to another one.
+        ``selection`` picks what to (re)translate (default: open/failed/stale/refused);
+        ``packages`` is a shortcut for ``Selection(packages=...)``. A translated/reviewed entry
+        keeps its translation unless a valid new one arrives. RunStats.refused_texts lists what
+        this provider refused (offer Selection.retry(stats.refused_texts) with another provider)."""
+        if not isinstance(selection, Selection) and selection is not None:
+            raise TypeError("selection must be a Selection")
+        sel = selection or Selection(packages=packages)
+        if selection is not None and packages is not None:
+            sel = dataclasses.replace(sel, packages=packages)
+        if REVIEWED in sel.statuses and not sel.include_reviewed:
+            sel = dataclasses.replace(sel, statuses=set(sel.statuses) - {REVIEWED}, include_reviewed=False)
+        if isinstance(provider, (list, tuple)):
+            # deprecated old call translate([model, ...]): default provider, first model, no fallback
+            models = [m.strip() for m in provider if isinstance(m, str) and m.strip()]
+            if not models:
+                raise WorkspaceError("No model selected.")
+            info = self.provider_info(None)
+            if info.model not in models:
+                info = ProviderInfo(info.name, info.url, models[0], None, None, info.context)
+        else:
+            info = self.provider_info(provider)
+        if not info.model:
+            raise WorkspaceError(f"Provider '{info.name}' has no model set. Choose one in the settings.")
+        prov = OpenAICompatible(info.url, secrets.get_key(info.name), extra_body=self._extra(info.name))
+        return translate(self._units(sel), self.memory, prov, [info.model],
+                         language=LANG_NAMES.get(self.lang, self.lang),
                          token_budget=batch_tokens or self.cfg["batch_tokens"], max_batches=max_batches,
-                         log=log, should_stop=should_stop, max_tokens=max_tokens, on_batch=on_batch)
+                         log=log, should_stop=should_stop, max_tokens=max_tokens, on_batch=on_batch,
+                         selection=sel, provider_name=info.name)
+
+    # --------------------------------------------------------- model backfill
+    def backfill_count(self) -> int:
+        """Translated entries without a known model ("" or "legacy"); reviewed ones are excluded."""
+        return self.memory.backfill_candidates()
+
+    def backfill_model(self, provider: str | None = None) -> int:
+        """Record the model of ``provider`` (default provider) on all translated entries without a
+        known model, and save. Confirm with the user first (show backfill_count())."""
+        info = self.provider_info(provider)
+        if not info.model:
+            raise WorkspaceError(f"Provider '{info.name}' has no model set.")
+        n = self.memory.backfill_model(info.model, info.name)
+        if n:
+            self.memory.save()
+        return n
 
     # ---------------------------------------------------------------- build
     def build(self) -> BuildResult:
@@ -193,8 +290,17 @@ class Workspace:
                     seen[u.source]["packages"].add(mods[mid].name)
                     continue
                 e = self.memory.get(u.source) or {}
-                row = {"source": u.source, "translation": e.get("dst", ""), "status": e.get("status", "open"),
-                       "model": e.get("model", ""), "suggestion": e.get("suggestion", ""),
+                status = e.get("status", "open")
+                done = status in DONE
+                # "model"/"provider": maker of the current translation (none without one);
+                # "attempt_model": the last model that tried without a result (refused/failed)
+                attempt = "" if done else (e.get("attempt_model") or e.get("model", ""))
+                row = {"source": u.source, "translation": e.get("dst", ""), "status": status,
+                       "model": e.get("model", "") if done else "", "provider": e.get("provider", "") if done else "",
+                       "attempt_model": attempt,
+                       "attempt_provider": "" if done else (e.get("attempt_provider") or e.get("provider", "")),
+                       "backfilled": bool(e.get("backfilled")), "previous": dict(e.get("previous") or {}),
+                       "suggestion": e.get("suggestion", ""),
                        "last_output": e.get("last_output", ""), "refused_by": list(e.get("refused_by", [])),
                        "context": u.context, "packages": {mods[mid].name}}
                 seen[u.source] = row

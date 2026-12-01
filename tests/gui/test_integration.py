@@ -94,7 +94,7 @@ def test_translate_review_build(qtbot, workspace, fake_llm, no_boxes):
     assert win.is_busy()
     qtbot.waitUntil(lambda: not win.is_busy(), timeout=10000)
     box = win._message_box
-    assert box is not None and box.windowTitle() == "Build finished", box and box.text()
+    assert box is not None and box.windowTitle() == "Deploy finished", box and box.text()
     output = [line for line in box.text().splitlines() if line.startswith("Output: ")]
     assert output and os.path.exists(output[0].removeprefix("Output: "))
     assert not no_boxes

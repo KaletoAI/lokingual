@@ -44,6 +44,7 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(sec, "set_key", lambda p, k: store.__setitem__(p, k))
     monkeypatch.setattr(sec, "delete_key", lambda p: store.pop(p, None))
     monkeypatch.setattr(sec, "get_key", lambda p: store.get(p) or os.environ.get(sec._env_name(p), ""))
+    monkeypatch.setattr(sec, "_keyring_key", lambda p: store.get(p, ""))
     monkeypatch.setattr(sec, "backend_name", lambda: "test")
     return tmp_path
 

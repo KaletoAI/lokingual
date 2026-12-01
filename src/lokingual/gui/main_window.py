@@ -6,7 +6,7 @@ from typing import Any, Callable
 
 from PySide6.QtCore import (QAbstractTableModel, QByteArray, QCoreApplication, QModelIndex, QPersistentModelIndex, QSettings,
                             QSortFilterProxyModel, Qt, Signal)
-from PySide6.QtGui import QAction, QCloseEvent
+from PySide6.QtGui import QAction, QCloseEvent, QKeySequence
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QDockWidget, QHBoxLayout, QHeaderView,
                                QLabel, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
                                QStackedWidget, QTableView, QToolBar, QVBoxLayout, QWidget)
@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog,
 from ..core.config import Config
 from ..core.workspace import LANG_NAMES, PackageStatus, Workspace, WorkspaceError
 from ..plugins import load_plugins
-from .util import OUTPUT_FACTOR, estimate_cost, format_cost, model_price
+from .util import OUTPUT_FACTOR, approx_cost, clean_price, estimate_cost, format_cost
 from .workers import Job
 
 SETTINGS_ORG = "Lokingual"
@@ -160,7 +160,7 @@ class MainWindow(QMainWindow):
         self.workspace: Workspace | None = None
         self._job: Job | None = None
         self._job_title = ""
-        self._job_cancellable = False       # False: the task ignores cancel (Build) – closing waits for it
+        self._job_cancellable = False       # False: the task ignores cancel (Deploy) – closing waits for it
         self._job_confirm = False           # ask before cancelling it on close
         self._job_handled = False           # the job's handler already updated the views
         self._cancel_requested = False
@@ -174,6 +174,30 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._restore_state()
         self._open_workspace(self.current_game())
+        self._startup_notes()
+
+    def _startup_notes(self) -> None:
+        """Tell about providers created by the config migration and keys that must be entered again."""
+        notes = []
+        migrated = list(getattr(self.cfg, "migrated", []) or [])
+        if migrated:
+            notes.append("Providers now have exactly one model each; created from your old settings: "
+                         + ", ".join(migrated) + ".")
+        from ..core import secrets
+        missing = []
+        for name in self.cfg.get("keys_to_reenter") or []:
+            try:
+                has_key = bool(secrets.get_key(name))
+            except Exception:
+                has_key = False
+            if not has_key:
+                missing.append(name)
+        if missing:
+            notes.append("API key missing for: " + ", ".join(missing) + " – enter it in Settings > Providers.")
+        for note in notes:
+            self.log_view.appendPlainText(note)
+        if notes:
+            self.statusBar().showMessage(" ".join(notes), 30000)
 
     # ------------------------------------------------------------------ UI construction
     def _build_ui(self) -> None:
@@ -207,16 +231,55 @@ class MainWindow(QMainWindow):
         self.scan_action = self._action(bar, "Scan", self.start_scan, "Read all texts from the game and its mods")
         self.only_active = QCheckBox("Active mods only")
         bar.addWidget(self.only_active)
-        self.translate_action = self._action(bar, "Translate…", self.open_translate, "Translate with an LLM")
+        self.translate_action = self._action(bar, "Translate…", self.open_translate,
+                                             "Translate or re-translate with an LLM – choose what by status "
+                                             "and by model")
         self.review_action = self._action(bar, "Review…", self.open_review, "Check and edit translations")
-        self.build_action = self._action(bar, "Build", self.start_build, "Write the translation into the game")
+        self.build_action = self._action(bar, "Deploy", self.start_build,
+                                         "Deploy: write the translation mod into the game")
+        self.deploy_action = self.build_action
         bar.addSeparator()
         self.settings_action = self._action(bar, "Settings…", self.open_settings, "Paths, language, providers")
         spacer = QWidget()
         spacer.setSizePolicy(spacer.sizePolicy().Policy.Expanding, spacer.sizePolicy().Policy.Preferred)
         bar.addWidget(spacer)
+        # the target language lives in the status bar, so a narrow window never hides it in the toolbar overflow
         self.language_label = QLabel()
-        bar.addWidget(self.language_label)
+        self.statusBar().addPermanentWidget(self.language_label)
+        self._build_menu()
+
+    def _build_menu(self) -> None:
+        """Menus reuse the toolbar actions (same names, same enabled state)."""
+        file_menu = self.menuBar().addMenu("&File")
+        self.file_menu = file_menu
+        file_menu.addAction(self.settings_action)
+        file_menu.addSeparator()
+        self.quit_action = file_menu.addAction("Quit")
+        self.quit_action.setShortcut(QKeySequence(QKeySequence.StandardKey.Quit))
+        self.quit_action.triggered.connect(lambda _checked=False: self.close())
+        menu = self.menuBar().addMenu("&Translation")
+        self.tools_menu = menu
+        menu.addAction(self.scan_action)
+        menu.addAction(self.translate_action)
+        menu.addAction(self.review_action)
+        menu.addAction(self.build_action)
+        menu.addSeparator()
+        self.backfill_action = menu.addAction("Assign model to translations without model…")
+        self.backfill_action.setToolTip("Record a provider's model on old translations that have none")
+        self.backfill_action.triggered.connect(lambda _checked=False: self.open_backfill())
+        menu.setToolTipsVisible(True)
+        # old names: "Re-translate…" is the Translate dialog ("What to translate" chooses by status/model)
+        self.retranslate_action = self.translate_action
+        self.deploy_menu_action = self.build_action
+        help_menu = self.menuBar().addMenu("&Help")
+        self.about_action = help_menu.addAction("About Lokingual")
+        self.about_action.triggered.connect(lambda _checked=False: self.show_about())
+
+    def show_about(self) -> None:
+        QMessageBox.about(self, "About Lokingual",
+                          "Lokingual translates games and game mods with LLMs.\n\n"
+                          "Scan → Translate… → Review… → Deploy writes the translation mod into the game. "
+                          "Translate… also re-translates: choose what by status and by model.")
 
     def _action(self, bar: QToolBar, text: str, slot: Callable[[], None], tip: str) -> QAction:
         action = QAction(text, self)
@@ -429,13 +492,12 @@ class MainWindow(QMainWindow):
                 sel.select(index, sel.SelectionFlag.Select | sel.SelectionFlag.Rows)
 
     def default_price(self) -> dict | None:
-        """Price of the default provider's first (primary) model, USD per 1M tokens; None if unknown."""
-        providers = self.cfg.get("providers")
-        provider = providers.get(self.cfg.get("default_provider") or "") if isinstance(providers, dict) else None
-        models = provider.get("models") if isinstance(provider, dict) else None
-        if not isinstance(models, list) or not models or not isinstance(models[0], str):
+        """Price of the default provider (= its model), USD per 1M tokens; None if unknown."""
+        try:
+            provider = self.cfg.provider(self.cfg.get("default_provider") or "")
+        except (KeyError, AttributeError, TypeError):
             return None
-        return model_price(provider, models[0])
+        return clean_price(provider.get("price"))
 
     # ------------------------------------------------------------------ labels
     def selected_packages(self) -> list[str] | None:
@@ -470,9 +532,9 @@ class MainWindow(QMainWindow):
         count = len(selected) if selected else self.model.rowCount()
         scope = "Selection" if selected else "Total"
         text = f"{scope}: {count} packages · {todo:,} unique strings to do · ~{tokens:,} tokens"
-        price = format_cost(estimate_tokens_cost(tokens, self.default_price()))
+        price = approx_cost(estimate_tokens_cost(tokens, self.default_price()))
         if price:
-            text += f" · ~{price}"
+            text += f" · {price}"
         self.totals_label.setText(text)
 
     def _update_language_label(self) -> None:
@@ -499,13 +561,15 @@ class MainWindow(QMainWindow):
         self.translate_action.setEnabled(scanned and not busy and not reviewing)
         self.review_action.setEnabled(scanned and not busy)
         self.build_action.setEnabled(scanned and not busy and not reviewing)
+        self.backfill_action.setEnabled(has_ws and not busy and not reviewing)
         self.settings_action.setEnabled(not busy and not reviewing)
         self.game_combo.setEnabled(not busy and not reviewing)
         for page in (self.error_page, self.empty_page):
             page.property("button").setEnabled(not busy)
         self.cancel_button.setEnabled(busy and self._job_cancellable)
         tip = "Close the review window first." if reviewing else ""
-        for action in (self.scan_action, self.translate_action, self.build_action):
+        for action in (self.scan_action, self.translate_action, self.build_action, self.deploy_menu_action,
+                       self.retranslate_action, self.backfill_action):
             action.setStatusTip(tip)
 
     # ------------------------------------------------------------------ jobs
@@ -579,8 +643,8 @@ class MainWindow(QMainWindow):
         ws = self.workspace
         if ws is None:
             return
-        # Build cannot be interrupted (it swaps the output in atomically at the end): no Cancel, close waits.
-        self._run("Build", lambda log, should_stop: ws.build(), self._build_done, cancellable=False)
+        # Deploy cannot be interrupted (it swaps the output in atomically at the end): no Cancel, close waits.
+        self._run("Deploy", lambda log, should_stop: ws.build(), self._build_done, cancellable=False)
 
     def _build_done(self, result: Any) -> None:
         lines = [f"{result.entries:,} entries written for {len(result.mods)} package(s).",
@@ -593,9 +657,9 @@ class MainWindow(QMainWindow):
                 lines.append(f"… and {len(result.errors) - 20} more (see log)")
             for e in result.errors:
                 self.log_view.appendPlainText(f"XML error: {e}")
-        self.log_view.appendPlainText(f"Build finished: {result.entries} entries → {result.output_path}")
+        self.log_view.appendPlainText(f"Deploy finished: {result.entries} entries → {result.output_path}")
         icon = QMessageBox.Icon.Warning if result.errors else QMessageBox.Icon.Information
-        box = self._show_message(icon, "Build finished", "\n".join(lines))
+        box = self._show_message(icon, "Deploy finished", "\n".join(lines))
         if result.mods:
             box.setDetailedText("\n".join(f"{name}: {n}" for name, n in result.mods))
 
@@ -616,15 +680,64 @@ class MainWindow(QMainWindow):
         if dialog in self._dialogs:
             self._dialogs.remove(dialog)
 
-    def open_translate(self) -> None:
+    def open_translate(self, texts: list[str] | None = None, packages: list[str] | None = None) -> QWidget | None:
+        """Translate dialog for the selected packages; `texts` limits it to these strings (review window)."""
         if self.workspace is None or self.is_busy():
-            return
+            return None
         from .translate_dialog import TranslateDialog
-        dialog = TranslateDialog(self.workspace, self.selected_packages(), self)
+        packages = self.selected_packages() if packages is None else packages
+        if texts is None:
+            dialog = TranslateDialog(self.workspace, packages, self)
+        else:
+            dialog = TranslateDialog(self.workspace, packages, self, texts=texts)
         dialog.translated.connect(self.refresh)
+        dialog.translated.connect(self._sync_review)
         dialog.finished.connect(lambda _result: (self._forget(dialog), dialog.deleteLater(), self.refresh()))
         self._keep(dialog)
+        if texts is None:
+            dialog.open()
+        else:                                       # from the review window: block its edits meanwhile
+            dialog.setWindowModality(Qt.WindowModality.ApplicationModal)
+            dialog.show()
+        return dialog
+
+    def _retranslate_from_review(self, texts: list) -> None:
+        review = self._review
+        packages = getattr(review, "packages", None)
+        self.open_translate(texts=list(texts), packages=packages or None)
+
+    def _sync_review(self) -> None:
+        review = self._review
+        if review is not None and hasattr(review, "reload_from_memory"):
+            review.reload_from_memory()
+
+    def open_backfill(self) -> None:
+        """Tools > Assign model to translations without model…: count first, then the user confirms."""
+        ws = self.workspace
+        if ws is None or self.is_busy():
+            return
+        try:
+            count = ws.backfill_count()
+        except READ_ERRORS as e:
+            self._show_message(QMessageBox.Icon.Warning, "Assign model", str(e))
+            return
+        if count == 0:
+            self._show_message(QMessageBox.Icon.Information, "Assign model",
+                               "All machine translations already have a recorded model.")
+            return
+        from .backfill_dialog import BackfillDialog
+        dialog = BackfillDialog(ws, count, self)
+        dialog.accepted.connect(lambda: self._backfill_done(dialog))
+        dialog.finished.connect(lambda _result: (self._forget(dialog), dialog.deleteLater()))
+        self._keep(dialog)
         dialog.open()
+
+    def _backfill_done(self, dialog: QWidget) -> None:
+        n = getattr(dialog, "assigned", 0)
+        text = f"Model recorded on {n:,} translation(s)."
+        self.log_view.appendPlainText(text)
+        self.statusBar().showMessage(text, 10000)
+        self.refresh()
 
     def open_review(self) -> None:
         if self.workspace is None or self.is_busy() or not self._scanned:
@@ -638,6 +751,8 @@ class MainWindow(QMainWindow):
         window.setWindowFlag(Qt.WindowType.Window, True)
         window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         window.changed.connect(self.refresh)
+        if hasattr(window, "retranslate_requested"):
+            window.retranslate_requested.connect(self._retranslate_from_review)
         window.destroyed.connect(self._review_closed)
         self._review = window
         window.show()
@@ -734,7 +849,7 @@ class MainWindow(QMainWindow):
         """Stop the running task (if any) and wait – without a time limit – until its thread has ended.
 
         Destroying a running QThread aborts the process, so this never gives up. Tasks that cannot be
-        cancelled (Build) are allowed to finish; a modal, non-closable dialog explains the wait.
+        cancelled (Deploy) are allowed to finish; a modal, non-closable dialog explains the wait.
         """
         for dialog_job in self._running_dialog_jobs():  # e.g. a translation running in TranslateDialog
             dialog_job.cancel()

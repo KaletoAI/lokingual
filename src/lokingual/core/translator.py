@@ -1,4 +1,7 @@
-"""Batch translation with refusal detection and a fallback model chain."""
+"""Batch translation with refusal detection.
+
+``translate`` can still run a chain of models (each gets what the previous refused); the GUI
+and CLI always pass exactly one model (one provider = one model, no automatic fallback)."""
 from __future__ import annotations
 
 import re
@@ -7,7 +10,7 @@ from typing import Callable
 
 from . import masking, refusal
 from .llm import AuthError, BadRequest, OpenAICompatible, ProviderError, Usage
-from .memory import FAILED, REFUSED, TRANSLATED, TranslationMemory
+from .memory import FAILED, REFUSED, TRANSLATED, Selection, TranslationMemory
 
 PROMPT = ("Translate texts from game mods ({audience}) into {language}. "
           "Input: one line per text, ID<TAB>text. Reply ONLY with the same lines as ID<TAB>translation, "
@@ -37,6 +40,9 @@ class RunStats:
     usage: Usage = field(default_factory=Usage)
     by_model: dict = field(default_factory=dict)
     budget_reached: bool = False
+    refused_texts: list = field(default_factory=list)   # unique source texts refused in this run
+    failed_texts: list = field(default_factory=list)    # unique source texts that failed in this run
+    provider: str = ""
 
 
 def make_batches(texts: list[str], token_budget: int) -> list[Batch]:
@@ -55,8 +61,12 @@ def make_batches(texts: list[str], token_budget: int) -> list[Batch]:
     return out
 
 
-def apply_response(batch: Batch, response: str, memory: TranslationMemory, model: str) -> tuple[int, int, int]:
-    """Parse an answer into the memory. Returns (ok, refused, failed)."""
+def apply_response(batch: Batch, response: str, memory: TranslationMemory, model: str, provider: str = "",
+                   overwrite_reviewed: bool = False, outcomes: dict | None = None) -> tuple[int, int, int]:
+    """Parse an answer into the memory. Returns (ok, refused, failed). ``outcomes`` (if given)
+    receives source -> "translated" / "refused" / "failed" for every text of the batch."""
+    kw = {"provider": provider, "overwrite_reviewed": overwrite_reviewed}
+    outcomes = {} if outcomes is None else outcomes
     expected = {i: (src, inv) for i, src, _, inv in batch.items}
     parsed: dict[str, str] = {}
     for line in response.splitlines():
@@ -65,12 +75,14 @@ def apply_response(batch: Batch, response: str, memory: TranslationMemory, model
             parsed[m.group(1)] = m.group(2).strip()
     if refusal.batch_refused(response, len(parsed), len(expected)):
         for src, _ in expected.values():
-            memory.set(src, response[:300], REFUSED, model)
+            memory.set(src, response[:300], REFUSED, model, **kw)
+            outcomes[src] = REFUSED
         return 0, len(expected), 0
     ok = ref = bad = 0
     for i, (src, inv) in expected.items():
         if i not in parsed:
-            memory.set(src, None, FAILED, model)
+            memory.set(src, None, FAILED, model, **kw)
+            outcomes[src] = FAILED
             bad += 1
             continue
         dst = masking.from_line(masking.unmask(parsed[i], inv), src)
@@ -78,13 +90,16 @@ def apply_response(batch: Batch, response: str, memory: TranslationMemory, model
         if problem is None and not masking.placeholders_ok(src, dst):
             problem = FAILED
         if problem == "refused":
-            memory.set(src, dst, REFUSED, model)
+            memory.set(src, dst, REFUSED, model, **kw)
+            outcomes[src] = REFUSED
             ref += 1
         elif problem:
-            memory.set(src, dst, FAILED, model)
+            memory.set(src, dst, FAILED, model, **kw)
+            outcomes[src] = FAILED
             bad += 1
         else:
-            memory.set(src, dst, TRANSLATED, model)
+            memory.set(src, dst, TRANSLATED, model, **kw)
+            outcomes[src] = TRANSLATED
             ok += 1
     return ok, ref, bad
 
@@ -93,18 +108,30 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
               language: str, audience: str = "adult game", token_budget: int = 2000,
               max_batches: int | None = None, log: Callable[[str], None] = print,
               should_stop: Callable[[], bool] = lambda: False, max_tokens: int | None = None,
-              on_batch: Callable[[RunStats, int, int, str], None] | None = None) -> RunStats:
-    """Translate all pending texts. Each model in ``models`` gets the texts the
-    previous ones refused (fallback chain).
+              on_batch: Callable[[RunStats, int, int, str], None] | None = None,
+              selection: Selection | None = None, provider_name: str = "") -> RunStats:
+    """Translate the texts ``selection`` picks (default: open/failed/stale/refused). With several
+    ``models`` each one gets what the previous ones refused (fallback chain; GUI/CLI pass one).
+    Results are recorded with ``model`` and ``provider_name``.
 
     ``max_tokens`` stops the run once prompt+completion tokens reach the limit
     (budget). ``on_batch(stats, batch_no, batch_count, model)`` is called after
     every batch for progress displays."""
     system = PROMPT.format(language=language, audience=audience)
-    stats = RunStats()
+    stats = RunStats(provider=provider_name)
+    selection = selection or Selection()
     units = list(units)
-    for model in models:
-        texts = memory.pending(units, model)
+    outcomes: dict[str, str] = {}
+
+    def finish() -> RunStats:
+        stats.refused_texts = [s for s, o in outcomes.items() if o == REFUSED]
+        stats.failed_texts = [s for s, o in outcomes.items() if o == FAILED]
+        return stats
+
+    for i, model in enumerate(models):
+        texts = memory.select(units, selection, model)
+        if i:                                         # fallback: only what this run refused
+            texts = [t for t in texts if outcomes.get(t) == REFUSED]
         if not texts:
             continue
         batches = make_batches(texts, token_budget)
@@ -115,12 +142,12 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
             if should_stop():
                 log("stopped")
                 memory.save()
-                return stats
+                return finish()
             if max_tokens and stats.usage.prompt_tokens + stats.usage.completion_tokens >= max_tokens:
                 log(f"token budget of {max_tokens} reached – stopped")
                 stats.budget_reached = True
                 memory.save()
-                return stats
+                return finish()
             try:
                 answer, usage = provider.chat(model, system, b.payload())
             except (AuthError, BadRequest):
@@ -129,7 +156,8 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
             except ProviderError as e:
                 log(f"  batch {n}: {e} – skipped, will be retried next run")
                 continue
-            ok, ref, bad = apply_response(b, answer, memory, model)
+            ok, ref, bad = apply_response(b, answer, memory, model, provider_name,
+                                          selection.include_reviewed, outcomes)
             memory.save()
             stats.ok, stats.refused, stats.failed = stats.ok + ok, stats.refused + ref, stats.failed + bad
             stats.batches += 1
@@ -139,9 +167,10 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
             m[0] += usage.prompt_tokens
             m[1] += usage.completion_tokens
             log(f"  batch {n}/{len(batches)}: {ok} ok, {ref} refused, {bad} failed "
-                f"(tokens {usage.prompt_tokens}+{usage.completion_tokens})")
+                f"(tokens {usage.prompt_tokens}+{usage.completion_tokens}"
+                + (f", of which {usage.reasoning_tokens} reasoning" if usage.reasoning_tokens else "") + ")")
             if on_batch:
                 on_batch(stats, n, len(batches), model)
         if max_batches is not None and stats.batches >= max_batches:
             break
-    return stats
+    return finish()

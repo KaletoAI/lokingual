@@ -60,9 +60,9 @@ def test_filters(window, workspace, fake_llm):
     workspace.translate(["fake-model"], packages=["Alpha Mod"], log=lambda *_: None)
     window.model.set_rows(workspace.strings())
 
-    window.status_combo.setCurrentText("translated")
+    window.status_combo.setCurrentText("Translated")
     assert window.proxy.rowCount() == 4
-    window.status_combo.setCurrentText("open")
+    window.status_combo.setCurrentText("Open")
     assert window.proxy.rowCount() == 4
     assert all("beta" in s for s in _visible_sources(window))
     window.status_combo.setCurrentText(ALL)
@@ -128,7 +128,7 @@ def test_no_warning_when_placeholders_match(window, monkeypatch):
 
 def test_save_and_next_with_status_filter(window, workspace, monkeypatch):
     monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
-    window.status_combo.setCurrentText("open")
+    window.status_combo.setCurrentText("Open")
     window.select_proxy_row(1)
     first, second = _visible_sources(window)[1:3]
     window.translation_edit.setPlainText("Übersetzt")
@@ -300,7 +300,7 @@ def test_save_and_next_in_sorted_table(window, workspace):
 
 def test_save_twice_after_row_left_filter_keeps_next(window, workspace):
     window._confirm_placeholders = lambda *a: True
-    window.status_combo.setCurrentText("open")
+    window.status_combo.setCurrentText("Open")
     window.select_proxy_row(1)
     first, second = _visible_sources(window)[1:3]
     window.translation_edit.setPlainText("eins")

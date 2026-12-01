@@ -5,11 +5,13 @@ import argparse
 import getpass
 import json
 import os
+import shlex
 import sys
 
 from .core import secrets
 from .core.config import Config
 from .core.llm import AuthError, BadRequest
+from .core.memory import REVIEWED, STATUSES, TODO, TRANSLATED, Selection
 from .core.workspace import Workspace, WorkspaceError
 from .plugins import load_plugins
 
@@ -46,19 +48,86 @@ def cmd_status(cfg, a, ws=None):
     print(f"\nTotal to translate (unique): {n} strings, ~{t} input tokens + ~{int(t * 1.3)} output tokens.")
 
 
+def _split(value: str | None) -> list[str]:
+    return [x.strip() for x in (value or "").split(",") if x.strip()]
+
+
+def _provider_for_model(cfg, model: str) -> str:
+    names = [n for n in cfg.provider_names() if cfg.provider(n).get("model") == model]
+    if len(names) == 1:
+        return names[0]
+    if not names:
+        raise WorkspaceError(f"No provider uses model '{model}'. Add one: "
+                             f"lokingual provider add NAME URL --model {model}")
+    raise WorkspaceError(f"Several providers use model '{model}' ({', '.join(names)}). Choose one with --provider.")
+
+
+def selection_from_args(a, cfg=None) -> Selection:
+    explicit = bool(a.status)
+    statuses = set(_split(a.status)) if explicit else set(TODO)
+    unknown = statuses - set(STATUSES)
+    if unknown:
+        raise WorkspaceError(f"Unknown status: {', '.join(sorted(unknown))}. Known: {', '.join(STATUSES)}")
+    if REVIEWED in statuses and not a.include_reviewed:
+        raise WorkspaceError("Re-translating reviewed (hand-checked) strings replaces your own work. "
+                             "Add --include-reviewed to really do that.")
+    models = None
+    if a.model_filter is not None:
+        models = set(_split(a.model_filter)) or {""}          # '' = translations without a known model
+        if not explicit:
+            statuses = {TRANSLATED}
+            print("Note: --model-filter without --status re-translates translated strings of these models "
+                  "(--status translated).", file=sys.stderr)
+        elif not statuses & {TRANSLATED, REVIEWED}:
+            print("Warning: --model-filter only applies to translated/reviewed strings; add "
+                  "--status translated to re-translate them.", file=sys.stderr)
+    refused_by = None
+    if getattr(a, "refused_by", None):
+        names = set(cfg.provider_names()) if cfg is not None else set()
+        refused_by = {cfg.provider(v)["model"] if v in names else v for v in _split(a.refused_by)}
+        if not explicit:
+            statuses = set(TODO) | {TRANSLATED} | ({REVIEWED} if a.include_reviewed else set())
+    return Selection(statuses, models, _split(a.mods) or None, bool(a.include_reviewed), refused_by=refused_by)
+
+
+def _retry_hint(a, provider: str) -> str:
+    """Command that translates exactly what ``provider`` refused (same statuses/packages) elsewhere."""
+    parts = ["lokingual", "translate", a.game, "--provider", "OTHER", "--refused-by", provider]
+    if a.status:
+        parts += ["--status", a.status]
+    if a.include_reviewed:
+        parts.append("--include-reviewed")
+    if a.mods:
+        parts += ["--mods", a.mods]
+    return " ".join(p if p == "OTHER" else shlex.quote(p) for p in parts)
+
+
 def cmd_translate(cfg, a):
+    if a.fallback:
+        raise WorkspaceError("--fallback is no longer supported: a run uses exactly one provider. "
+                             "Run again with --provider OTHER for the refused strings.")
+    provider = a.provider
+    if a.model:
+        found = _provider_for_model(cfg, a.model)
+        if provider and provider != found:
+            raise WorkspaceError(f"Provider '{provider}' does not use model '{a.model}'.")
+        provider = found
     ws = Workspace(cfg, a.game)
-    models = [a.model] + (a.fallback or "").split(",")
+    sel = selection_from_args(a, cfg)
+    name = ws.provider_info(provider).name
     try:
-        st = ws.translate(models, a.provider, a.mods, max_batches=a.max, batch_tokens=a.tokens)
+        st = ws.translate(name, sel, max_batches=a.max, batch_tokens=a.tokens)
     except AuthError as e:
-        raise WorkspaceError(f"{e}\nSet the key: lokingual key set {a.provider or cfg.get('default_provider')}")
+        raise WorkspaceError(f"{e}\nSet the key: lokingual key set {name}")
     except BadRequest as e:
         raise WorkspaceError(str(e))
     print(f"Done: {st.ok} translated, {st.refused} refused, {st.failed} failed in {st.batches} batches; "
           f"tokens {st.usage.prompt_tokens}+{st.usage.completion_tokens}.")
-    if st.refused and not a.fallback:
-        print("Refused strings stay open. Add a fallback model: --fallback OTHER_MODEL")
+    if st.refused_texts:
+        others = [n for n in cfg.provider_names() if n != name]
+        hint = f" (e.g. {', '.join(others[:3])})" if others else ""
+        print(f"{len(st.refused_texts)} strings were refused by {name}. Translate them with another "
+              f"provider{hint}: {_retry_hint(a, name)}")
     if a.build:
         cmd_build(cfg, a, ws)
 
@@ -73,17 +142,65 @@ def cmd_build(cfg, a, ws=None):
         print("XML error:", e)
 
 
+def _price(a):
+    if a.price_in is None and a.price_out is None:
+        return None
+    if a.price_in is None or a.price_out is None:
+        raise WorkspaceError("Give both --price-in and --price-out (USD per 1M tokens).")
+    return {"in": a.price_in, "out": a.price_out}
+
+
 def cmd_provider(cfg, a):
     if a.action == "add":
-        cfg["providers"][a.name] = {"url": a.url}
-        if not cfg.get("default_provider"):
-            cfg["default_provider"] = a.name
+        if a.name in cfg.provider_names():
+            raise WorkspaceError(f"Provider '{a.name}' already exists.")
+        cfg.set_provider(a.name, a.url, a.model or "", _price(a), a.context)
         cfg.save()
+        if not a.model:
+            print("Note: no model set (--model). Translation needs one.")
         print(f"Provider '{a.name}' saved. Now: lokingual key set {a.name}")
+    elif a.action == "duplicate":
+        if a.name not in cfg.provider_names():
+            raise WorkspaceError(f"Unknown provider '{a.name}'.")
+        try:
+            new, copied = cfg.duplicate_provider(a.name, a.url, a.model, _price(a), a.context)
+        except ValueError as e:
+            raise WorkspaceError(str(e)) from None
+        cfg.save()
+        print(f"Provider '{new}' saved (model {cfg.provider(new)['model'] or '-'}).")
+        if not copied:
+            print(f"The API key was not copied. Set it: lokingual key set {new}")
     elif a.action == "list":
-        for n, p in cfg["providers"].items():
+        missing = set(cfg.get("keys_to_reenter") or [])
+        for n in cfg.provider_names():
+            p = cfg.provider(n)
             mark = "*" if n == cfg.get("default_provider") else " "
-            print(f"{mark} {n:15} {p['url']}  key: {'yes' if secrets.get_key(n) else 'no'}")
+            price = p.get("price")
+            price = f"  ${price['in']:g}/${price['out']:g} per 1M" if price else ""
+            key = "yes" if secrets.get_key(n) else ("re-enter!" if n in missing else "no")
+            print(f"{mark} {n:20} {p['model'] or '-':30} {p['url']}  key: {key}{price}")
+
+
+def cmd_backfill_model(cfg, a):
+    ws = Workspace(cfg, a.game)
+    info = ws.provider_info(a.provider)
+    if not info.model:
+        raise WorkspaceError(f"Provider '{info.name}' has no model set.")
+    n = ws.backfill_count()
+    if not n:
+        print("No translated strings without a known model.")
+        return
+    print(f"{n} translated strings have no recorded model. They will be marked as translated by "
+          f"{info.model} ({info.name}). Reviewed strings are not changed.")
+    if not a.yes:
+        try:
+            answer = input("Continue? [y/N] ").strip().lower()
+        except EOFError:
+            answer = ""
+        if answer not in ("y", "yes"):
+            print("Nothing changed.")
+            return
+    print(f"Updated {ws.backfill_model(info.name)} strings.")
 
 
 def cmd_key(cfg, a):
@@ -92,6 +209,9 @@ def cmd_key(cfg, a):
         if not key:
             raise WorkspaceError("Empty key – nothing saved.")
         secrets.set_key(a.provider, key)
+        if a.provider in (cfg.get("keys_to_reenter") or []):
+            cfg.key_entered(a.provider)
+            cfg.save()
         print(f"Saved in the system keyring ({secrets.backend_name()}).")
     else:
         secrets.delete_key(a.provider)
@@ -117,20 +237,38 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("game"); x.add_argument("--only-active", action="store_true")
     x = s.add_parser("status", help="progress per package")
     x.add_argument("game")
-    x = s.add_parser("translate", help="translate open strings")
+    x = s.add_parser("translate", help="translate open strings (or re-translate a selection)")
     x.add_argument("game")
-    x.add_argument("--model", required=True)
-    x.add_argument("--fallback", help="comma separated models used for strings the first model refused")
-    x.add_argument("--provider")
+    x.add_argument("--provider", help="provider to use (one provider = one model); default: the default provider")
+    x.add_argument("--model", help="use the provider with this model (must be unambiguous)")
+    x.add_argument("--fallback", help=argparse.SUPPRESS)
+    x.add_argument("--status", help=f"comma separated states to (re)translate: {','.join(STATUSES)} "
+                                    f"(default: open,failed,stale,refused)")
+    x.add_argument("--model-filter", help="comma separated models: only re-translate translations made by them "
+                                          "('' or legacy = unknown model); without --status: "
+                                          "--status translated")
+    x.add_argument("--refused-by", help="comma separated providers or models: only strings they refused "
+                                        "(e.g. to retry them with another --provider)")
+    x.add_argument("--include-reviewed", action="store_true",
+                   help="allow re-translating hand-reviewed strings (status 'reviewed')")
     x.add_argument("--mods", help="comma separated package names or folder names")
     x.add_argument("--max", type=int, help="maximum number of batches (for testing)")
     x.add_argument("--tokens", type=int, help="input token budget per batch")
-    x.add_argument("--build", action="store_true", help="deploy afterwards")
-    x = s.add_parser("build", help="write/deploy the translation")
+    x.add_argument("--build", "--deploy", dest="build", action="store_true", help="deploy afterwards")
+    x = s.add_parser("build", aliases=["deploy"], help="write/deploy the translation")
     x.add_argument("game")
-    x = s.add_parser("provider", help="manage LLM endpoints")
-    x.add_argument("action", choices=["add", "list"])
-    x.add_argument("name", nargs="?"); x.add_argument("url", nargs="?")
+    x = s.add_parser("backfill-model", help="record a model for translations made before models were tracked")
+    x.add_argument("game")
+    x.add_argument("--provider", help="provider whose model is recorded (default: the default provider)")
+    x.add_argument("-y", "--yes", action="store_true", help="do not ask")
+    x = s.add_parser("provider", help="manage LLM endpoints (one provider = one model)")
+    x.add_argument("action", choices=["add", "list", "duplicate"])
+    x.add_argument("name", nargs="?", help="add: NAME, duplicate: SOURCE")
+    x.add_argument("url", nargs="?", help="add: URL, duplicate: NEW name (optional)")
+    x.add_argument("--model")
+    x.add_argument("--price-in", type=float, help="USD per 1M input tokens")
+    x.add_argument("--price-out", type=float, help="USD per 1M output tokens")
+    x.add_argument("--context", type=int, help="context length in tokens")
     x = s.add_parser("key", help="store an API key in the system keyring")
     x.add_argument("action", choices=["set", "delete"]); x.add_argument("provider")
     x = s.add_parser("import-legacy", help="import an en->target JSON dictionary")
@@ -139,15 +277,21 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv=None):
-    cfg = Config()
     p = build_parser()
     a = p.parse_args(argv)
+    cfg = Config()
+    for name in cfg.get("keys_to_reenter") or []:
+        if not secrets.get_key(name):
+            print(f"Note: the API key of provider '{name}' could not be copied. Set it: lokingual key set {name}",
+                  file=sys.stderr)
     if a.cmd == "provider" and a.action == "add" and not (a.name and a.url):
-        p.error("provider add NAME URL")
+        p.error("provider add NAME URL --model MODEL")
+    if a.cmd == "provider" and a.action == "duplicate" and not (a.name and (a.url or a.model)):
+        p.error("provider duplicate SOURCE [NEW] --model MODEL")
     try:
         {"games": cmd_games, "set-path": cmd_set_path, "scan": cmd_scan, "status": cmd_status,
-         "translate": cmd_translate, "build": cmd_build, "provider": cmd_provider, "key": cmd_key,
-         "import-legacy": cmd_import_legacy}[a.cmd](cfg, a)
+         "translate": cmd_translate, "build": cmd_build, "deploy": cmd_build, "provider": cmd_provider,
+         "key": cmd_key, "import-legacy": cmd_import_legacy, "backfill-model": cmd_backfill_model}[a.cmd](cfg, a)
     except WorkspaceError as e:
         sys.exit(str(e))
 

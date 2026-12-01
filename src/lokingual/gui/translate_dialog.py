@@ -1,21 +1,30 @@
-"""Dialog that runs a translation (and optionally a deploy) for selected packages."""
+"""Dialog that runs a translation (and optionally a deploy) for selected packages.
+
+A run uses exactly one provider (= one model). "What to translate" picks the entries by status and,
+for translated/reviewed ones, by the model that made the current translation. Strings the provider
+refused are offered for another provider afterwards – never automatically.
+"""
 from __future__ import annotations
 
+import html
 from dataclasses import dataclass, field
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QCloseEvent
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
-                               QListWidget, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSpinBox,
-                               QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QLabel,
+                               QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
+                               QScrollArea, QSpinBox, QVBoxLayout, QWidget)
 
 from ..core import secrets
-from ..core.workspace import Workspace, WorkspaceError
-from .model_picker import SearchableCombo, chat_models, fetch_models, info_price
-from .util import OUTPUT_FACTOR, estimate_cost, format_cost, format_price, model_price
+from ..core.memory import FAILED, LEGACY, OPEN, REFUSED, REVIEWED, STALE, TODO, TRANSLATED, Selection
+from ..core.workspace import ProviderInfo, Workspace, WorkspaceError
+from .util import NO_MODEL, OUTPUT_FACTOR, approx_cost, model_label, plural, provider_label
 from .workers import Job
 
 NO_PROVIDER_TEXT = "No LLM provider configured – open Settings to add one."
+STATUS_CHOICES = ((OPEN, "Open"), (FAILED, "Failed"), (STALE, "Stale"), (REFUSED, "Refused"),
+                  (TRANSLATED, "Translated"), (REVIEWED, "Reviewed"))
+MODEL_ROLE = Qt.ItemDataRole.UserRole + 2
 
 
 @dataclass
@@ -37,84 +46,112 @@ class RunResult:
     stats: object                      # RunStats
     build: object | None = None        # BuildResult when deployed
     stopped: bool = False
+    provider: str = ""
 
 
 class TranslateDialog(QDialog):
     translated = Signal()
 
-    def __init__(self, workspace: Workspace, packages: list[str] | None, parent: QWidget | None = None):
+    def __init__(self, workspace: Workspace, packages: list[str] | None, parent: QWidget | None = None,
+                 texts: list[str] | None = None):
+        """`texts`: limit the run to these source strings (e.g. rows selected in the review window)."""
         super().__init__(parent)
         self.ws, self.packages = workspace, packages or None
         self.cfg = workspace.cfg
+        self.texts = set(texts) if texts else None
         self.job: Job | None = None
-        self._fetch_job: Job | None = None         # model list download (independent of the run)
-        self._fetch_provider = ""
-        self._loaded_prices: dict[str, dict] = {}  # model -> price, from a model list loaded in this dialog
-        self._todo: tuple[int, int] | None = None  # (strings, input tokens) still to translate
+        self._todo: tuple[int, int] | None = None  # (strings, input tokens) the current selection sends
+        self._retry: list[str] = []                # strings the last run's provider refused
+        self._retry_from = ""                      # ... and that provider
         self.last_result: RunResult | None = None
-        self.setWindowTitle("Translate")
-        self.resize(640, 640)
+        self.setWindowTitle("Translate" if self.texts is None else "Re-translate selected strings")
+        self.resize(700, 760)
         self._build_ui()
         self._fill_providers()
+        self._fill_models()
         self._update_estimate()
         self._set_running(False)
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
-        lay = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
         self.header = QLabel()
         self.header.setWordWrap(True)
-        lay.addWidget(self.header)
+        self.header.setTextFormat(Qt.TextFormat.RichText)      # every interpolated value is html-escaped
+        outer.addWidget(self.header)
+        # the body scrolls on small screens; header and the Start/Stop/Close row stay visible
+        body = QWidget()
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(0, 0, 0, 0)
         self.notice = QLabel()
         self.notice.setWordWrap(True)
         self.notice.setStyleSheet("color: #b00020; font-weight: bold;")
         self.notice.hide()
         lay.addWidget(self.notice)
-        lay.addWidget(self._model_box())
+        lay.addWidget(self._provider_box())
+        lay.addWidget(self._what_box())
         lay.addWidget(self._options_box())
         lay.addWidget(self._progress_box())
         self.log_view = QPlainTextEdit(readOnly=True)
         self.log_view.setMaximumBlockCount(5000)
+        self.log_view.setMinimumHeight(60)
         lay.addWidget(self.log_view, 1)
         self.summary = QLabel()
         self.summary.setWordWrap(True)
         lay.addWidget(self.summary)
-        lay.addLayout(self._button_row())
+        lay.addWidget(self._refused_panel())
+        self.body_scroll = QScrollArea()
+        self.body_scroll.setWidgetResizable(True)
+        self.body_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.body_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.body_scroll.setWidget(body)
+        outer.addWidget(self.body_scroll, 1)
+        outer.addLayout(self._button_row())
 
-    def _model_box(self) -> QGroupBox:
-        box = QGroupBox("Provider and models")
+    def _provider_box(self) -> QGroupBox:
+        box = QGroupBox("Provider")
         form = QFormLayout(box)
         self.provider_combo = QComboBox()
-        self.provider_combo.currentTextChanged.connect(self._on_provider_changed)
+        # long "name — model — price" entries must not force the dialog wider than the screen
+        self.provider_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.provider_combo.setMinimumContentsLength(30)
+        self.provider_combo.setToolTip("A run uses exactly this provider and its model – there is no automatic "
+                                       "fallback to another one.")
+        self.provider_combo.currentIndexChanged.connect(lambda _i: self._on_provider_changed())
+        self.provider_combo.currentTextChanged.connect(self.provider_combo.setToolTip)
         form.addRow("Provider:", self.provider_combo)
-        self.model_combo = SearchableCombo()
-        self.model_combo.lineEdit().setPlaceholderText("Type to search or enter a model name")
-        self.model_combo.currentTextChanged.connect(lambda _t: self._show_header())
-        self.load_models_btn = QPushButton("Load from server", clicked=self.load_models)
-        self.load_models_btn.setToolTip("No models are stored for this provider – fetch the list from the server")
-        primary_row = QHBoxLayout()
-        primary_row.addWidget(self.model_combo, 1)
-        primary_row.addWidget(self.load_models_btn)
-        form.addRow("Primary model:", primary_row)
-        self.fallback_list = QListWidget()
-        self.fallback_list.setMaximumHeight(90)
-        self.fallback_combo = SearchableCombo()
-        self.fallback_combo.lineEdit().setPlaceholderText("Search a fallback model")
-        self.fallback_combo.entered.connect(self._add_fallback)
-        self.fallback_combo.picked.connect(self._add_fallback)
-        self.add_btn = QPushButton("Add", clicked=lambda: self._add_fallback())
-        self.remove_btn = QPushButton("Remove", clicked=self._remove_fallback)
-        self.up_btn = QPushButton("Up", clicked=lambda: self._move_fallback(-1))
-        self.down_btn = QPushButton("Down", clicked=lambda: self._move_fallback(1))
+        return box
+
+    def _what_box(self) -> QGroupBox:
+        box = QGroupBox("What to translate")
+        lay = QVBoxLayout(box)
         row = QHBoxLayout()
-        row.addWidget(self.fallback_combo, 1)
-        for w in (self.add_btn, self.remove_btn, self.up_btn, self.down_btn):
-            row.addWidget(w)
-        col = QVBoxLayout()
-        col.addWidget(QLabel("Used in order for strings the primary model refused."))
-        col.addWidget(self.fallback_list)
-        col.addLayout(row)
-        form.addRow("Fallback models:", col)
+        self.status_checks: dict[str, QCheckBox] = {}
+        for status, label in STATUS_CHOICES:
+            check = QCheckBox(label)
+            check.setChecked(status in TODO or (self.texts is not None and status == TRANSLATED))
+            check.toggled.connect(lambda on, s=status: self._on_status_toggled(s, on))
+            self.status_checks[status] = check
+            row.addWidget(check)
+        row.addStretch(1)
+        lay.addLayout(row)
+        self.status_checks[TRANSLATED].setToolTip("Re-translate entries that already have a machine translation. "
+                                                  "The old translation stays until a valid new one arrives.")
+        self.status_checks[REVIEWED].setToolTip("Re-translate translations a human reviewed (asks first).")
+        self.status_checks[REFUSED].setToolTip("Strings refused before – only those this provider's model has "
+                                               "not refused yet.")
+        self.reviewed_warning = QLabel("Reviewed translations will be replaced when the new translation is valid.")
+        self.reviewed_warning.setStyleSheet("color: #b00020;")
+        self.reviewed_warning.setWordWrap(True)
+        self.reviewed_warning.hide()
+        lay.addWidget(self.reviewed_warning)
+        self.models_label = QLabel("Only translations by model (applies to Translated/Reviewed; none checked = any):")
+        self.models_label.setWordWrap(True)
+        lay.addWidget(self.models_label)
+        self.model_list = QListWidget()
+        self.model_list.setMaximumHeight(100)
+        self.model_list.itemChanged.connect(lambda _i: self._update_estimate())
+        lay.addWidget(self.model_list)
         return box
 
     def _options_box(self) -> QGroupBox:
@@ -129,7 +166,8 @@ class TranslateDialog(QDialog):
         self.token_budget.setToolTip("Stop once this many tokens (input + output) were used. 0 = unlimited.")
         form.addRow("Token budget:", self.token_budget)
         self.deploy_check = QCheckBox("Deploy after translation")
-        self.deploy_check.setToolTip("Build the translation mod into the game after the run.")
+        self.deploy_check.setToolTip("Write the translation mod into the game after the run. You can also deploy "
+                                     "any time with \"Deploy\" in the main window.")
         form.addRow("", self.deploy_check)
         return box
 
@@ -145,6 +183,31 @@ class TranslateDialog(QDialog):
         self._show_counters(Progress(0, 0, 0, 0, 0, 0, 0, ""))
         return box
 
+    def _refused_panel(self) -> QFrame:
+        """Offer to translate the strings the last provider refused with another provider (on click only)."""
+        self.refused_panel = QFrame()
+        self.refused_panel.setFrameShape(QFrame.Shape.StyledPanel)
+        lay = QVBoxLayout(self.refused_panel)
+        self.refused_label = QLabel()
+        self.refused_label.setWordWrap(True)
+        lay.addWidget(self.refused_label)
+        row = QHBoxLayout()
+        self.retry_combo = QComboBox()
+        self.retry_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.retry_combo.setMinimumContentsLength(20)
+        self.retry_combo.currentIndexChanged.connect(lambda _i: self._update_retry())
+        self.retry_combo.currentTextChanged.connect(self.retry_combo.setToolTip)
+        self.retry_btn = QPushButton("Translate refused", clicked=self.start_retry)
+        self.retry_btn.setAutoDefault(False)
+        row.addWidget(self.retry_combo, 1)
+        row.addWidget(self.retry_btn)
+        lay.addLayout(row)
+        self.retry_estimate = QLabel()
+        self.retry_estimate.setWordWrap(True)
+        lay.addWidget(self.retry_estimate)
+        self.refused_panel.hide()
+        return self.refused_panel
+
     def _button_row(self) -> QHBoxLayout:
         row = QHBoxLayout()
         row.addStretch(1)
@@ -153,179 +216,213 @@ class TranslateDialog(QDialog):
         self.close_btn = QPushButton("Close", clicked=self.close)
         for b in (self.start_btn, self.stop_btn, self.close_btn):
             row.addWidget(b)
-        self.start_btn.setDefault(True)
+            b.setAutoDefault(False)
         return row
 
     # ---------------------------------------------------------- providers
+    def provider_names(self) -> list[str]:
+        p = self.cfg.get("providers")
+        return list(p) if isinstance(p, dict) else []
+
+    def provider_info(self, name: str | None = None) -> ProviderInfo | None:
+        name = self.provider() if name is None else name
+        if not name:
+            return None
+        try:
+            return self.ws.provider_info(name)
+        except WorkspaceError:
+            return None
+
     def _fill_providers(self) -> None:
-        names = list(self.cfg.get("providers", {}))
-        self.provider_combo.addItems(names)
+        names = self.provider_names()
+        self.provider_combo.blockSignals(True)
+        for name in names:
+            info = self.provider_info(name)
+            self.provider_combo.addItem(provider_label(info) if info else name, name)
         default = self.cfg.get("default_provider")
         if default in names:
-            self.provider_combo.setCurrentText(default)
-        self._on_provider_changed(self.provider_combo.currentText())
-        if not names:
-            self.notice.setText(NO_PROVIDER_TEXT)
-            self.notice.show()
+            self.provider_combo.setCurrentIndex(names.index(default))
+        self.provider_combo.blockSignals(False)
+        self._on_provider_changed()
+
+    def provider(self) -> str:
+        """Name of the chosen provider ('' if none)."""
+        return self.provider_combo.currentData() or ""
+
+    def set_provider(self, name: str) -> bool:
+        index = self.provider_combo.findData(name)
+        if index >= 0:
+            self.provider_combo.setCurrentIndex(index)
+        return index >= 0
 
     def has_provider(self) -> bool:
-        return bool(self.provider_combo.currentText().strip())
+        return bool(self.provider())
 
-    def _provider_models(self, name: str) -> list[str]:
-        return list(self.cfg.get("providers", {}).get(name, {}).get("models", []))
+    def _provider_problem(self) -> str | None:
+        """Why no run can start with the chosen provider (None = fine)."""
+        if not self.provider_names():
+            return NO_PROVIDER_TEXT
+        info = self.provider_info()
+        if info is None:
+            return "Choose a provider."
+        if not info.model:
+            return f"Provider \"{info.name}\" has no model – choose one in Settings."
+        return None
 
-    def _provider(self) -> dict:
-        p = self.cfg.get("providers", {}).get(self.provider_combo.currentText(), {})
-        return p if isinstance(p, dict) else {}
+    def _on_provider_changed(self) -> None:
+        problem = self._provider_problem()
+        self.notice.setText(problem or "")
+        self.notice.setVisible(problem is not None)
+        self._update_estimate()
+        if not self.is_running():
+            self.start_btn.setEnabled(problem is None)
 
-    def price(self, model: str) -> dict | None:
-        """{"in", "out"} USD per 1M tokens of `model` for the current provider (None = unknown)."""
-        return model_price(self._provider(), model) or self._loaded_prices.get(model)
+    # ------------------------------------------------------------ selection
+    def _fill_models(self) -> None:
+        """Models that made the current translations within the packages (with counts)."""
+        try:
+            counts = self.ws.models(self.packages)
+        except WorkspaceError:
+            counts = {}
+        merged: dict[str, int] = {}
+        for model, n in counts.items():
+            key = NO_MODEL if model in (NO_MODEL, LEGACY) else model
+            merged[key] = merged.get(key, 0) + n
+        self.model_list.blockSignals(True)
+        self.model_list.clear()
+        for model, n in sorted(merged.items(), key=lambda kv: (-kv[1], kv[0])):
+            item = QListWidgetItem(model_label(model, n))
+            item.setData(MODEL_ROLE, model)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Unchecked)
+            item.setToolTip(f"Only re-translate translations made by {model_label(model)}")
+            self.model_list.addItem(item)
+        self.model_list.blockSignals(False)
+        self._update_model_filter_state()
 
-    def _price_labels(self, models: list[str]) -> dict[str, str]:
-        return {m: format_price(self.price(m)) for m in models}
+    def model_items(self) -> dict[str, QListWidgetItem]:
+        return {self.model_list.item(i).data(MODEL_ROLE): self.model_list.item(i)
+                for i in range(self.model_list.count())}
 
-    def _on_provider_changed(self, name: str) -> None:
-        self._loaded_prices = {}
-        models = self._provider_models(name)
-        labels = self._price_labels(models)
-        self.model_combo.set_models(models, models[0] if models else "", labels)
-        self.fallback_combo.set_models(models, "", labels)
-        self.fallback_list.clear()
-        self.load_models_btn.setVisible(bool(name) and not models)
+    def set_model_filter(self, models: list[str]) -> None:
+        """Check exactly `models` in the "only translations by model" list."""
+        self.model_list.blockSignals(True)
+        for model, item in self.model_items().items():
+            item.setCheckState(Qt.CheckState.Checked if model in models else Qt.CheckState.Unchecked)
+        self.model_list.blockSignals(False)
         self._update_estimate()
 
-    # ------------------------------------------------- models from server
-    def load_models(self) -> None:
-        """Fetch the provider's model list in the background (for providers without stored models)."""
-        provider = self.provider_combo.currentText()
-        url = self.cfg.get("providers", {}).get(provider, {}).get("url", "")
-        if self._fetch_job is not None or not url:
-            return
-        try:
-            key = secrets.get_key(provider)
-        except Exception:                           # keyring unavailable: local servers need no key
-            key = ""
-        self._fetch_provider = provider
-        self.load_models_btn.setEnabled(False)
-        self.load_models_btn.setText("Loading…")
-        self._fetch_job = fetch_models(url, key, self._on_models_loaded, self._on_models_failed,
-                                       self._on_fetch_finished)
+    def checked_models(self) -> set[str] | None:
+        models = {m for m, item in self.model_items().items() if item.checkState() == Qt.CheckState.Checked}
+        return models or None
 
-    def _on_models_loaded(self, infos: object) -> None:
-        infos = chat_models(infos)
-        if self.provider_combo.currentText() != self._fetch_provider:
-            return
-        self._loaded_prices = {i.id: p for i in infos if (p := info_price(i)) is not None}
-        models = [i.id for i in infos]
-        labels = self._price_labels(models)
-        self.model_combo.set_models(models, None, labels)
-        self.fallback_combo.set_models(models, None, labels)
-        self._show_header()
-        if not models:
-            QMessageBox.information(self, "Load models",
-                                    "The server returned no models. You can still type a model name.")
-            return
-        self.model_combo.setFocus()
+    def statuses(self) -> set[str]:
+        return {s for s, check in self.status_checks.items() if check.isChecked()}
 
-    def _on_models_failed(self, message: str) -> None:
-        QMessageBox.warning(self, "Load models", f"Could not load the model list.\n\n{message}")
+    def set_statuses(self, statuses: set[str] | list[str]) -> None:
+        """Check exactly these statuses (Reviewed still asks for confirmation)."""
+        for s, check in self.status_checks.items():
+            check.setChecked(s in statuses)
 
-    def _on_fetch_finished(self) -> None:
-        self._fetch_job = None
-        self.load_models_btn.setText("Load from server")
-        self.load_models_btn.setEnabled(not self.is_running())
+    def _on_status_toggled(self, status: str, on: bool) -> None:
+        if status == REVIEWED and on and not self._confirm_reviewed():
+            check = self.status_checks[REVIEWED]
+            check.blockSignals(True)
+            check.setChecked(False)
+            check.blockSignals(False)
+        self.reviewed_warning.setVisible(self.status_checks[REVIEWED].isChecked())
+        self._update_model_filter_state()
+        self._update_estimate()
 
-    def estimate(self, input_tokens: int) -> float | None:
-        """Estimated USD cost with the primary model: input + (input × OUTPUT_FACTOR) output tokens."""
-        primary = self.model_combo.currentText().strip()
-        return estimate_cost(input_tokens, int(input_tokens * OUTPUT_FACTOR), self.price(primary))
+    def _update_model_filter_state(self) -> None:
+        active = bool(self.statuses() & {TRANSLATED, REVIEWED}) and self.model_list.count() > 0
+        self.model_list.setEnabled(active)
+        self.models_label.setEnabled(active)
+        # only takes room when it applies (Translated/Reviewed checked and there are translations)
+        self.model_list.setVisible(active)
+        self.models_label.setVisible(active)
 
-    def run_cost(self, by_model: dict) -> float | None:
-        """USD spent so far: each model's prompt/completion tokens at its own price; None if any is unknown."""
-        total = 0.0
-        for model, (prompt, completion) in by_model.items():
-            if not (prompt or completion):
-                continue
-            cost = estimate_cost(prompt, completion, self.price(model))
-            if cost is None:
-                return None
-            total += cost
-        return total
-
-    # ------------------------------------------------------------ fallback
-    def _add_fallback(self, name: str | None = None) -> None:
-        name = (self.fallback_combo.currentText() if name is None else name).strip()
-        if name and name not in self.fallback_models():
-            self.fallback_list.addItem(name)
-        if name:
-            self.fallback_combo.setCurrentText("")
-
-    def _remove_fallback(self) -> None:
-        row = self.fallback_list.currentRow()
-        if row >= 0:
-            self.fallback_list.takeItem(row)
-
-    def _move_fallback(self, delta: int) -> None:
-        row = self.fallback_list.currentRow()
-        new = row + delta
-        if row < 0 or not 0 <= new < self.fallback_list.count():
-            return
-        item = self.fallback_list.takeItem(row)
-        self.fallback_list.insertItem(new, item)
-        self.fallback_list.setCurrentRow(new)
-
-    def fallback_models(self) -> list[str]:
-        return [self.fallback_list.item(i).text() for i in range(self.fallback_list.count())]
-
-    def models(self) -> list[str]:
-        primary = self.model_combo.currentText().strip()
-        return [m for m in [primary] + self.fallback_models() if m]
+    def selection(self) -> Selection:
+        """What the Start button translates."""
+        statuses = self.statuses()
+        include_reviewed = REVIEWED in statuses
+        models = self.checked_models() if statuses & {TRANSLATED, REVIEWED} else None
+        return Selection(statuses, models, self.packages, include_reviewed,
+                         set(self.texts) if self.texts is not None else None)
 
     # ------------------------------------------------------------ estimate
+    def cost(self, prompt_tokens: int, completion_tokens: int, provider: str | None = None) -> float | None:
+        info = self.provider_info(provider)
+        return info.cost(prompt_tokens, completion_tokens) if info is not None else None
+
+    def estimate(self, input_tokens: int, provider: str | None = None) -> float | None:
+        """Estimated USD cost: input + (input × OUTPUT_FACTOR) output tokens at the provider's price."""
+        return self.cost(input_tokens, int(input_tokens * OUTPUT_FACTOR), provider)
+
+    def _estimate_text(self, strings: int, tokens: int, provider: str | None = None) -> str:
+        out = int(tokens * OUTPUT_FACTOR)
+        text = f"{plural(strings, 'string')}, ~{tokens:,} input + ~{out:,} output tokens"
+        info = self.provider_info(provider)
+        if info is not None and info.price_in is not None and info.price_out is not None:
+            c_in, c_out = tokens * info.price_in / 1e6, out * info.price_out / 1e6
+            text += f", {approx_cost(c_in + c_out)} (in {approx_cost(c_in)} / out {approx_cost(c_out)})"
+        elif info is not None:
+            text += ", price unknown"
+        return text
+
     def _update_estimate(self) -> None:
+        if not hasattr(self, "model_list"):
+            return
         what = ", ".join(self.packages) if self.packages else "all packages"
+        if self.texts is not None:
+            what += f" – limited to {plural(len(self.texts), 'selected string')}"
+        what = html.escape(what)
+        provider = self.provider() or None
+        if provider is not None and self.provider_info(provider) is None:
+            provider = None
         try:
-            self._todo = self.ws.total_todo(self.packages)
+            self._todo = self.ws.estimate(self.selection(), provider)
         except WorkspaceError as e:
             self._todo = None
-            self.header.setText(f"<b>Packages:</b> {what}<br>{e}")
+            self.header.setText(f"<b>Packages:</b> {what}<br>{html.escape(str(e))}")
             return
-        self._show_header()
-
-    def _show_header(self) -> None:
-        """Header text from the cached to-do totals and the primary model's price."""
-        if self._todo is None:
-            return
-        what = ", ".join(self.packages) if self.packages else "all packages"
         strings, tokens = self._todo
-        out = int(tokens * OUTPUT_FACTOR)
-        text = (f"<b>Packages:</b> {what}<br><b>To translate:</b> {strings} strings, "
-                f"~{tokens:,} input tokens, ~{out:,} output tokens")
-        if self.has_provider() and self.model_combo.currentText().strip():
-            cost = self.estimate(tokens)
-            text += f", ~{format_cost(cost)}" if cost is not None else ", price unknown"
-        self.header.setText(text)
+        self.header.setText(f"<b>Packages:</b> {what}<br><b>To translate:</b> "
+                            + html.escape(self._estimate_text(strings, tokens, provider)))
 
     # ---------------------------------------------------------------- run
     def is_running(self) -> bool:
         return self.job is not None
 
     def start(self) -> None:
+        """Run the "What to translate" selection with the chosen provider."""
+        self._start(self.provider(), self.selection())
+
+    def start_retry(self) -> None:
+        """Translate the strings the last provider refused with the provider chosen in the panel."""
+        provider = self.retry_combo.currentData() or ""
+        if not provider or not self._retry:
+            return
+        self.set_provider(provider)
+        include_reviewed = REVIEWED in self.statuses()
+        self._start(provider, Selection.retry(self._retry, include_reviewed=include_reviewed,
+                                              packages=self.packages))
+
+    def _start(self, provider: str, selection: Selection) -> None:
         if self.is_running():
             return
-        if not self.has_provider():
-            QMessageBox.warning(self, "Translate", NO_PROVIDER_TEXT)
+        problem = self._provider_problem()
+        if problem is not None or not provider:
+            QMessageBox.warning(self, "Translate", problem or NO_PROVIDER_TEXT)
             return
-        models = self.models()
-        if not models:
-            QMessageBox.warning(self, "Translate", "Please choose a primary model.")
+        if not selection.statuses:
+            QMessageBox.warning(self, "Translate", "Choose at least one status under \"What to translate\".")
             return
-        provider = self.provider_combo.currentText()
         if not secrets.get_key(provider) and not self._confirm_missing_key(provider):
             return
+        info = self.provider_info(provider)
         self._reset_progress()
-        job = Job(self._make_job(models, provider), self)
+        job = Job(self._make_job(provider, selection), self)
         job.log.connect(self.log_view.appendPlainText)
         job.progress.connect(self._on_progress)
         job.done.connect(self._on_done)
@@ -333,11 +430,11 @@ class TranslateDialog(QDialog):
         job.finished.connect(self._on_finished)
         self.job = job
         self._set_running(True)
-        self.log_view.appendPlainText(f"Starting: {' -> '.join(models)} via {provider}")
+        self.log_view.appendPlainText(f"Starting: {info.model if info else '?'} via {provider}")
         job.start()
 
-    def _make_job(self, models: list[str], provider: str | None):
-        ws, packages = self.ws, self.packages
+    def _make_job(self, provider: str, selection: Selection):
+        ws = self.ws
         max_batches = self.max_batches.value() or None
         max_tokens = self.token_budget.value() or None
         deploy = self.deploy_check.isChecked()
@@ -347,15 +444,15 @@ class TranslateDialog(QDialog):
                 progress(Progress(st.ok, st.refused, st.failed, st.usage.prompt_tokens,
                                   st.usage.completion_tokens, n, total, model,
                                   {m: tuple(v) for m, v in st.by_model.items()}))
-            stats = ws.translate(models, provider=provider, packages=packages, max_batches=max_batches,
-                                 log=log, should_stop=should_stop, max_tokens=max_tokens, on_batch=on_batch)
+            stats = ws.translate(provider, selection, max_batches=max_batches, log=log,
+                                 should_stop=should_stop, max_tokens=max_tokens, on_batch=on_batch)
             if should_stop():
-                return RunResult(stats, stopped=True)
+                return RunResult(stats, stopped=True, provider=provider)
             build = None
             if deploy:
                 log("Deploying translation …")
                 build = ws.build()
-            return RunResult(stats, build)
+            return RunResult(stats, build, provider=provider)
         return run
 
     def stop(self) -> None:
@@ -368,6 +465,8 @@ class TranslateDialog(QDialog):
     def _reset_progress(self) -> None:
         self.summary.clear()
         self.last_result = None
+        self._retry, self._retry_from = [], ""
+        self.refused_panel.hide()
         self.progress.setRange(0, 0)               # busy until the first batch reports
         self.progress.setFormat("starting …")
         self._show_counters(Progress(0, 0, 0, 0, 0, 0, 0, ""))
@@ -380,13 +479,18 @@ class TranslateDialog(QDialog):
         self.progress.setFormat(f"{p.model}: batch {p.batch_no}/{p.batch_count}")
         self._show_counters(p)
 
+    def run_cost(self, prompt_tokens: int, completion_tokens: int) -> float | None:
+        """USD spent by the running/last run (its provider's price; None if unknown)."""
+        provider = self.last_result.provider if self.last_result is not None else self.provider()
+        return self.cost(prompt_tokens, completion_tokens, provider)
+
     def _show_counters(self, p: Progress) -> None:
         tokens = p.prompt_tokens + p.completion_tokens
         text = (f"Translated: {p.ok}   Refused: {p.refused}   Failed: {p.failed}   "
                 f"Tokens used: {tokens:,} ({p.prompt_tokens:,} in / {p.completion_tokens:,} out)")
-        cost = self.run_cost(p.by_model)
-        if cost is not None and tokens:
-            text += f"   Cost so far: ~{format_cost(cost)}"
+        cost = self.run_cost(p.prompt_tokens, p.completion_tokens) if tokens else None
+        if cost is not None:
+            text += f"   Cost so far: {approx_cost(cost)}"
         self.counters.setText(text)
 
     def _on_done(self, result: object) -> None:
@@ -396,19 +500,20 @@ class TranslateDialog(QDialog):
         summary = self._summary(result)
         self.summary.setText(summary)
         self.log_view.appendPlainText(summary)
+        refused = list(getattr(result.stats, "refused_texts", []) or [])
+        if refused:
+            self._offer_retry(refused, result.provider)
 
     def _summary(self, r: RunResult) -> str:
         st = r.stats
         tokens = st.usage.prompt_tokens + st.usage.completion_tokens
         parts = [f"{'Stopped' if r.stopped else 'Finished'}: {st.ok} translated, {st.refused} refused, "
                  f"{st.failed} failed, {tokens:,} tokens used."]
-        cost = self.run_cost(getattr(st, "by_model", {}) or {})
-        if cost is not None and tokens:
-            parts.append(f"Cost: ~{format_cost(cost)}.")
+        cost = self.cost(st.usage.prompt_tokens, st.usage.completion_tokens, r.provider) if tokens else None
+        if cost is not None:
+            parts.append(f"Cost: {approx_cost(cost)}.")
         if st.budget_reached:
             parts.append("The token budget was reached – the run stopped early.")
-        if st.refused and not self.fallback_models():
-            parts.append("Some strings were refused – add a fallback model to translate them.")
         if r.build is not None:
             parts.append(self._build_summary(r.build))
         return " ".join(parts)
@@ -420,6 +525,57 @@ class TranslateDialog(QDialog):
             text += f" {len(b.errors)} error(s): " + "; ".join(b.errors[:3])
         return text
 
+    # ------------------------------------------------------- refused strings
+    def _offer_retry(self, texts: list[str], provider: str) -> None:
+        """Show "N strings were refused by X. Translate them with another provider?" – nothing runs by itself."""
+        self._retry, self._retry_from = list(texts), provider
+        others = [n for n in self.provider_names() if n != provider]
+        self.retry_combo.blockSignals(True)
+        self.retry_combo.clear()
+        for name in others:
+            info = self.provider_info(name)
+            self.retry_combo.addItem(provider_label(info) if info else name, name)
+        self.retry_combo.blockSignals(False)
+        n = len(texts)
+        what = f"{plural(n, 'string')} {'were' if n != 1 else 'was'} refused by {provider}."
+        if others:
+            self.refused_label.setText(f"{what} Translate them with another provider?")
+        else:
+            self.refused_label.setText(f"{what} Add another provider (e.g. with Duplicate in Settings) "
+                                       "to translate them.")
+        self.retry_combo.setVisible(bool(others))
+        self.retry_btn.setVisible(bool(others))
+        self.refused_panel.show()
+        self._update_retry()
+        self.body_scroll.ensureWidgetVisible(self.refused_panel)     # small windows: bring the offer into view
+
+    def _update_retry(self) -> None:
+        provider = self.retry_combo.currentData() or ""
+        if not provider or not self._retry:
+            self.retry_estimate.setText("")
+            self.retry_btn.setEnabled(False)
+            return
+        self.retry_btn.setText(f"Translate refused with {provider}")
+        include_reviewed = REVIEWED in self.statuses()
+        sel = Selection.retry(self._retry, include_reviewed=include_reviewed, packages=self.packages)
+        try:
+            strings, tokens = self.ws.estimate(sel, provider)
+        except WorkspaceError as e:
+            self.retry_estimate.setText(str(e))
+            self.retry_btn.setEnabled(False)
+            return
+        info = self.provider_info(provider)
+        problem = "" if info is not None and info.model else " – this provider has no model"
+        self.retry_estimate.setText("Estimate: " + self._estimate_text(strings, tokens, provider) + problem)
+        if strings < len(self._retry) and not problem:
+            self.retry_estimate.setText(self.retry_estimate.text()
+                                        + f" ({len(self._retry) - strings:,} were refused by its model before)")
+        self.retry_btn.setEnabled(strings > 0 and not problem and not self.is_running())
+
+    def retry_texts(self) -> list[str]:
+        return list(self._retry)
+
+    # ----------------------------------------------------------- errors / end
     def _on_failed(self, message: str) -> None:
         self.log_view.appendPlainText(f"ERROR: {message}")
         self.summary.setText("The run failed – see the log.")
@@ -436,18 +592,33 @@ class TranslateDialog(QDialog):
         self._set_running(False)
         self.progress.setRange(0, max(self.progress.maximum(), 1))
         self.progress.setFormat("done")
+        self._fill_models()
         self._update_estimate()
+        if self.refused_panel.isVisible():
+            self._update_retry()
         self.translated.emit()
 
     def _set_running(self, running: bool) -> None:
-        for w in (self.start_btn, self.close_btn, self.provider_combo, self.model_combo, self.fallback_list,
-                  self.fallback_combo, self.load_models_btn, self.add_btn, self.remove_btn, self.up_btn, self.down_btn,
-                  self.max_batches, self.token_budget, self.deploy_check):
+        widgets = [self.close_btn, self.provider_combo, self.model_list, self.max_batches, self.token_budget,
+                   self.deploy_check, self.retry_combo, *self.status_checks.values()]
+        for w in widgets:
             w.setEnabled(not running)
-        self.start_btn.setEnabled(not running and self.has_provider())
+        if not running:
+            self._update_model_filter_state()
+        self.start_btn.setEnabled(not running and self._provider_problem() is None)
+        self.retry_btn.setEnabled(not running and bool(self._retry) and bool(self.retry_combo.currentData()))
         self.stop_btn.setEnabled(running)
 
     # ------------------------------------------------------- confirmations
+    def _confirm_reviewed(self) -> bool:
+        """Ask before including reviewed translations (tests patch this)."""
+        answer = QMessageBox.warning(
+            self, "Re-translate reviewed translations",
+            "Reviewed translations were checked by a human.\n\nIf you include them, a valid new machine "
+            "translation replaces the reviewed text (the old one is kept as \"previous\").\n\nInclude them?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+        return answer == QMessageBox.StandardButton.Yes
+
     def _confirm_missing_key(self, provider: str) -> bool:
         answer = QMessageBox.warning(
             self, "No API key",
@@ -478,3 +649,4 @@ class TranslateDialog(QDialog):
                 self.stop()
             return
         super().reject()
+

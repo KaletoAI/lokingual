@@ -1,10 +1,10 @@
 import pytest
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QFileDialog, QLineEdit, QMessageBox
+from PySide6.QtWidgets import QFileDialog, QLineEdit, QMessageBox, QPushButton
 
 from lokingual.core import secrets as keystore
 from lokingual.core.config import Config
-from lokingual.gui.settings_dialog import SettingsDialog
+from lokingual.gui.settings_dialog import ProviderError, SettingsDialog, parse_provider, price_text, validate_url
 
 
 @pytest.fixture
@@ -15,54 +15,79 @@ def warnings(monkeypatch):
 
 
 @pytest.fixture
-def dialog(qtbot, cfg):
-    dlg = SettingsDialog(cfg)
+def new_cfg(cfg):
+    """The fixture config in the current schema: fake = fake-model (one provider = one model)."""
+    cfg["providers"] = {"fake": {"url": "http://fake.invalid/v1", "model": "fake-model"}}
+    cfg["default_provider"] = "fake"
+    cfg.save()
+    return cfg
+
+
+@pytest.fixture
+def dialog(qtbot, new_cfg):
+    dlg = SettingsDialog(new_cfg)
     qtbot.addWidget(dlg)
     return dlg
 
 
-def fill(tab, name, url, models, prices=None):
-    """prices: {model: (in, out)} USD per 1M tokens, entered via the In/Out spin boxes."""
+def fill(tab, name, url, model="", price=None):
+    """price: (in, out) as typed into the In/Out fields (USD per 1M tokens)."""
     tab.name_edit.setText(name)
     tab.url_edit.setText(url)
-    tab.set_form_models([m.strip() for m in models.split(",") if m.strip()])
-    for model, (p_in, p_out) in (prices or {}).items():
-        tab.models_list.setCurrentRow(tab.form_models().index(model))
-        tab.price_in_spin.setValue(p_in)
-        tab.price_out_spin.setValue(p_out)
+    tab.model_picker.setCurrentText(model)
+    if price is not None:
+        tab.set_price(*price)
 
 
 def reload(cfg):
     return Config(cfg.path)
 
 
-def test_add_provider_persists_after_ok(dialog, cfg, warnings):
+# ---------------------------------------------------------------- basics
+def test_old_config_is_migrated_one_provider_per_model(qtbot, cfg, warnings):
+    """conftest's provider still lists two models: the dialog shows one provider per model."""
+    dlg = SettingsDialog(cfg)
+    qtbot.addWidget(dlg)
+    tab = dlg.providers_tab
+    assert sorted(tab.providers) == ["fake", "fake · fake-fallback"]
+    assert tab.current == "fake" and tab.form_model() == "fake-model" and not tab.form_dirty()
+    # the source key only lives in LOKINGUAL_KEY_FAKE: never persisted into the keyring, flagged instead
+    assert keystore.get_key("fake · fake-fallback") == ""
+    assert cfg["keys_to_reenter"] == ["fake · fake-fallback"]
+    dlg.accept()
+    saved = reload(cfg)["providers"]
+    assert saved["fake"] == {"url": "http://fake.invalid/v1", "model": "fake-model"}
+    assert saved["fake · fake-fallback"] == {"url": "http://fake.invalid/v1", "model": "fake-fallback"}
+    assert not warnings
+
+
+def test_add_provider_persists_after_ok(dialog, new_cfg, warnings):
     tab = dialog.providers_tab
     tab.new_provider()
-    fill(tab, "local", "http://localhost:11434/v1", "llama, qwen", {"qwen": (0.5, 1.25)})
+    fill(tab, "local", "http://localhost:11434/v1/", "qwen", ("0.5", "1.25"))
     assert tab.apply_form()
     tab.default_combo.setCurrentText("local")
     dialog.accept()
-    saved = reload(cfg)
-    assert saved["providers"]["local"] == {"url": "http://localhost:11434/v1", "models": ["llama", "qwen"],
-                                           "prices": {"qwen": {"in": 0.5, "out": 1.25}}}
+    saved = reload(new_cfg)
+    assert saved["providers"]["local"] == {"url": "http://localhost:11434/v1", "model": "qwen",
+                                           "price": {"in": 0.5, "out": 1.25}}
     assert saved["default_provider"] == "local"
     assert "fake" in saved["providers"] and not warnings
 
 
-def test_edit_and_rename_provider(dialog, cfg, warnings):
+def test_edit_and_rename_provider(dialog, new_cfg, warnings):
     tab = dialog.providers_tab
     assert tab.current == "fake"
     fill(tab, "renamed", "https://other.invalid/v1", "m1")
     dialog.accept()                                 # OK applies pending form edits
-    saved = reload(cfg)
+    saved = reload(new_cfg)
     assert "fake" not in saved["providers"]
-    assert saved["providers"]["renamed"] == {"url": "https://other.invalid/v1", "models": ["m1"]}
+    assert saved["providers"]["renamed"] == {"url": "https://other.invalid/v1", "model": "m1"}
     assert saved["default_provider"] == "renamed"
 
 
-def test_cancel_discards_all_changes(dialog, cfg, warnings):
-    before = reload(cfg)
+def test_cancel_discards_all_changes(dialog, new_cfg, warnings):
+    before = reload(new_cfg)
     tab = dialog.providers_tab
     tab.new_provider()
     fill(tab, "x", "https://x.invalid", "m")
@@ -70,19 +95,32 @@ def test_cancel_discards_all_changes(dialog, cfg, warnings):
     dialog.games_tab.path_edits["rimworld"].setText("/somewhere/else")
     dialog.general_tab.batch_spin.setValue(5000)
     dialog.reject()
-    assert "x" not in cfg["providers"] and cfg["batch_tokens"] == before["batch_tokens"]
-    assert dict(reload(cfg)) == dict(before)
+    assert "x" not in new_cfg["providers"] and new_cfg["batch_tokens"] == before["batch_tokens"]
+    assert dict(reload(new_cfg)) == dict(before)
 
 
-def test_invalid_url_blocked(dialog, cfg, warnings):
+@pytest.mark.parametrize("url, fragment", [
+    ("ftp://nope", "http"), ("", "Enter the provider URL"), ("http://", "host"), ("https:///v1", "host"),
+    ("http://ho st/v1", "spaces"), ("http://host:abc/v1", "port"), ("http://host:99999", "port"),
+    ("localhost:8080", "http"), ("http//host", "http"),
+])
+def test_invalid_url_blocked(dialog, new_cfg, warnings, url, fragment):
     tab = dialog.providers_tab
     tab.new_provider()
-    fill(tab, "bad", "ftp://nope", "m")
+    fill(tab, "bad", url, "m")
     assert not tab.apply_form()
-    assert warnings and "http" in warnings[-1]
+    assert warnings and fragment in warnings[-1]
     dialog.accept()                                 # pending invalid form blocks OK
     assert dialog.result() != SettingsDialog.DialogCode.Accepted
-    assert "bad" not in reload(cfg)["providers"]
+    assert "bad" not in reload(new_cfg)["providers"]
+
+
+def test_url_validation_normalises():
+    assert validate_url(" https://api.example.com/v1/ ") == "https://api.example.com/v1"
+    assert validate_url("http://127.0.0.1:4000") == "http://127.0.0.1:4000"
+    assert validate_url("HTTPS://Host.invalid/v1//") == "HTTPS://Host.invalid/v1"
+    with pytest.raises(ProviderError):
+        validate_url("mailto:x@y")
 
 
 def test_duplicate_and_empty_names_blocked(dialog, warnings):
@@ -95,6 +133,62 @@ def test_duplicate_and_empty_names_blocked(dialog, warnings):
     assert len(warnings) == 2
 
 
+# ---------------------------------------------------------------- prices
+def test_one_price_side_is_never_invented(dialog, warnings):
+    tab = dialog.providers_tab
+    tab.set_price("2.5", "")                        # only In typed
+    assert tab.price_out_edit.text() == ""          # Out stays empty (no 0 invented)
+    assert tab.form_price() is None and "both" in tab.price_status.text()
+    assert not tab.apply_form() and "both" in warnings[-1]
+    tab.set_price("", "")
+    assert tab.apply_form() and "price" not in tab.providers["fake"]
+    tab.set_price("0", "3")
+    assert tab.apply_form() and tab.providers["fake"]["price"] == {"in": 0.0, "out": 3.0}
+
+
+def test_invalid_price_text(dialog, warnings):
+    tab = dialog.providers_tab
+    tab.set_price("abc", "1")
+    assert not tab.apply_form() and "number" in warnings[-1]
+    tab.set_price("-1", "1")
+    assert not tab.apply_form()
+    tab.set_price("$0,80", "1.6")                   # tolerant input
+    assert tab.apply_form() and tab.providers["fake"]["price"] == {"in": 0.8, "out": 1.6}
+
+
+def test_parse_provider_helpers():
+    name, data = parse_provider(" n ", "http://h/v1/", " m ", "", "")
+    assert name == "n" and data == {"url": "http://h/v1", "model": "m"}
+    with pytest.raises(ProviderError):
+        parse_provider("n", "http://h", "m", "1", None)
+    assert price_text(1.2345678e-06) == "0.0000012345678" and price_text(1234.56789) == "1234.56789"
+    assert price_text(None) == "" and price_text(0.3) == "0.30" and price_text(3) == "3.00"
+
+
+def test_loaded_price_not_dirty(qtbot, new_cfg):
+    new_cfg["providers"]["fake"]["price"] = {"in": 0.0000012345678, "out": 1234.56789}
+    new_cfg["providers"]["fake"]["context"] = 8192
+    new_cfg.save()
+    dlg = SettingsDialog(new_cfg)
+    qtbot.addWidget(dlg)
+    tab = dlg.providers_tab
+    assert tab.price_in_edit.text() == "0.0000012345678" and tab.context_label.text() == "8,192 tokens"
+    assert not tab.form_dirty()
+
+
+def test_price_edit_cancel_discards(qtbot, new_cfg):
+    new_cfg["providers"]["fake"]["price"] = {"in": 1.0, "out": 2.0}
+    new_cfg.save()
+    dlg = SettingsDialog(new_cfg)
+    qtbot.addWidget(dlg)
+    tab = dlg.providers_tab
+    tab.set_price("9", "2")
+    assert tab.form_dirty() and tab.apply_form()
+    dlg.reject()
+    assert reload(new_cfg)["providers"]["fake"]["price"] == {"in": 1.0, "out": 2.0}
+
+
+# ---------------------------------------------------------------- API key
 def test_key_field_never_prefilled(dialog):
     tab = dialog.providers_tab
     assert tab.key_edit.echoMode() == QLineEdit.EchoMode.Password
@@ -102,7 +196,7 @@ def test_key_field_never_prefilled(dialog):
     assert tab.key_status.text() == "Key stored"    # fixture provides a key via env for "fake"
 
 
-def test_key_save_and_remove_call_secrets(dialog, cfg, monkeypatch):
+def test_key_save_and_remove_call_secrets(dialog, new_cfg, monkeypatch):
     monkeypatch.delenv("LOKINGUAL_KEY_FAKE")
     tab = dialog.providers_tab
     tab._update_key_state()
@@ -114,56 +208,129 @@ def test_key_save_and_remove_call_secrets(dialog, cfg, monkeypatch):
     tab.remove_key_btn.click()
     assert keystore.get_key("fake") == ""
     assert tab.key_status.text() == "No key"
-    assert "sk-123" not in open(cfg.path).read()
+    assert "sk-123" not in open(new_cfg.path).read()
 
 
-def test_remove_provider_offers_key_deletion(dialog, cfg, monkeypatch):
+def test_enter_in_key_field_saves_key_and_keeps_dialog_open(qtbot, dialog, monkeypatch):
+    monkeypatch.delenv("LOKINGUAL_KEY_FAKE")
+    dialog.show()
+    tab = dialog.providers_tab
+    tab.key_edit.setFocus()
+    qtbot.keyClicks(tab.key_edit, "sk-enter")
+    qtbot.keyClick(tab.key_edit, Qt.Key.Key_Return)
+    assert keystore.get_key("fake") == "sk-enter" and tab.key_edit.text() == ""
+    assert dialog.isVisible() and dialog.result() != SettingsDialog.DialogCode.Accepted
+
+
+def test_enter_new_provider_key_applies_and_saves(qtbot, dialog, monkeypatch, warnings):
+    dialog.show()
+    tab = dialog.providers_tab
+    tab.new_provider()
+    fill(tab, "hub", "https://hub.invalid/v1", "m1")
+    tab.key_edit.setText("sk-hub")
+    qtbot.keyClick(tab.key_edit, Qt.Key.Key_Enter)
+    assert not warnings and tab.current == "hub" and keystore.get_key("hub") == "sk-hub"
+    assert dialog.isVisible()
+
+
+def test_enter_never_closes_dialog_ctrl_enter_does(qtbot, dialog, new_cfg):
+    dialog.show()
+    tab = dialog.providers_tab
+    for w in (tab.name_edit, tab.url_edit, tab.price_in_edit, dialog):
+        qtbot.keyClick(w, Qt.Key.Key_Return)
+    qtbot.keyClick(tab.model_picker, Qt.Key.Key_Return)
+    assert dialog.isVisible() and dialog.result() != SettingsDialog.DialogCode.Accepted
+    assert all(not b.autoDefault() and not b.isDefault() for b in dialog.findChildren(QPushButton))
+    tab.url_edit.setText("https://changed.invalid/v1")
+    qtbot.keyClick(dialog, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
+    assert dialog.result() == SettingsDialog.DialogCode.Accepted
+    assert reload(new_cfg)["providers"]["fake"]["url"] == "https://changed.invalid/v1"
+
+
+@pytest.mark.parametrize("choice, stored, accepted", [("save", "sk-typed", True), ("discard", "", True),
+                                                       ("cancel", "", False)])
+def test_ok_with_typed_unsaved_key_asks(dialog, monkeypatch, choice, stored, accepted):
+    monkeypatch.delenv("LOKINGUAL_KEY_FAKE")
+    asked = []
+    monkeypatch.setattr(dialog, "ask_save_typed_key", lambda: asked.append(1) or choice)
+    dialog.providers_tab.key_edit.setText("sk-typed")
+    dialog.accept()
+    assert asked and keystore.get_key("fake") == stored
+    assert (dialog.result() == SettingsDialog.DialogCode.Accepted) is accepted
+
+
+def test_ok_without_typed_key_does_not_ask(dialog, monkeypatch):
+    monkeypatch.setattr(dialog, "ask_save_typed_key", lambda: pytest.fail("must not ask"))
+    dialog.accept()
+    assert dialog.result() == SettingsDialog.DialogCode.Accepted
+
+
+def test_remove_provider_offers_key_deletion(dialog, new_cfg, monkeypatch):
     monkeypatch.delenv("LOKINGUAL_KEY_FAKE")
     keystore.set_key("fake", "sk-1")
     asked = []
     monkeypatch.setattr(QMessageBox, "question",
                         lambda *a, **k: asked.append(a[2]) or QMessageBox.StandardButton.Yes)
-    dialog.providers_tab.remove_provider()
+    dialog.providers_tab.remove_btn.click()
     assert asked and keystore.get_key("fake") == ""
     dialog.accept()
-    saved = reload(cfg)
+    saved = reload(new_cfg)
     assert saved["providers"] == {} and saved["default_provider"] == ""
 
 
-def test_manual_game_path_saved(dialog, cfg, tmp_path, monkeypatch):
+def test_keys_to_reenter_shown_and_cleared(qtbot, new_cfg, monkeypatch):
+    monkeypatch.delenv("LOKINGUAL_KEY_FAKE")
+    new_cfg["keys_to_reenter"] = ["fake"]
+    new_cfg.save()
+    dlg = SettingsDialog(new_cfg)
+    qtbot.addWidget(dlg)
+    tab = dlg.providers_tab
+    assert "enter it again" in tab.key_status.text()
+    tab.key_edit.setText("sk-new")
+    assert tab.save_key()
+    dlg.accept()
+    assert "keys_to_reenter" not in reload(new_cfg)
+
+
+# ---------------------------------------------------------------- games / general
+def test_manual_game_path_saved(dialog, new_cfg, tmp_path, monkeypatch):
     folder = tmp_path / "MyGame"
     folder.mkdir()
     monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *a, **k: str(folder))
     dialog.games_tab.browse("rimworld")
     assert dialog.games_tab.path_edits["rimworld"].text() == str(folder)
     dialog.accept()
-    assert reload(cfg).game("rimworld")["game_path"] == str(folder)
+    assert reload(new_cfg).game("rimworld")["game_path"] == str(folder)
 
 
-def test_empty_game_path_means_auto(dialog, cfg):
+def test_empty_game_path_means_auto(dialog, new_cfg):
     dialog.games_tab.path_edits["rimworld"].setText("")
     dialog.accept()
-    saved = reload(cfg)
+    saved = reload(new_cfg)
     assert "game_path" not in saved.game("rimworld")
     assert saved.game("rimworld")["config_path"]     # other plugin settings kept
 
 
-def test_general_tab(dialog, cfg):
+def test_general_tab(dialog, new_cfg):
     gen = dialog.general_tab
     assert gen.lang_combo.currentData() == "de"
     assert gen.batch_spin.minimum() == 200 and gen.batch_spin.maximum() == 20000
     gen.lang_combo.setCurrentIndex(gen.lang_combo.findData("fr"))
     gen.batch_spin.setValue(4000)
     dialog.accept()
-    saved = reload(cfg)
+    saved = reload(new_cfg)
     assert saved["target_language"] == "fr" and saved["batch_tokens"] == 4000
 
 
 # ---------------------------------------------------------------- unapplied edits (switch / New)
+def _with_other(tab):
+    tab.providers["other"] = {"url": "https://o.invalid/v1", "model": "o"}
+    tab._reload_list(select="fake")
+
+
 def test_switch_provider_cancel_keeps_edits(dialog, monkeypatch, warnings):
     tab = dialog.providers_tab
-    tab.providers["other"] = {"url": "https://o.invalid/v1"}
-    tab._reload_list(select="fake")
+    _with_other(tab)
     asked = []
     monkeypatch.setattr(tab, "ask_unsaved", lambda: asked.append(1) or "cancel")
     tab.url_edit.setText("https://edited.invalid/v1")
@@ -175,21 +342,19 @@ def test_switch_provider_cancel_keeps_edits(dialog, monkeypatch, warnings):
     assert len(asked) == 2 and tab.current == "fake" and tab.url_edit.text() == "https://edited.invalid/v1"
 
 
-def test_switch_provider_apply_saves_edits(dialog, cfg, monkeypatch, warnings):
+def test_switch_provider_apply_saves_edits(dialog, monkeypatch, warnings):
     tab = dialog.providers_tab
-    tab.providers["other"] = {"url": "https://o.invalid/v1"}
-    tab._reload_list(select="fake")
+    _with_other(tab)
     monkeypatch.setattr(tab, "ask_unsaved", lambda: "apply")
     tab.url_edit.setText("https://edited.invalid/v1")
     tab.list.setCurrentRow(1)
-    assert tab.current == "other" and tab.url_edit.text() == "https://o.invalid/v1"
+    assert tab.current == "other" and tab.url_edit.text() == "https://o.invalid/v1" and tab.form_model() == "o"
     assert tab.providers["fake"]["url"] == "https://edited.invalid/v1"
 
 
 def test_switch_provider_apply_invalid_stays(dialog, monkeypatch, warnings):
     tab = dialog.providers_tab
-    tab.providers["other"] = {"url": "https://o.invalid/v1"}
-    tab._reload_list(select="fake")
+    _with_other(tab)
     monkeypatch.setattr(tab, "ask_unsaved", lambda: "apply")
     tab.url_edit.setText("ftp://bad")
     tab.list.setCurrentRow(1)
@@ -202,7 +367,7 @@ def test_new_discard_drops_edits(dialog, monkeypatch):
     monkeypatch.setattr(tab, "ask_unsaved", lambda: "discard")
     tab.url_edit.setText("https://edited.invalid/v1")
     tab.new_btn.click()
-    assert tab.current is None and tab.url_edit.text() == ""
+    assert tab.current is None and tab.url_edit.text() == "" and tab.form_model() == ""
     assert tab.providers["fake"]["url"] == "http://fake.invalid/v1"
 
 
@@ -220,11 +385,20 @@ def test_unsaved_new_provider_asked_before_switch(dialog, monkeypatch):
 
 def test_clean_form_switches_without_question(dialog, monkeypatch):
     tab = dialog.providers_tab
-    tab.providers["other"] = {"url": "https://o.invalid/v1"}
-    tab._reload_list(select="fake")
+    _with_other(tab)
     monkeypatch.setattr(tab, "ask_unsaved", lambda: pytest.fail("must not ask"))
     tab.list.setCurrentRow(1)
     assert tab.current == "other"
+
+
+def test_model_change_counts_as_unapplied(dialog, monkeypatch):
+    tab = dialog.providers_tab
+    _with_other(tab)
+    asked = []
+    monkeypatch.setattr(tab, "ask_unsaved", lambda: asked.append(1) or "cancel")
+    tab.choose_model("extra")
+    tab.list.setCurrentRow(1)
+    assert asked and tab.current == "fake" and tab.form_model() == "extra"
 
 
 # ---------------------------------------------------------------- keyring unavailable
@@ -241,9 +415,9 @@ def test_save_key_keyring_unavailable(dialog, monkeypatch, warnings):
     tab = dialog.providers_tab
     tab._update_key_state()
     tab.key_edit.setText("sk-1")
-    tab.save_key()
+    assert not tab.save_key()
     assert warnings == ["Keyring unavailable."]
-    assert tab.key_status.text() == "No key"
+    assert tab.key_status.text() == "No key" and tab.key_edit.text() == "sk-1"
 
 
 def test_remove_key_keyring_unavailable(dialog, monkeypatch, warnings):
@@ -262,39 +436,17 @@ def test_save_key_unexpected_error(dialog, monkeypatch, warnings):
     assert warnings and "boom" in warnings[0]
 
 
-# ---------------------------------------------------------------- providers without models (CLI format)
-def test_provider_without_models_is_not_dirty_and_saves(qtbot, cfg, warnings):
-    cfg["providers"] = {"cli": {"url": "https://cli.invalid/v1"}}
-    cfg["default_provider"] = "cli"
-    cfg.save()
-    dlg = SettingsDialog(cfg)
+# ---------------------------------------------------------------- providers without a model
+def test_provider_without_model_is_not_dirty_and_saves(qtbot, new_cfg, warnings):
+    new_cfg["providers"] = {"cli": {"url": "https://cli.invalid/v1", "model": ""}}
+    new_cfg["default_provider"] = "cli"
+    new_cfg.save()
+    dlg = SettingsDialog(new_cfg)
     qtbot.addWidget(dlg)
     assert not dlg.providers_tab.form_dirty()
     dlg.accept()
     assert dlg.result() == SettingsDialog.DialogCode.Accepted and not warnings
-    assert reload(cfg)["providers"]["cli"] == {"url": "https://cli.invalid/v1"}
-
-
-def test_add_provider_without_models(dialog, cfg, warnings):
-    tab = dialog.providers_tab
-    tab.new_provider()
-    fill(tab, "nomodels", "https://n.invalid/v1", "  ")
-    assert tab.apply_form() and not warnings
-    dialog.accept()
-    assert reload(cfg)["providers"]["nomodels"] == {"url": "https://n.invalid/v1"}
-
-
-def test_loaded_price_not_dirty(qtbot, cfg):
-    cfg["providers"]["fake"]["prices"] = {"fake-model": {"in": 0.0000012345678, "out": 1234.56789},
-                                          "not-listed": {"in": 1, "out": 2}, "fake-fallback": "garbage"}
-    cfg["providers"]["fake"]["context"] = {"fake-model": 8192}
-    cfg.save()
-    dlg = SettingsDialog(cfg)
-    qtbot.addWidget(dlg)
-    tab = dlg.providers_tab
-    assert not tab.form_dirty()
-    tab.models_list.setCurrentRow(0)                # showing the price in the editors changes nothing
-    assert not tab.form_dirty()
+    assert reload(new_cfg)["providers"]["cli"] == {"url": "https://cli.invalid/v1", "model": ""}
 
 
 def test_rename_offers_key_move(dialog, monkeypatch, warnings):
@@ -371,7 +523,7 @@ def test_load_models_fills_picker(qtbot, dialog, server_models):
     assert server_models == [("http://proxy.invalid:4000/v1", "test-key")]       # stored key (env fixture)
     assert tab.model_picker.items() == SERVER_MODELS
     assert tab.load_models_btn.isEnabled() and "5 chat models" in tab.models_status.text()
-    assert tab.form_models() == ["fake-model", "fake-fallback"]                 # selection untouched
+    assert tab.form_model() == "fake-model"                                     # choice untouched
 
 
 def test_load_models_prefers_typed_key(qtbot, dialog, server_models):
@@ -406,7 +558,7 @@ def test_load_models_errors_shown(qtbot, dialog, monkeypatch, warnings):
     assert tab.load_models_btn.isEnabled() and tab.load_models_btn.text() == "Load models"
     tab.url_edit.setText("not a url")
     tab.load_models_btn.click()
-    assert not tab.is_loading_models() and "http" in warnings[-1]
+    assert not tab.is_loading_models() and "valid provider URL" in warnings[-1]
 
 
 def test_typing_filters_models_substring_case_insensitive(qtbot, dialog, server_models):
@@ -415,148 +567,26 @@ def test_typing_filters_models_substring_case_insensitive(qtbot, dialog, server_
     completer = tab.model_picker.completer()
     assert completer.filterMode() == Qt.MatchFlag.MatchContains
     assert completer.caseSensitivity() == Qt.CaseSensitivity.CaseInsensitive
+    tab.model_picker.lineEdit().clear()
     qtbot.keyClicks(tab.model_picker.lineEdit(), "GPT")
     assert completer.completionPrefix() == "GPT"
     matches = [completer.completionModel().index(i, 0).data() for i in range(completer.completionCount())]
     assert matches == ["gpt-4o", "gpt-4o-mini", "Qwen3-GPT-oss"]
 
 
-def test_enter_and_pick_add_models_without_closing(qtbot, dialog, cfg, server_models):
+def test_enter_and_pick_choose_model_without_closing(qtbot, dialog, server_models):
     tab = dialog.providers_tab
     load(qtbot, tab)
+    tab.model_picker.lineEdit().clear()
     qtbot.keyClicks(tab.model_picker.lineEdit(), "my-own-model")      # free text (not on the server)
     qtbot.keyClick(tab.model_picker, Qt.Key.Key_Return)
-    assert tab.form_models()[-1] == "my-own-model" and tab.model_picker.currentText() == ""
+    assert tab.form_model() == "my-own-model"
     assert dialog.result() != SettingsDialog.DialogCode.Accepted       # Enter did not press OK
     tab.model_picker.completer().activated[str].emit("llama3:70b")     # picked from the search popup
-    qtbot.waitUntil(lambda: "llama3:70b" in tab.form_models(), timeout=2000)
-    tab.model_picker.entered.emit("llama3:70b")                        # duplicates are ignored
-    assert tab.form_models() == ["fake-model", "fake-fallback", "my-own-model", "llama3:70b"]
+    qtbot.waitUntil(lambda: tab.form_model() == "llama3:70b", timeout=2000)
 
 
-def test_models_add_remove_reorder_persist(qtbot, dialog, cfg, server_models):
-    tab = dialog.providers_tab
-    load(qtbot, tab)
-    tab.model_picker.setCurrentText("gpt-4o-mini")
-    tab.add_model_btn.click()
-    assert tab.models_list.currentItem().text() == "gpt-4o-mini"
-    tab.model_up_btn.click()
-    tab.model_up_btn.click()
-    tab.model_up_btn.click()                                           # stays at the top
-    tab.models_list.setCurrentRow(2)                                   # "fake-fallback"
-    tab.remove_model_btn.click()
-    assert tab.form_models() == ["gpt-4o-mini", "fake-model"]
-    tab.models_list.setCurrentRow(0)
-    tab.model_down_btn.click()
-    assert tab.form_models() == ["fake-model", "gpt-4o-mini"]
-    assert tab.form_dirty()
-    dialog.accept()
-    assert reload(cfg)["providers"]["fake"]["models"] == ["fake-model", "gpt-4o-mini"]
-
-
-def test_removing_all_models_saves_without_models(dialog, cfg):
-    tab = dialog.providers_tab
-    for _ in range(2):
-        tab.models_list.setCurrentRow(0)
-        tab.remove_model_btn.click()
-    dialog.accept()
-    assert reload(cfg)["providers"]["fake"] == {"url": "http://fake.invalid/v1"}
-
-
-def test_model_edits_count_as_unapplied(dialog, monkeypatch):
-    tab = dialog.providers_tab
-    tab.providers["other"] = {"url": "https://o.invalid/v1"}
-    tab._reload_list(select="fake")
-    asked = []
-    monkeypatch.setattr(tab, "ask_unsaved", lambda: asked.append(1) or "cancel")
-    tab.add_model("extra")
-    tab.list.setCurrentRow(1)
-    assert asked and tab.current == "fake" and "extra" in tab.form_models()
-
-
-def test_cancel_discards_model_changes(qtbot, dialog, cfg, server_models):
-    tab = dialog.providers_tab
-    load(qtbot, tab)
-    tab.add_model("gpt-4o")
-    assert tab.apply_form()
-    dialog.reject()
-    assert reload(cfg)["providers"]["fake"]["models"] == ["fake-model", "fake-fallback"]
-
-
-# ---------------------------------------------------------------- new provider: API key
-def test_new_provider_key_usable_for_load_models(qtbot, dialog, server_models, monkeypatch):
-    monkeypatch.delenv("LOKINGUAL_KEY_FAKE")
-    tab = dialog.providers_tab
-    tab.new_provider()
-    assert tab.key_edit.isEnabled() and tab.save_key_btn.isEnabled()
-    tab.url_edit.setText("https://hub.invalid/v1")
-    tab.key_edit.setText("sk-new")
-    load(qtbot, tab)
-    assert server_models == [("https://hub.invalid/v1", "sk-new")]
-    assert tab.current is None and keystore.get_key("hub") == ""        # loading neither applies nor saves
-
-
-def test_new_provider_key_sent_to_real_server(qtbot, dialog, monkeypatch):
-    """End to end against a local HTTP server: the typed key of an unapplied provider is sent."""
-    import json
-    import threading
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    seen = []
-
-    class H(BaseHTTPRequestHandler):
-        def do_GET(self):
-            seen.append((self.path, self.headers.get("Authorization")))
-            ok = self.headers.get("Authorization") == "Bearer sk-typed-new"
-            body = json.dumps({"data": [{"id": "m1", "pricing": {"prompt": "0.000001", "completion": "0.000002"}}]}
-                              if ok else {"error": "invalid key"}).encode()
-            self.send_response(200 if ok else 401)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, *a):
-            pass
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
-    t.start()
-    try:
-        failures = []
-        monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: failures.append(a[2]))
-        tab = dialog.providers_tab
-        tab.new_provider()
-        tab.url_edit.setText(f"http://127.0.0.1:{srv.server_address[1]}/v1")
-        tab.key_edit.setText("sk-typed-new")
-        load(qtbot, tab)
-        assert seen == [("/v1/models", "Bearer sk-typed-new")] and not failures
-        assert tab.model_picker.entries() == ["m1  —  In $1.00 / Out $2.00 per 1M"]
-    finally:
-        srv.shutdown()
-        srv.server_close()
-        t.join(5)
-
-
-def test_save_key_for_new_provider_applies_first(dialog, cfg, monkeypatch, warnings):
-    monkeypatch.delenv("LOKINGUAL_KEY_FAKE")
-    tab = dialog.providers_tab
-    tab.new_provider()
-    fill(tab, "hub", "https://hub.invalid/v1", "m1")
-    tab.key_edit.setText("sk-hub")
-    tab.save_key_btn.click()
-    assert not warnings and tab.current == "hub" and "hub" in tab.providers
-    assert keystore.get_key("hub") == "sk-hub" and tab.key_status.text() == "Key stored"
-
-
-def test_save_key_for_invalid_new_provider_stores_nothing(dialog, monkeypatch, warnings):
-    tab = dialog.providers_tab
-    tab.new_provider()
-    fill(tab, "", "https://hub.invalid/v1", "m1")
-    tab.key_edit.setText("sk-hub")
-    tab.save_key_btn.click()
-    assert warnings and tab.current is None and keystore.get_key("") == ""
-    assert tab.key_edit.text() == "sk-hub"                             # kept for a retry
-
-
-# ---------------------------------------------------------------- per-model prices
+# ---------------------------------------------------------------- prices / context from the server
 def _infos():
     from lokingual.core.llm import ModelInfo
     return [ModelInfo("aion-2.0", 0.8, 1.6, 131072), ModelInfo("MiniMax-M3", None, None, 524288),
@@ -569,97 +599,191 @@ def server_infos(monkeypatch):
     monkeypatch.setattr(OpenAICompatible, "list_model_infos", lambda self, timeout=20: _infos())
 
 
-def test_picker_shows_chat_models_with_prices(qtbot, dialog, server_infos):
+def test_picker_shows_chat_models_with_prices_and_tooltips(qtbot, dialog, server_infos):
     tab = dialog.providers_tab
     load(qtbot, tab)
-    assert tab.model_picker.items() == ["aion-2.0", "MiniMax-M3", "fake-model"]          # no tts model
-    assert tab.model_picker.entries() == ["aion-2.0  —  In $0.80 / Out $1.60 per 1M",
-                                          "MiniMax-M3  —  price unknown",
-                                          "fake-model  —  In $0.10 / Out $0.20 per 1M"]
+    picker = tab.model_picker
+    assert picker.items() == ["aion-2.0", "MiniMax-M3", "fake-model"]          # no tts model
+    assert picker.entries() == ["aion-2.0  —  In $0.80 / Out $1.60", "MiniMax-M3  —  price unknown",
+                                "fake-model  —  In $0.10 / Out $0.20"]
+    tip = picker.itemData(0, Qt.ItemDataRole.ToolTipRole)
+    assert "aion-2.0" in tip and "$0.80" in tip and "$1.60" in tip and "131,072" in tip
+    assert "Context: unknown" in picker.itemData(2, Qt.ItemDataRole.ToolTipRole)
     assert "3 chat models" in tab.models_status.text()
-    # loading fills in the price of an already chosen model, which counts as an unapplied change
-    assert tab.form_prices() == {"fake-model": {"in": 0.1, "out": 0.2}} and tab.form_dirty()
-    assert tab.model_entry(0) == "fake-model  —  In $0.10 / Out $0.20 per 1M"
-    assert tab.model_entry(1) == "fake-fallback  —  price unknown"
+    # loading fills in the price of the chosen model (none set yet): an unapplied change
+    assert tab.form_price() == {"in": 0.1, "out": 0.2} and tab.form_dirty()
 
 
-def test_adding_model_stores_loaded_prices_and_persists(qtbot, dialog, cfg, server_infos):
+def test_choosing_model_fills_price_and_context_and_persists(qtbot, dialog, new_cfg, server_infos):
     tab = dialog.providers_tab
     load(qtbot, tab)
-    tab.add_model("aion-2.0")
-    tab.add_model("MiniMax-M3")
-    assert tab.model_entry(2) == "aion-2.0  —  In $0.80 / Out $1.60 per 1M"
+    tab.model_picker.completer().activated[str].emit("aion-2.0")
+    qtbot.waitUntil(lambda: tab.context_label.text() == "131,072 tokens", timeout=2000)
+    assert tab.form_model() == "aion-2.0"
+    assert (tab.price_in_edit.text(), tab.price_out_edit.text()) == ("0.80", "1.60")
+    assert tab.context_label.text() == "131,072 tokens"
+    tab.choose_model("MiniMax-M3")                                     # no price on the server: unknown
+    assert tab.form_price() is None and tab.price_in_edit.text() == "" and tab.context_label.text() == "524,288 tokens"
+    tab.choose_model("aion-2.0")
     dialog.accept()
-    saved = reload(cfg)["providers"]["fake"]
-    assert saved["models"] == ["fake-model", "fake-fallback", "aion-2.0", "MiniMax-M3"]
-    assert saved["prices"] == {"fake-model": {"in": 0.1, "out": 0.2}, "aion-2.0": {"in": 0.8, "out": 1.6}}
-    assert saved["context"] == {"aion-2.0": 131072, "MiniMax-M3": 524288}
+    saved = reload(new_cfg)["providers"]["fake"]
+    assert saved == {"url": "http://fake.invalid/v1", "model": "aion-2.0", "price": {"in": 0.8, "out": 1.6},
+                     "context": 131072}
 
 
-def test_manual_price_overrides_loaded_and_persists(qtbot, dialog, cfg, server_infos):
+def test_manual_price_wins_over_server_price(qtbot, dialog, new_cfg, server_infos):
     tab = dialog.providers_tab
     load(qtbot, tab)
-    tab.add_model("aion-2.0")
-    assert tab.selected_model() == "aion-2.0"
-    assert (tab.price_in_spin.value(), tab.price_out_spin.value()) == (0.8, 1.6)
-    assert tab.price_in_spin.decimals() == 4 and tab.price_in_spin.maximum() == 1000
-    tab.price_in_spin.setValue(1.2345)
-    tab.price_out_spin.setValue(2.5)
-    assert tab.model_entry(2) == "aion-2.0  —  In $1.2345 / Out $2.50 per 1M"
-    tab.add_model("aion-2.0")                                           # re-adding keeps the manual price
-    assert tab.form_prices()["aion-2.0"] == {"in": 1.2345, "out": 2.5}
-    tab.models_list.setCurrentRow(1)                                    # fake-fallback: unknown -> enter one
-    assert tab.price_in_spin.value() == 0 and "price unknown" in tab.price_status.text()
-    tab.price_out_spin.setValue(3)
+    tab.price_in_edit.clear()
+    qtbot.keyClicks(tab.price_in_edit, "1.2345")                      # typed by hand: Out stays as it is
+    assert tab.price_out_edit.text() == "0.20"
+    tab.choose_model("aion-2.0")
+    assert (tab.price_in_edit.text(), tab.price_out_edit.text()) == ("1.2345", "0.20")
     dialog.accept()
-    prices = reload(cfg)["providers"]["fake"]["prices"]
-    assert prices["aion-2.0"] == {"in": 1.2345, "out": 2.5}
-    assert prices["fake-fallback"] == {"in": 0.0, "out": 3.0}
+    assert reload(new_cfg)["providers"]["fake"]["price"] == {"in": 1.2345, "out": 0.2}
 
 
-def test_price_edit_cancel_discards(qtbot, dialog, cfg):
-    cfg["providers"]["fake"]["prices"] = {"fake-model": {"in": 1.0, "out": 2.0}}
-    cfg.save()
-    dlg = SettingsDialog(cfg)
-    qtbot.addWidget(dlg)
-    tab = dlg.providers_tab
-    tab.models_list.setCurrentRow(0)
-    tab.price_in_spin.setValue(9.0)
-    assert tab.form_dirty() and tab.apply_form()
-    dlg.reject()
-    assert reload(cfg)["providers"]["fake"]["prices"] == {"fake-model": {"in": 1.0, "out": 2.0}}
-
-
-def test_clear_price_and_removed_models_drop_prices(qtbot, dialog, cfg):
+# ---------------------------------------------------------------- duplicate
+def test_duplicate_copies_url_and_key_on_ok(qtbot, dialog, new_cfg, server_infos, monkeypatch, warnings):
+    monkeypatch.delenv("LOKINGUAL_KEY_FAKE")
+    keystore.set_key("fake", "sk-fake")
+    dialog.show()
     tab = dialog.providers_tab
-    tab.models_list.setCurrentRow(0)
-    tab.set_price("fake-model", 1, 2)
-    tab.set_price("fake-fallback", 3, 4)
-    tab.price_clear_btn.click()                                         # fake-model -> unknown
-    assert tab.model_entry(0) == "fake-model  —  price unknown"
-    tab.models_list.setCurrentRow(1)
-    tab.remove_model_btn.click()                                        # fake-fallback removed
+    tab.duplicate_btn.click()
+    qtbot.waitUntil(lambda: not tab.is_loading_models(), timeout=5000)   # model list loaded for picking
+    assert tab.current is None and tab.url_edit.text() == "http://fake.invalid/v1"
+    assert tab.name_edit.text() == "fake (copy)" and "copied" in tab.key_status.text()
+    assert tab.model_picker.items() == ["aion-2.0", "MiniMax-M3", "fake-model"]
+    tab.model_picker.completer().activated[str].emit("aion-2.0")
+    qtbot.waitUntil(lambda: tab.name_edit.text() == "fake · aion-2.0", timeout=2000)   # follows the model
+    assert tab.form_price() == {"in": 0.8, "out": 1.6}
+    assert tab.apply_form() and tab.current == "fake · aion-2.0"
+    assert keystore.get_key("fake · aion-2.0") == ""                   # copied on OK, not before
+    assert "copied when you press OK" in tab.key_status.text()
     dialog.accept()
-    assert "prices" not in reload(cfg)["providers"]["fake"]
+    assert keystore.get_key("fake · aion-2.0") == "sk-fake" and not warnings
+    saved = reload(new_cfg)["providers"]
+    assert saved["fake · aion-2.0"] == {"url": "http://fake.invalid/v1", "model": "aion-2.0",
+                                        "price": {"in": 0.8, "out": 1.6}, "context": 131072}
+    assert saved["fake"]["model"] == "fake-model"
 
 
-def test_old_price_per_1k_config_ignored_and_dropped(qtbot, cfg):
-    cfg["providers"]["fake"]["price_per_1k"] = 0.5
-    cfg["providers"]["other"] = {"url": "https://o.invalid/v1", "price_per_1k": "garbage"}
-    cfg.save()
-    dlg = SettingsDialog(cfg)
-    qtbot.addWidget(dlg)
-    assert not dlg.providers_tab.form_dirty()
-    assert dlg.providers_tab.model_entry(0) == "fake-model  —  price unknown"
-    dlg.accept()
-    saved = reload(cfg)["providers"]
-    assert saved["fake"] == {"url": "http://fake.invalid/v1", "models": ["fake-model", "fake-fallback"]}
-    assert saved["other"] == {"url": "https://o.invalid/v1"}
-
-
-def test_apply_drops_price_per_1k(dialog):
+def test_duplicate_name_is_editable_and_cancel_copies_nothing(qtbot, dialog, new_cfg, monkeypatch):
+    monkeypatch.delenv("LOKINGUAL_KEY_FAKE")
+    keystore.set_key("fake", "sk-fake")
     tab = dialog.providers_tab
-    tab.providers["fake"]["price_per_1k"] = 0.5
-    tab.url_edit.setText("https://edited.invalid/v1")
+    tab.duplicate_provider()
+    assert tab.form_dirty()
+    tab.name_edit.clear()
+    from PySide6.QtTest import QTest
+    QTest.keyClicks(tab.name_edit, "my copy")                         # edited by hand: kept
+    tab.choose_model("other/model-x")
+    assert tab.name_edit.text() == "my copy"
     assert tab.apply_form()
-    assert "price_per_1k" not in tab.providers["fake"]
+    dialog.reject()
+    assert keystore.get_key("my copy") == "" and "my copy" not in reload(new_cfg)["providers"]
+
+
+def test_duplicate_key_copy_failure_marks_reenter(qtbot, dialog, new_cfg, monkeypatch, warnings):
+    keystore.set_key("fake", "sk-fake")
+    tab = dialog.providers_tab
+    tab.duplicate_provider()
+    tab.choose_model("m2")
+    assert tab.apply_form()
+
+    def fail(*a):
+        raise keystore.SecretsError("Keyring unavailable.")
+    monkeypatch.setattr(keystore, "set_key", fail)
+    dialog.accept()
+    assert warnings and "fake · m2" in warnings[-1]
+    assert reload(new_cfg)["keys_to_reenter"] == ["fake · m2"]
+
+
+def test_duplicate_own_key_replaces_copy(qtbot, dialog, monkeypatch):
+    tab = dialog.providers_tab
+    tab.duplicate_provider()
+    tab.choose_model("m2")
+    tab.key_edit.setText("sk-own")
+    assert tab.save_key()
+    dialog.accept()
+    assert keystore.get_key("fake · m2") == "sk-own"
+
+
+# ---------------------------------------------------------------- layout
+def test_buttons_not_clipped_at_default_size(qtbot, dialog):
+    dialog.show()
+    qtbot.waitExposed(dialog)
+    tab = dialog.providers_tab
+    for b in (tab.new_btn, tab.duplicate_btn, tab.remove_btn, tab.load_models_btn, tab.apply_btn,
+              tab.save_key_btn, tab.remove_key_btn):
+        assert b.width() >= b.sizeHint().width(), b.text()
+    assert not hasattr(tab, "model_up_btn") and not hasattr(tab, "models_list")
+
+
+def test_duplicate_of_unsaved_duplicate_gets_original_key(dialog, monkeypatch):
+    monkeypatch.delenv("LOKINGUAL_KEY_FAKE")
+    keystore.set_key("fake", "sk-fake")
+    tab = dialog.providers_tab
+    tab.duplicate_provider()
+    tab.choose_model("m2")
+    assert tab.apply_form() and tab.current == "fake · m2"
+    tab.duplicate_provider()
+    tab.choose_model("m3")
+    assert tab.name_edit.text() == "fake · m2 · m3" and tab._fetch_key() == "sk-fake"
+    assert tab.apply_form()
+    dialog.accept()
+    assert keystore.get_key("fake · m2") == "sk-fake" and keystore.get_key("fake · m2 · m3") == "sk-fake"
+
+
+def test_duplicate_then_rename_source_with_key_move_keeps_copy_key(dialog, monkeypatch, warnings):
+    """Duplicate 'fake', then rename 'fake' and move its key: the copy still gets the key on OK."""
+    monkeypatch.delenv("LOKINGUAL_KEY_FAKE")
+    keystore.set_key("fake", "sk-fake")
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+    tab = dialog.providers_tab
+    tab.duplicate_provider()
+    tab.choose_model("m2")
+    assert tab.apply_form() and tab.current == "fake · m2"
+    tab.list.setCurrentRow(list(tab.providers).index("fake"))
+    tab.name_edit.setText("fake2")
+    assert tab.apply_form()
+    assert keystore.get_key("fake2") == "sk-fake" and keystore.get_key("fake") == ""
+    dialog.accept()
+    assert keystore.get_key("fake · m2") == "sk-fake" and not warnings
+    assert "keys_to_reenter" not in reload(dialog.cfg)
+
+
+def test_duplicate_of_env_only_key_is_flagged_not_persisted(dialog, warnings):
+    """The source key only lives in LOKINGUAL_KEY_FAKE: it is not written to the keyring."""
+    tab = dialog.providers_tab
+    tab.duplicate_provider()
+    tab.choose_model("m2")
+    assert tab.apply_form()
+    dialog.accept()
+    assert keystore.get_key("fake · m2") == ""
+    assert warnings and "fake · m2" in warnings[-1]
+    assert reload(dialog.cfg)["keys_to_reenter"] == ["fake · m2"]
+
+
+def test_provider_list_never_scrolls_sideways_and_shows_model(qtbot, dialog):
+    tab = dialog.providers_tab
+    long = "hub · dolphin-mistral-24b-venice-edition"
+    tab.providers[long] = {"url": "http://fake.invalid/v1",
+                           "model": "openrouter/cognitivecomputations/dolphin-mistral-24b-venice-edition"}
+    tab._reload_list("fake")
+    dialog.show()
+    qtbot.waitExposed(dialog)
+    L = tab.list
+    assert L.horizontalScrollBar().maximum() == 0
+    for i in range(L.count()):
+        assert L.visualItemRect(L.item(i)).right() <= L.viewport().width()
+
+
+def test_small_settings_dialog_scrolls_instead_of_squashing(qtbot, dialog):
+    dialog.resize(700, 500)
+    dialog.show()
+    qtbot.waitExposed(dialog)
+    tab = dialog.providers_tab
+    for w in (tab.model_picker, tab.load_models_btn, tab.price_in_edit, tab.price_out_edit):
+        assert w.height() >= w.minimumSizeHint().height(), w
+    assert dialog.height() <= 520

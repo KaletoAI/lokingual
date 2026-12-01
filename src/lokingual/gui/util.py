@@ -15,6 +15,19 @@ def format_cost(usd: float | None) -> str:
     return f"${usd:,.2f}"
 
 
+def approx_cost(usd: float | None) -> str:
+    """An estimated amount: '~$0.42', 'under $0.01' for tiny amounts, '$0.00' for nothing, '' if unknown."""
+    text = format_cost(usd)
+    if not text or text == "$0.00":
+        return text
+    return "under $0.01" if text == "<$0.01" else "~" + text
+
+
+def plural(n: int, word: str, words: str | None = None) -> str:
+    """'1 string', '2 strings' (with thousands separators)."""
+    return f"{n:,} {word if n == 1 else (words or word + 's')}"
+
+
 def _price(value) -> float | None:
     if value is None or isinstance(value, bool):
         return None
@@ -36,7 +49,8 @@ def clean_price(price) -> dict | None:
 
 
 def model_price(provider: dict | None, model: str | None) -> dict | None:
-    """Price of `model` from a provider's settings (providers[name]["prices"][model]), or None."""
+    """Price of `model` from an old multi-model provider entry (providers[name]["prices"][model]), or None.
+    Current providers have one model and a single "price" (see Config.provider)."""
     if not isinstance(provider, dict) or not model:
         return None
     prices = provider.get("prices")
@@ -59,8 +73,37 @@ def format_price(price: dict | None) -> str:
     return f"In ${_num(price['in'])} / Out ${_num(price['out'])} per 1M"
 
 
+def short_price(price: dict | None) -> str:
+    """'In $0.80 / Out $1.60' (USD per 1M tokens) or 'price unknown' – for compact lists."""
+    price = clean_price(price)
+    if price is None:
+        return "price unknown"
+    return f"In ${_num(price['in'])} / Out ${_num(price['out'])}"
+
+
+def usd_amount(x: float) -> str:
+    """A price per 1M tokens without float noise: 0.8 -> '0.80', 0.075 -> '0.075'."""
+    return _num(x)
+
+
 def _num(x: float) -> str:
     """At least two decimals, up to four (no float noise): 0.8 -> '0.80', 0.075 -> '0.075'."""
     text = f"{x:.4f}".rstrip("0")
     whole, _, frac = text.partition(".")
     return f"{whole}.{frac.ljust(2, '0')}"
+
+
+NO_MODEL = ""                 # model key of old entries without a recorded model
+
+
+def model_label(model: str, count: int | None = None) -> str:
+    """'gpt-4o (12)', '(no model recorded) (3)', 'reviewed by hand (2)'."""
+    text = {NO_MODEL: "(no model recorded)", "legacy": "(no model recorded)", "human": "reviewed by hand"}.get(model, model)
+    return f"{text} ({count:,})" if count is not None else text
+
+
+def provider_label(info) -> str:
+    """'name — model — In $x / Out $y' for provider combos."""
+    price = {"in": info.price_in, "out": info.price_out} if info.price_in is not None \
+        and info.price_out is not None else None
+    return f"{info.name} — {info.model or '(no model)'} — {short_price(price)}"

@@ -62,12 +62,16 @@
 - [ ] Settings in platform locations (`~/.config`, `%APPDATA%`)
 - [ ] Encrypted file fallback for keys where no keyring exists (master password)
 
-## M6 – Publishing
+## M6 – Export (nothing is ever published automatically)
 
-- [ ] Per mod: permission status (allowed / asked / denied / unknown), author, link
-- [ ] Release package per plugin: ZIP, description (BBCode/Markdown), changelog, credits
-- [ ] GitHub Releases: automated
-- [ ] LoversLab / Nexus: no upload API → the tool prepares the package and text, the user uploads manually
+- [ ] Export per selected package (mod), user chooses the format:
+  - **Translation folder for the original mod** (e.g. `Languages/German (Deutsch)/…` in the mod's own structure) – ready to send to the mod author so they can include it
+  - **Standalone translation mod** (folder or ZIP) for that package only
+  - **Lokingual translation file** (portable, importable by other Lokingual users)
+- [ ] Export dialog shows per package: author, link, license/permission notes found in About.xml, and a free-text permission note the user can record (asked / allowed / denied / unknown) – informational only, never blocks
+- [ ] Credits/README text generated for the export (original mod, author, link, "machine translated with Lokingual, reviewed: x %")
+- [ ] Warning on export when the selection contains content that may be illegal to distribute in some countries (e.g. sexual content involving animals; in Germany § 184a StGB) – the user decides
+- [ ] Nothing is uploaded or sent by Lokingual; the user decides whom to send files to
 - [ ] TM export/import (PO, TMX)
 
 ## Later

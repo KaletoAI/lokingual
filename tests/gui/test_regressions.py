@@ -155,3 +155,15 @@ def test_close_refused_by_review_keeps_window_open(qtbot, workspace, monkeypatch
     assert win._review is review and review.isVisible()
     monkeypatch.setattr(review, "_ask_unsaved", lambda: "discard")
     assert win.close()
+
+
+def test_settings_keep_request_extra(qtbot, cfg):
+    from lokingual.gui.settings_dialog import SettingsDialog
+    from lokingual.core.config import Config
+    name = cfg.provider_names()[0]
+    cfg["providers"][name]["request_extra"] = {"thinking": {"type": "disabled"}}
+    cfg.save()
+    dlg = SettingsDialog(cfg)
+    qtbot.addWidget(dlg)
+    dlg.accept()
+    assert Config(cfg.path)["providers"][name].get("request_extra") == {"thinking": {"type": "disabled"}}

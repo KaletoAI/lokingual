@@ -23,6 +23,11 @@ def get_key(provider: str) -> str:
     env = os.environ.get(_env_name(provider))
     if env:
         return env
+    return _keyring_key(provider)
+
+
+def _keyring_key(provider: str) -> str:
+    """The key stored in the keyring only (no environment fallback)."""
     try:
         import keyring
         return keyring.get_password(SERVICE, provider) or ""
@@ -47,6 +52,18 @@ def delete_key(provider: str) -> None:
         if type(e).__name__ == "PasswordDeleteError":     # nothing stored – fine
             return
         raise SecretsError(f"Could not remove the key from the system keyring: {e}") from None
+
+
+def copy_key(source: str, target: str) -> bool:
+    """Copy the API key of provider ``source`` to provider ``target`` (keyring).
+    Returns False if ``source`` has no key in the keyring – a key that only lives in the
+    LOKINGUAL_KEY_* environment variable is never written to the keyring. Raises SecretsError
+    if the keyring refuses."""
+    key = _keyring_key(source)
+    if not key:
+        return False
+    set_key(target, key)
+    return True
 
 
 def backend_name() -> str:

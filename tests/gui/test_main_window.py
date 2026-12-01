@@ -405,9 +405,11 @@ def test_cost_uses_shared_format(qtbot, workspace):
     assert win.totals_label.text().endswith("~" + format_cost(estimate_cost(tokens, int(tokens * 1.3), price)))
 
 
-def test_no_cost_column_when_first_model_unpriced(qtbot, workspace):
-    workspace.cfg["providers"]["fake"]["prices"] = {"fake-fallback": {"in": 1.0, "out": 1.0}}
-    workspace.cfg["providers"]["fake"]["price_per_1k"] = 0.5          # obsolete setting is ignored
+def test_no_cost_column_when_default_provider_unpriced(qtbot, workspace):
+    """One provider = one model: only the default provider's own price counts."""
+    workspace.cfg["providers"]["fake"] = {"url": "http://fake.invalid/v1", "model": "fake-model"}
+    workspace.cfg["providers"]["other"] = {"url": "http://fake.invalid/v1", "model": "x",
+                                           "price": {"in": 1.0, "out": 1.0}}
     win = make_window(qtbot, workspace.cfg)
     assert "~Cost" not in win.model.columns() and "$" not in win.totals_label.text()
     assert not hasattr(mw, "cost")

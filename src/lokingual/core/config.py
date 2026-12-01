@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import shutil
 import sys
 
 APP = "lokingual"
@@ -27,24 +29,254 @@ def data_dir() -> str:
 DEFAULTS = {
     "target_language": "de",
     "batch_tokens": 2000,
-    "providers": {},            # name -> {"url": ..., "models": [...]}  (keys live in the keyring)
+    # name -> {"url": str, "model": str, "price": {"in": float, "out": float} (USD per 1M tokens, optional),
+    #          "context": int (optional)}. One provider = one model; the API key lives in the keyring
+    #          under the provider name.
+    "providers": {},
     "default_provider": "",
     "games": {},                # plugin id -> plugin specific settings
 }
 
 
+PROVIDER_KEYS = ("url", "model", "price", "context")
+LEGACY_KEYS = ("models", "prices", "price_per_1k")
+
+
+def clean_price(value) -> dict | None:
+    """{"in": float, "out": float} (USD per 1M tokens, finite, >= 0) or None."""
+    if not isinstance(value, dict):
+        return None
+    out = {}
+    for k in ("in", "out"):
+        v = value.get(k)
+        if isinstance(v, bool) or not isinstance(v, (int, float, str)):
+            return None
+        try:
+            x = float(v)
+        except ValueError:
+            return None
+        if not math.isfinite(x) or x < 0:
+            return None
+        out[k] = x
+    return out
+
+
+def clean_context(value) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        n = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return n if n > 0 else None
+
+
+def short_model(model: str) -> str:
+    """Last path segment of a model id: "anthropic/claude-x:free" -> "claude-x:free"."""
+    m = (model or "").strip().rstrip("/")
+    return m.rsplit("/", 1)[-1] or m
+
+
+def make_provider(url: str, model: str = "", price=None, context=None, **extra) -> dict:
+    """A provider entry in the current schema (invalid price/context are dropped)."""
+    p = dict(extra)
+    p["url"] = (url or "").strip()
+    p["model"] = (model or "").strip()
+    price, context = clean_price(price), clean_context(context)
+    if price is not None:
+        p["price"] = price
+    if context is not None:
+        p["context"] = context
+    return p
+
+
+def is_legacy_provider(data) -> bool:
+    return isinstance(data, dict) and ("model" not in data or any(k in data for k in LEGACY_KEYS))
+
+
+def unique_name(base: str, taken) -> str:
+    """``base``, or ``base (2)``, ``base (3)`` … if that name is taken."""
+    taken = set(taken)
+    if base not in taken:
+        return base
+    n = 2
+    while f"{base} ({n})" in taken:
+        n += 1
+    return f"{base} ({n})"
+
+
+def duplicate_name(base: str, model: str, taken=()) -> str:
+    """Suggested name for a copy of provider ``base`` using ``model``: "<base> · <short model>"."""
+    short = short_model(model)
+    return unique_name(f"{base} · {short}" if short else f"{base} (copy)", taken)
+
+
+def split_legacy_provider(name: str, data: dict, taken) -> list[tuple[str, dict]]:
+    """Old entry {url, models:[...], prices:{m: {in,out}}, context:{m: n}, price_per_1k} ->
+    [(name, provider)] with one provider per model. The first model keeps ``name``."""
+    if not isinstance(data, dict):
+        return [(name, make_provider(""))]
+    extra = {k: v for k, v in data.items() if k not in PROVIDER_KEYS and k not in LEGACY_KEYS}
+    url = data.get("url") if isinstance(data.get("url"), str) else ""
+    models = data.get("models")
+    models = [m.strip() for m in models if isinstance(m, str) and m.strip()] if isinstance(models, list) else []
+    if isinstance(data.get("model"), str) and data["model"].strip() and data["model"].strip() not in models:
+        models.insert(0, data["model"].strip())
+    models = list(dict.fromkeys(models)) or [""]
+    prices = data.get("prices") if isinstance(data.get("prices"), dict) else {}
+    contexts = data.get("context") if isinstance(data.get("context"), dict) else {}
+    flat = None
+    try:
+        if data.get("price_per_1k") is not None and not isinstance(data.get("price_per_1k"), bool):
+            x = float(data["price_per_1k"]) * 1000          # old: USD per 1k tokens (in and out alike)
+            flat = {"in": x, "out": x} if math.isfinite(x) and x >= 0 else None
+    except (TypeError, ValueError):
+        flat = None
+    single_price = data.get("price") if "price" in data else None
+    single_ctx = data.get("context") if not isinstance(data.get("context"), dict) else None
+    out, taken = [], set(taken) - {name}
+    for i, m in enumerate(models):
+        price = clean_price(prices.get(m)) or (clean_price(single_price) if i == 0 else None) or flat
+        ctx = clean_context(contexts.get(m)) or (clean_context(single_ctx) if i == 0 else None)
+        new = name if i == 0 else duplicate_name(name, m, taken)
+        taken.add(new)
+        out.append((new, make_provider(url, m, price, ctx, **extra)))
+    return out
+
+
+def backup_path(path: str) -> str:
+    """``path`` if it does not exist yet, else ``path.2``, ``path.3`` … (never overwrite an older backup)."""
+    candidate, n = path, 1
+    while os.path.exists(candidate):
+        n += 1
+        candidate = f"{path}.{n}"
+    return candidate
+
+
 class Config(dict):
+    """Settings. Old provider entries (several models per provider) are migrated on load to one
+    provider per model; see ``migrated`` and ``keys_to_reenter`` afterwards."""
+
     def __init__(self, path: str | None = None):
         super().__init__(json.loads(json.dumps(DEFAULTS)))
         self.path = path or os.path.join(config_dir(), "config.json")
+        self.migrated: list[str] = []          # providers created by the last migration
         if os.path.exists(self.path):
             with open(self.path, encoding="utf-8") as f:
                 self.update(json.load(f))
+            if self.migrate():
+                try:
+                    shutil.copy2(self.path, backup_path(self.path + ".before-migration"))
+                    self.save()
+                except OSError:
+                    pass                       # read-only config: migrated again on the next load
 
+    # ------------------------------------------------------------ migration
+    def migrate(self) -> bool:
+        """Convert old provider entries to one-provider-per-model. Copies the API key of the
+        original provider to every new provider name; names whose key could not be copied are
+        added to ``self["keys_to_reenter"]``. Idempotent. Returns True if anything changed."""
+        from . import secrets
+        providers = self.get("providers")
+        if not isinstance(providers, dict):
+            self["providers"] = {}
+            return True
+        if not any(is_legacy_provider(p) or not isinstance(p, dict) for p in providers.values()):
+            return False
+        new: dict[str, dict] = {}
+        taken = set(providers)
+        for name, data in providers.items():
+            if isinstance(data, dict) and not is_legacy_provider(data):
+                new[name] = data
+                continue
+            for i, (pname, pdata) in enumerate(split_legacy_provider(name, data, taken | set(new))):
+                new[pname] = pdata
+                taken.add(pname)
+                if i == 0:
+                    continue
+                self.migrated.append(pname)
+                try:
+                    if not secrets.copy_key(name, pname) and secrets.get_key(name):
+                        self.mark_key_missing(pname)   # key only in the environment: not persisted
+                except secrets.SecretsError:
+                    self.mark_key_missing(pname)
+        self["providers"] = new
+        return True
+
+    def mark_key_missing(self, name: str) -> None:
+        lst = self.setdefault("keys_to_reenter", [])
+        if name not in lst:
+            lst.append(name)
+
+    def key_entered(self, name: str) -> None:
+        """The user stored a key for ``name``: drop it from ``keys_to_reenter``."""
+        lst = self.get("keys_to_reenter") or []
+        if name in lst:
+            lst.remove(name)
+        if not lst:
+            self.pop("keys_to_reenter", None)
+
+    # ------------------------------------------------------------ providers
+    def provider_names(self) -> list[str]:
+        p = self.get("providers")
+        return list(p) if isinstance(p, dict) else []
+
+    def provider(self, name: str) -> dict:
+        """The provider ``name`` in the current schema (a normalised copy; legacy entries that
+        were put into memory without migration resolve to their first model). KeyError if unknown."""
+        data = (self.get("providers") or {})[name]
+        if is_legacy_provider(data) or not isinstance(data, dict):
+            return split_legacy_provider(name, data, ())[0][1]
+        return make_provider(data.get("url", ""), data.get("model", ""), data.get("price"), data.get("context"),
+                             **{k: v for k, v in data.items() if k not in PROVIDER_KEYS})
+
+    def set_provider(self, name: str, url: str, model: str, price=None, context=None) -> dict:
+        """Add or replace a provider (does not save). Becomes default if there is none."""
+        name = (name or "").strip()
+        if not name:
+            raise ValueError("provider name is empty")
+        old = (self.get("providers") or {}).get(name)
+        extra = {k: v for k, v in old.items() if k not in PROVIDER_KEYS and k not in LEGACY_KEYS} \
+            if isinstance(old, dict) else {}
+        p = make_provider(url, model, price, context, **extra)
+        self.setdefault("providers", {})[name] = p
+        if not self.get("default_provider") or self.get("default_provider") not in self["providers"]:
+            self["default_provider"] = name
+        return p
+
+    def duplicate_provider(self, source: str, new_name: str | None = None, model: str | None = None,
+                           price=None, context=None) -> tuple[str, bool]:
+        """Copy provider ``source`` (url + API key in the keyring) as ``new_name`` (default:
+        "<source> · <short model>", made unique), optionally with another model/price/context.
+        Price and context are only kept when the model stays the same. Does not save.
+        Returns (new name, key_copied). If the keyring refused, the name is added to
+        ``keys_to_reenter`` and key_copied is False."""
+        from . import secrets
+        src = self.provider(source)
+        model = src["model"] if model is None else model.strip()
+        same = model == src["model"]
+        name = (new_name or "").strip() or duplicate_name(source, model, self.provider_names())
+        if name in self.provider_names():
+            raise ValueError(f"a provider named '{name}' already exists")
+        self.set_provider(name, src["url"], model,
+                          price if price is not None else (src.get("price") if same else None),
+                          context if context is not None else (src.get("context") if same else None))
+        try:
+            copied = secrets.copy_key(source, name)
+            if not copied and secrets.get_key(source):
+                self.mark_key_missing(name)            # key only in the environment: not persisted
+        except secrets.SecretsError:
+            self.mark_key_missing(name)
+            copied = False
+        return name, copied
+
+    # ------------------------------------------------------------------ io
     def save(self) -> None:
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        with open(self.path, "w", encoding="utf-8") as f:
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(dict(self), f, ensure_ascii=False, indent=2)
+        os.replace(tmp, self.path)
 
     def game(self, plugin_id: str) -> dict:
         return self.setdefault("games", {}).setdefault(plugin_id, {})

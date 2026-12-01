@@ -185,3 +185,19 @@ def test_broken_http_response_is_provider_error():
     finally:
         t.join(5)
         srv.close()
+
+
+def test_extra_body_and_reasoning_tokens(monkeypatch):
+    from lokingual.core.llm import OpenAICompatible
+    sent = {}
+
+    def fake_request(self, path, body, timeout):
+        sent.update(body)
+        return {"choices": [{"message": {"content": "x"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 97, "completion_tokens_details": {"reasoning_tokens": 79}}}
+
+    monkeypatch.setattr(OpenAICompatible, "_request", fake_request)
+    p = OpenAICompatible("http://h/v1", extra_body={"thinking": {"type": "disabled"}, "model": "ignored"})
+    text, u = p.chat("m", "sys", "user")
+    assert sent["thinking"] == {"type": "disabled"} and sent["model"] == "m"
+    assert u.reasoning_tokens == 79 and u.completion_tokens == 97

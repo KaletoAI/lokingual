@@ -25,6 +25,7 @@ class BadRequest(ProviderError):
 class Usage:
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    reasoning_tokens: int = 0          # part of completion_tokens spent on hidden "thinking"
 
 
 @dataclass
@@ -93,12 +94,14 @@ def parse_model_info(item) -> ModelInfo | None:
 class OpenAICompatible:
     """Works with OpenAI, LiteLLM proxies, Ollama, LM Studio, koboldcpp, vLLM …"""
 
-    def __init__(self, base_url: str, api_key: str = "", temperature: float = 0.2, timeout: int = 900):
+    def __init__(self, base_url: str, api_key: str = "", temperature: float = 0.2, timeout: int = 900,
+                 extra_body: dict | None = None):
         self.base_url = base_url.rstrip("/")
         self.api_key, self.temperature, self.timeout = api_key, temperature, timeout
+        self.extra_body = dict(extra_body or {})   # e.g. {"thinking": {"type": "disabled"}} to switch reasoning off
 
     def chat(self, model: str, system: str, user: str) -> tuple[str, Usage]:
-        body = {"model": model, "temperature": self.temperature, "stream": False,
+        body = {**self.extra_body, "model": model, "temperature": self.temperature, "stream": False,
                 "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
         data = self._request("/chat/completions", body, timeout=self.timeout)
         try:
@@ -106,7 +109,9 @@ class OpenAICompatible:
         except (KeyError, IndexError, TypeError):
             raise ProviderError(f"unexpected response: {str(data)[:200]}") from None
         u = data.get("usage") or {}
-        return text, Usage(u.get("prompt_tokens", 0) or 0, u.get("completion_tokens", 0) or 0)
+        details = u.get("completion_tokens_details") or {}
+        return text, Usage(u.get("prompt_tokens", 0) or 0, u.get("completion_tokens", 0) or 0,
+                           details.get("reasoning_tokens", 0) or 0)
 
     def list_model_infos(self, timeout: int = 20) -> list[ModelInfo]:
         """Models offered by the server (GET {base_url}/models), sorted and unique by id, with prices

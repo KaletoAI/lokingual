@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import os
 import time
+from collections import Counter
+from dataclasses import dataclass, field
 from typing import Iterable
 
 from .units import TextUnit, text_hash
@@ -11,6 +13,60 @@ from .units import TextUnit, text_hash
 OPEN, TRANSLATED, REVIEWED, REFUSED, FAILED, STALE = "open", "translated", "reviewed", "refused", "failed", "stale"
 DONE = {TRANSLATED, REVIEWED}
 STATUSES = (OPEN, TRANSLATED, REVIEWED, REFUSED, FAILED, STALE)
+TODO = frozenset({OPEN, FAILED, STALE, REFUSED})     # default selection of a translation run
+HUMAN, LEGACY = "human", "legacy"                      # "model" of reviewed / imported entries
+
+
+@dataclass
+class Selection:
+    """What a translation run sends to the model.
+
+    ``statuses``: entries in these states (open, failed, stale, refused, translated, reviewed).
+    ``models``: only for translated/reviewed entries – restrict them to translations made by
+    these models (None = any; "" and "legacy" match old entries without a known model,
+    "human" matches reviews). Open/failed/stale/refused entries are not affected.
+    ``packages``: package folder or display names (None = all; used by Workspace).
+    ``include_reviewed``: reviewed entries are only ever selected with this explicit opt-in.
+    ``texts``: optional set of source texts to restrict to (e.g. the strings refused in a run).
+    ``refused_by``: optional set of models; only entries one of them has refused (persistent
+    counterpart of ``texts`` for "retry what model X refused", e.g. from the CLI).
+    A text a model has refused before is never sent to that same model again."""
+    statuses: set = field(default_factory=lambda: set(TODO))
+    models: set | None = None
+    packages: list | None = None
+    include_reviewed: bool = False
+    texts: set | None = None
+    refused_by: set | None = None
+
+    @classmethod
+    def retry(cls, texts: Iterable[str], include_reviewed: bool = False, packages=None) -> "Selection":
+        """Exactly ``texts`` (e.g. RunStats.refused_texts), whatever their state now – for
+        "translate the refused strings with another provider"."""
+        st = set(TODO) | {TRANSLATED} | ({REVIEWED} if include_reviewed else set())
+        return cls(st, None, packages, include_reviewed, set(texts))
+
+    def matches(self, entry: dict | None, model: str) -> bool:
+        """True if an entry (None = never translated) should be sent to ``model``.
+        (``texts`` is applied by TranslationMemory.select.)"""
+        if entry is None:
+            return OPEN in self.statuses and self.refused_by is None
+        if self.refused_by is not None and not set(self.refused_by) & set(entry.get("refused_by", ())):
+            return False
+        status = entry.get("status", OPEN)
+        if status not in self.statuses:
+            return False
+        if status == REVIEWED and not self.include_reviewed:
+            return False
+        if model and model in entry.get("refused_by", ()):
+            return False
+        if status in DONE and self.models is not None:
+            m = entry.get("model") or ""
+            wanted = set(self.models)
+            if wanted & {"", LEGACY}:
+                wanted |= {"", LEGACY}
+            if m not in wanted:
+                return False
+        return True
 
 
 class TranslationMemory:
@@ -23,6 +79,8 @@ class TranslationMemory:
         self.entries: dict[str, dict] = {}
         self.units: dict[str, str] = {}
         self._mtime: tuple[int, int] | None = None
+        # hash -> ts of the reviewed entry this process deliberately replaced (overwrite_reviewed / reset)
+        self._overwrote: dict[str, float] = {}
         if os.path.exists(path):
             self.entries, self.units = self._read()
 
@@ -41,8 +99,10 @@ class TranslationMemory:
 
     def _merge_from_disk(self) -> None:
         """Another process (CLI, second GUI) may have saved meanwhile: take its
-        newer entries instead of overwriting them. The newest change wins, except
-        that a machine result never replaces a human-reviewed entry."""
+        newer entries instead of overwriting them. The newest change wins, except that
+        - a human-reviewed entry (mine or theirs) is never replaced by a non-reviewed one, unless
+          this process deliberately replaced exactly that review (overwrite_reviewed, reset);
+        - a model backfill only annotates: it never wins over a different translation."""
         if not os.path.exists(self.path) or self._stamp() == self._mtime:
             return
         disk_entries, disk_units = self._read()
@@ -50,6 +110,14 @@ class TranslationMemory:
             mine = self.entries.get(h)
             if mine is None:
                 self.entries[h] = theirs
+                continue
+            if theirs.get("status") == REVIEWED and mine.get("status") != REVIEWED:
+                if not (h in self._overwrote and theirs.get("ts", 0) <= self._overwrote[h]):
+                    self.entries[h] = theirs              # their review beats my (older view's) machine write
+                continue
+            if mine.get("backfilled") and (theirs.get("dst"), theirs.get("status")) != \
+                    (mine.get("dst"), mine.get("status")):
+                self.entries[h] = theirs                  # their new result beats my metadata-only backfill
                 continue
             if theirs.get("ts", 0) <= mine.get("ts", 0):
                 continue                                  # my change is newer (e.g. a reset or review)
@@ -82,26 +150,52 @@ class TranslationMemory:
         e = self.get(source)
         return e["status"] if e else OPEN
 
-    def set(self, source: str, dst: str | None, status: str, model: str = "") -> None:
+    def set(self, source: str, dst: str | None, status: str, model: str = "", provider: str = "",
+            overwrite_reviewed: bool = False) -> None:
+        """Record a (machine) result. A reviewed entry is only replaced with ``overwrite_reviewed``.
+        An entry that already has a good translation (translated/reviewed) keeps it when the new
+        result is refused/failed: the refusal is recorded, status and text stay. A replaced
+        translation is kept as ``previous``."""
         h = text_hash(source)
         e = self.entries.setdefault(h, {"src": source})
-        if e.get("status") == REVIEWED and status != REVIEWED:
+        old_status = e.get("status")
+        if old_status == REVIEWED and status != REVIEWED and not overwrite_reviewed:
             return                                   # never overwrite human work
         if status == REFUSED and model:
             e.setdefault("refused_by", [])
             if model not in e["refused_by"]:
                 e["refused_by"].append(model)
+        if status not in DONE:
+            # "model"/"provider" name the maker of the current translation; an attempt without a
+            # result is recorded separately
+            if model:
+                e["attempt_model"], e["attempt_provider"] = model, provider or ""
+            if dst is not None:
+                e["last_output"] = dst[:500]
+        has_good = old_status in DONE and bool(e.get("dst"))
+        if status not in DONE and has_good:
+            return                                   # keep the old translation active (ts unchanged:
+                                                     # bookkeeping must not win a merge over newer work)
+        if old_status == REVIEWED and status != REVIEWED:
+            self._overwrote[h] = e.get("ts", 0)      # deliberate overwrite_reviewed
         if dst is not None and status in DONE:
+            if has_good and (e.get("dst") != dst or old_status != status):
+                e["previous"] = {"dst": e["dst"], "status": old_status, "model": e.get("model", ""),
+                                 "provider": e.get("provider", "")}
             e["dst"] = dst
-        elif dst is not None:
-            e["last_output"] = dst[:500]
-        e.update(status=status, model=model or e.get("model", ""), ts=time.time())
+            e.pop("backfilled", None)
+            e["model"], e["provider"] = model or e.get("model", ""), provider or ""
+        e.update(status=status, ts=time.time())
 
     def review(self, source: str, dst: str) -> None:
         """Human-approved translation; never overwritten automatically."""
         h = text_hash(source)
         e = self.entries.setdefault(h, {"src": source})
-        e.update(dst=dst, status=REVIEWED, model="human", ts=time.time())
+        if e.get("dst") and e.get("dst") != dst and e.get("status") in DONE:
+            e["previous"] = {"dst": e["dst"], "status": e["status"], "model": e.get("model", ""),
+                             "provider": e.get("provider", "")}
+        e.update(dst=dst, status=REVIEWED, model=HUMAN, provider="", ts=time.time())
+        e.pop("backfilled", None)
 
     def reset(self, source: str) -> None:
         """Back to open (e.g. a bad translation); keeps the old text as suggestion."""
@@ -109,9 +203,12 @@ class TranslationMemory:
         e = self.entries.get(h)
         if not e:
             return
+        if e.get("status") == REVIEWED:
+            self._overwrote[h] = e.get("ts", 0)      # deliberate: the reset beats that review in a merge
         if e.get("dst"):
             e["suggestion"] = e.pop("dst")
-        e.pop("refused_by", None)
+        for k in ("refused_by", "model", "provider", "backfilled"):
+            e.pop(k, None)
         e.update(status=OPEN, ts=time.time())
 
     # ----------------------------------------------------------- sync/scan
@@ -132,20 +229,63 @@ class TranslationMemory:
             self.units[u.uid] = h
         return stale
 
-    def pending(self, units: Iterable[TextUnit], model: str) -> list[str]:
-        """Unique source texts that still need a translation by ``model``.
-        Units marked ``translatable=False`` are never pending."""
+    def select(self, units: Iterable[TextUnit], selection: "Selection | None", model: str) -> list[str]:
+        """Unique source texts of ``units`` that ``selection`` sends to ``model``.
+        Units marked ``translatable=False`` are never selected."""
+        selection = selection or Selection()
         out, seen = [], set()
         for u in units:
             if not u.translatable or u.source in seen:
                 continue
             seen.add(u.source)
-            e = self.get(u.source)
-            if e is None or e["status"] in (OPEN, FAILED, STALE):
-                out.append(u.source)
-            elif e["status"] == REFUSED and model not in e.get("refused_by", []):
+            if selection.texts is not None and u.source not in selection.texts:
+                continue
+            if selection.matches(self.get(u.source), model):
                 out.append(u.source)
         return out
+
+    def pending(self, units: Iterable[TextUnit], model: str) -> list[str]:
+        """Unique source texts that still need a translation by ``model`` (default selection:
+        open, failed, stale, and refused by other models)."""
+        return self.select(units, Selection(), model)
+
+    def models(self, units: Iterable[TextUnit] | None = None) -> Counter:
+        """Model -> number of translated/reviewed entries made by it (optionally only the
+        unique strings of ``units``). Old entries without a model count as "" ."""
+        c: Counter = Counter()
+        if units is None:
+            entries = self.entries.values()
+        else:
+            seen, entries = set(), []
+            for u in units:
+                if u.translatable and u.source not in seen:
+                    seen.add(u.source)
+                    e = self.get(u.source)
+                    if e:
+                        entries.append(e)
+        for e in entries:
+            if e.get("status") in DONE:
+                c[e.get("model") or ""] += 1
+        return c
+
+    def backfill_candidates(self, only: Iterable[str] = (LEGACY, "")) -> int:
+        """Number of translated (not reviewed) entries whose model is in ``only``."""
+        only = set(only)
+        return sum(1 for e in self.entries.values()
+                   if e.get("status") == TRANSLATED and (e.get("model") or "") in only)
+
+    def backfill_model(self, model: str, provider: str = "", only: Iterable[str] = (LEGACY, "")) -> int:
+        """Set ``model``/``provider`` on translated entries whose model is in ``only`` (old data
+        without a known model). Marks them ``backfilled``. Reviewed entries are never touched.
+        Returns the number of changed entries (call save() afterwards)."""
+        if not model:
+            raise ValueError("model is empty")
+        only, n = set(only), 0
+        for e in self.entries.values():
+            if e.get("status") == TRANSLATED and (e.get("model") or "") in only:
+                e.update(model=model, provider=provider, backfilled=True, ts=time.time())
+                n += 1
+        return n
 
     def counts(self, units: Iterable[TextUnit]) -> dict[str, int]:
         c = {s: 0 for s in STATUSES}
@@ -157,7 +297,7 @@ class TranslationMemory:
             c[self.status(u.source)] += 1
         return c
 
-    def import_pairs(self, pairs: dict[str, str], model: str = "legacy") -> int:
+    def import_pairs(self, pairs: dict[str, str], model: str = LEGACY) -> int:
         n = 0
         for src, dst in pairs.items():
             if dst and self.status(src) not in DONE:
