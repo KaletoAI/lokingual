@@ -253,14 +253,35 @@ def choose_off(base: VariantResult, results: list[VariantResult]) -> Variant | N
     return by_name[good[0][1].name]
 
 
-def _effort_works(rs: dict[str, VariantResult]) -> bool:
+# which effort family an "off" switch belongs to: if the server honours e.g. reasoning_effort=none,
+# it honours reasoning_effort=low/medium/high as well
+OFF_FAMILY = {"openai_effort_none": "openai_effort", "openai_effort_minimal": "openai_effort",
+              "openai_effort_low": "openai_effort", "openrouter_effort_none": "openrouter_effort",
+              "openrouter_effort_low": "openrouter_effort"}
+# (thinking.type=disabled working says nothing about thinking budgets – no family link there)
+
+
+def _effort_works(rs: dict[str, VariantResult], fam: str = "", base: VariantResult | None = None,
+                  off: Variant | None = None) -> bool:
+    """True if this effort family visibly changes the reasoning. One tiny test sentence gives only
+    small differences between low and high, so three kinds of evidence count:
+    1. high clearly above low (an ignored switch cannot pass this by chance);
+    2. the working "off" switch belongs to the same family (the server honours the parameter);
+    3. low clearly below the request without any switch, and high not below low."""
     if set(rs) != set(LEVELS) or not all(r.ok for r in rs.values()):
         return False
     lo, hi = rs["low"], rs["high"]
-    # reasoning lengths are noisy: an ignored switch must not pass by chance
     if hi.reasoning_tokens or lo.reasoning_tokens:
-        return hi.reasoning_tokens >= max(1.5 * lo.reasoning_tokens, lo.reasoning_tokens + 64)
-    return hi.completion_tokens >= max(1.5 * lo.completion_tokens, lo.completion_tokens + 64)
+        if hi.reasoning_tokens >= max(1.5 * lo.reasoning_tokens, lo.reasoning_tokens + 64):
+            return True
+    elif hi.completion_tokens >= max(1.5 * lo.completion_tokens, lo.completion_tokens + 64):
+        return True
+    if off is not None and OFF_FAMILY.get(off.name) == fam:
+        # same parameter as the working off switch – unless "low" reasons as much as no switch at all
+        return base is None or base.status != "ok" or lo.reasoning_tokens <= 1.1 * base.reasoning_tokens
+    if base is not None and base.status == "ok" and base.reasoning_tokens >= 32:
+        return lo.reasoning_tokens <= 0.7 * base.reasoning_tokens and hi.reasoning_tokens >= lo.reasoning_tokens
+    return False
 
 
 def probe(provider: OpenAICompatible, model: str, *, language: str = "German", include_effort: bool = True,
@@ -313,7 +334,7 @@ def probe(provider: OpenAICompatible, model: str, *, language: str = "German", i
                     break                       # unsupported/error: the other levels will not work either
             if res.stopped:
                 break
-            if res.effort is None and _effort_works(rs):
+            if res.effort is None and _effort_works(rs, fam, base, res.off):
                 res.effort, res.effort_variant = {lv: dict(extras[lv]) for lv in LEVELS}, fam
     return res
 

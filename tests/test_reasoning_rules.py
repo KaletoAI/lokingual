@@ -443,3 +443,18 @@ def test_cli_batch_reasoning_and_probe(env, hub, capsys, monkeypatch):
     assert r["off"] == {"thinking": {"type": "disabled"}} and r["model"] == "think-model"
     cli.main(["provider", "reasoning", "hub", "default"])
     assert "reasoning: default" in capsys.readouterr().out
+
+
+def test_effort_accepted_by_family_and_by_reduction():
+    from lokingual.core.reasoning import VariantResult, _effort_works, VARIANTS
+    def r(rt, ct=None):
+        return VariantResult("x", "x", "ok", rt, ct if ct is not None else rt + 20, output_ok=True)
+    flat = {"low": r(40), "medium": r(45), "high": r(50)}           # small sentence: tiny differences
+    base = r(166)
+    off_openai = next(v for v in VARIANTS if v.name == "openai_effort_none")
+    assert not _effort_works(flat)                                  # no evidence at all
+    assert _effort_works(flat, "openai_effort", None, off_openai)    # same family as the working off switch
+    assert not _effort_works(flat, "openrouter_effort", None, off_openai)
+    assert _effort_works(flat, "openai_effort", base, None)         # low clearly below the baseline
+    ignored = {"low": r(160), "medium": r(170), "high": r(165)}     # switch ignored: like the baseline
+    assert not _effort_works(ignored, "openai_effort", base, None)
