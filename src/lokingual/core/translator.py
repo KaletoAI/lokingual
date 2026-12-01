@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from . import masking, refusal
-from .llm import AuthError, BadRequest, OpenAICompatible, ProviderError, Usage
+from .llm import AuthError, BadRequest, ContentBlocked, OpenAICompatible, ProviderError, Usage
 from .memory import FAILED, REFUSED, TRANSLATED, Selection, TranslationMemory
 from .rules import RuleIndex
 
@@ -24,6 +24,40 @@ _LINE = re.compile(r"^\s*([0-9a-z]+)\s*(?:\t|\s\|\s|:\s|\s{2,})(.*)$")
 
 def estimate_tokens(text: str) -> int:
     return int(len(text) / 3.5) + 1
+
+
+def _split_blocked(batch: "Batch", error: Exception, provider, model: str, system: str, rules, memory,
+                   provider_name: str, include_reviewed: bool, outcomes: dict, log) -> tuple[int, int, int, Usage]:
+    """A content filter blocked the whole batch, usually because of one or a few texts. Halve
+    it until the blocked texts stand alone: those become REFUSED (a refusal by this model),
+    the others are translated normally."""
+    ok = ref = bad = 0
+    total = Usage()
+    stack = [batch.items]
+    while stack:
+        items = stack.pop()
+        if len(items) == 1:
+            src = items[0][1]
+            memory.set(src, f"[blocked by content policy] {error}", REFUSED, model, provider_name)
+            outcomes[src] = REFUSED
+            ref += 1
+            continue
+        half = len(items) // 2
+        for part in (items[:half], items[half:]):
+            sub = Batch(part)
+            try:
+                answer, usage = provider.chat(model, system, sub.payload(rules.context(sub.sources, memory)))
+            except ContentBlocked as e:
+                error = e
+                stack.append(part)
+                continue
+            o, r, b = apply_response(sub, answer, memory, model, provider_name, include_reviewed, outcomes)
+            ok, ref, bad = ok + o, ref + r, bad + b
+            total.prompt_tokens += usage.prompt_tokens
+            total.completion_tokens += usage.completion_tokens
+            total.reasoning_tokens += usage.reasoning_tokens
+    log(f"    → {ref} text{'s' if ref != 1 else ''} blocked, {ok} translated, {bad} failed")
+    return ok, ref, bad, total
 
 
 @dataclass
@@ -186,16 +220,21 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
                 return finish()
             try:
                 answer, usage = provider.chat(model, system, b.payload(rules.context(b.sources, memory)))
+                ok, ref, bad = apply_response(b, answer, memory, model, provider_name,
+                                              selection.include_reviewed, outcomes)
             except (AuthError, BadRequest):
                 memory.save()
                 raise
+            except ContentBlocked as e:
+                log(f"  batch {n}/{len(plan)}: blocked by the provider's content policy – "
+                    f"splitting it to find the blocked texts")
+                ok, ref, bad, usage = _split_blocked(b, e, provider, model, system, rules, memory,
+                                                     provider_name, selection.include_reviewed, outcomes, log)
             except ProviderError as e:
                 log(f"  batch {n}/{len(plan)}: {e} – skipped, will be retried next run")
                 if on_batch:                          # progress still moves on (stats unchanged)
                     on_batch(stats, n, len(batches), model)
                 continue
-            ok, ref, bad = apply_response(b, answer, memory, model, provider_name,
-                                          selection.include_reviewed, outcomes)
             memory.save()
             stats.ok, stats.refused, stats.failed = stats.ok + ok, stats.refused + ref, stats.failed + bad
             stats.batches += 1

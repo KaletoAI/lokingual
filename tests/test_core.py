@@ -141,3 +141,50 @@ def test_long_last_output_kept(tmp_path):
     mem = TranslationMemory(str(tmp_path / "m.json"), "de")
     mem.set("x " * 600, "y " * 600, "failed", "m")
     assert len(mem.get("x " * 600)["last_output"]) == 1200
+
+
+def test_content_policy_block_isolates_blocked_texts(tmp_path):
+    from lokingual.core.llm import ContentBlocked
+
+    class Filtering:
+        calls = 0
+
+        def chat(self, model, system, user):
+            Filtering.calls += 1
+            lines = [l for l in user.splitlines() if not l.startswith("#")]
+            if any("BAD" in l for l in lines):
+                raise ContentBlocked("blocked by the provider's content policy (403)")
+            return "\n".join(l.split("\t")[0] + "\tDE " + l.split("\t")[1] for l in lines), Usage(10, 10)
+
+    mem = TranslationMemory(str(tmp_path / "m.json"), "de")
+    texts = ["fine one", "fine two", "BAD three", "fine four", "fine five", "BAD six"]
+    st = translate(_units(*texts), mem, Filtering(), ["m"], language="German", log=lambda *_: None)
+    assert st.ok == 4 and st.refused == 2
+    assert mem.status("BAD three") == "refused" and mem.status("BAD six") == "refused"
+    assert mem.translation("fine one") == "DE fine one"
+    assert set(st.refused_texts) == {"BAD three", "BAD six"}
+    assert Filtering.calls <= 2 * len(texts)
+
+
+def test_policy_403_is_not_an_auth_error(monkeypatch):
+    import io, urllib.error, urllib.request
+    from lokingual.core.llm import ContentBlocked, AuthError, OpenAICompatible
+    body = b'{"error":{"code":"policy_violation","message":"The request was blocked by a safety policy."}}'
+
+    def fake(req, timeout=0):
+        raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(body))
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
+    try:
+        OpenAICompatible("http://h/v1", "k").chat("m", "s", "u")
+    except ContentBlocked:
+        pass
+    else:
+        raise AssertionError("expected ContentBlocked")
+
+    def fake_auth(req, timeout=0):
+        raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(b'{"error":"invalid api key"}'))
+    monkeypatch.setattr(urllib.request, "urlopen", fake_auth)
+    try:
+        OpenAICompatible("http://h/v1", "k").chat("m", "s", "u")
+    except AuthError as e:
+        assert not isinstance(e, ContentBlocked)

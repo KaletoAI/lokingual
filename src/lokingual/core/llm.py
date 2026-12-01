@@ -17,6 +17,21 @@ class AuthError(ProviderError):
     pass
 
 
+class ContentBlocked(ProviderError):
+    """The provider's content/safety filter blocked the request (not an authentication problem).
+    Treated like a refusal of the texts in the request."""
+
+
+_POLICY = ("policy", "safety", "content_filter", "content filter", "moderation", "flagged")
+
+
+def _is_policy_block(status: int, body: str) -> bool:
+    if status not in (400, 403, 422, 451):
+        return False
+    low = body.lower()
+    return any(word in low for word in _POLICY)
+
+
 class BadRequest(ProviderError):
     pass
 
@@ -146,7 +161,10 @@ class OpenAICompatible:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 raw = r.read()
         except urllib.error.HTTPError as e:
-            msg = e.read().decode("utf-8", "replace")[:300]
+            full = e.read().decode("utf-8", "replace")
+            msg = full[:300]
+            if _is_policy_block(e.code, full):
+                raise ContentBlocked(f"blocked by the provider's content policy ({e.code}): {msg}") from None
             if e.code in (401, 403):
                 raise AuthError(f"access denied ({e.code}): {msg}") from None
             if e.code in (400, 404, 422):
