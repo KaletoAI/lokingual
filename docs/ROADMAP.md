@@ -76,6 +76,12 @@
 
 ## Later
 
+- **Text in graphics:** find textures/UI images that contain text (OCR over the game's/mods' image
+  folders), translate the text, and let an image model redraw the image with the translated text
+  (same style, font size and layout); review side by side before deploying. Notes: needs a per-game
+  way to ship replaced images (RimWorld has no per-language textures – a translation mod overriding
+  the texture path affects all languages); keep originals, show cost per image beforehand.
+
 - Engine plugins for games without mods: Ren'Py, RPG Maker MV/MZ, Unity (I2 Localization, XUnity.AutoTranslator text files)
 - More game plugins (e.g. Kenshi)
 - Mod manager integration
