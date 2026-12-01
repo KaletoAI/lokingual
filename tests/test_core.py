@@ -1,0 +1,96 @@
+from lokingual.core import masking, refusal
+from lokingual.core.memory import REFUSED, REVIEWED, STALE, TRANSLATED, TranslationMemory
+from lokingual.core.translator import Batch, apply_response, make_batches, translate
+from lokingual.core.llm import Usage
+from lokingual.core.units import TextUnit
+
+
+def test_mask_roundtrip():
+    src = "[INITIATOR_nameDef] talked to [RECIPIENT_nameDef] about {0}."
+    m, inv = masking.mask(src)
+    assert m == "[A_nameDef] talked to [B_nameDef] about {0}."
+    assert masking.unmask("[A_nameDef] sprach mit [B_nameDef] über {0}.", inv) == \
+        "[INITIATOR_nameDef] sprach mit [RECIPIENT_nameDef] über {0}."
+
+
+def test_placeholders_ok_allows_gender_switch():
+    assert masking.placeholders_ok("{0} saw [PAWN_nameDef]", "{0} sah [PAWN_nameDef] {PAWN_gender ? ihn : sie}")
+    assert not masking.placeholders_ok("{0} saw it", "sah es")
+
+
+def test_refusal_detection():
+    assert refusal.line_problem("Hello there", "I'm sorry, I can't help with that.") == "refused"
+    assert refusal.line_problem("Hello there", "Es tut mir leid, ich kann das nicht übersetzen.") == "refused"
+    assert refusal.line_problem("I'm sorry, darling", "Es tut mir leid, Liebling") is None   # source says it too
+    assert refusal.line_problem("A very long sentence with many words in it", "Ja") == "failed"
+    assert refusal.batch_refused("I cannot assist with this request.", 0, 10)
+
+
+def _units(*texts):
+    return [TextUnit("mod", "keyed", f"K{i}", t) for i, t in enumerate(texts)]
+
+
+def test_memory_stale_and_review(tmp_path):
+    mem = TranslationMemory(str(tmp_path / "m.json"), "de")
+    u = _units("Hello")
+    mem.sync(u)
+    mem.set("Hello", "Hallo", REVIEWED)
+    mem.set("Hello", "Servus", TRANSLATED)              # must not overwrite reviewed
+    assert mem.translation("Hello") == "Hallo"
+    changed = [TextUnit("mod", "keyed", "K0", "Hello!")]
+    assert mem.sync(changed) == 1
+    assert mem.status("Hello!") == STALE
+    assert mem.get("Hello!")["suggestion"] == "Hallo"
+    assert mem.pending(changed, "m1") == ["Hello!"]
+
+
+def test_refused_goes_to_fallback(tmp_path):
+    mem = TranslationMemory(str(tmp_path / "m.json"), "de")
+    units = _units("one apple", "two apples")
+    mem.set("one apple", "I'm sorry, I can't", REFUSED, "strict")
+    assert mem.pending(units, "strict") == ["two apples"]
+    assert set(mem.pending(units, "loose")) == {"one apple", "two apples"}
+
+
+class FakeProvider:
+    def __init__(self, answers):
+        self.answers, self.calls = answers, []
+
+    def chat(self, model, system, user):
+        self.calls.append(model)
+        return self.answers[model](user), Usage(10, 10)
+
+
+def test_translate_with_fallback_chain(tmp_path):
+    mem = TranslationMemory(str(tmp_path / "m.json"), "de")
+    units = _units("Get [INITIATOR_nameDef] a drink", "Good morning")
+
+    def strict(payload):
+        lines = payload.splitlines()
+        # refuses the first line, translates the second
+        return f"{lines[0].split(chr(9))[0]}\tI'm sorry, I can't translate this.\n" \
+               f"{lines[1].split(chr(9))[0]}\tGuten Morgen"
+
+    def loose(payload):
+        i, t = payload.splitlines()[0].split("\t")
+        assert t == "Get [A_nameDef] a drink"            # masked on the wire
+        return f"{i}\tHol [A_nameDef] einen Drink"
+
+    prov = FakeProvider({"strict": strict, "loose": loose})
+    st = translate(units, mem, prov, ["strict", "loose"], language="German", log=lambda *_: None)
+    assert prov.calls == ["strict", "loose"]
+    assert st.ok == 2 and st.refused == 1
+    assert mem.translation("Get [INITIATOR_nameDef] a drink") == "Hol [INITIATOR_nameDef] einen Drink"
+    assert mem.translation("Good morning") == "Guten Morgen"
+
+
+def test_batch_size():
+    bs = make_batches(["x" * 350] * 10, token_budget=300)
+    assert len(bs) == 5 and all(len(b.items) == 2 for b in bs)
+
+
+def test_missing_line_and_broken_placeholder(tmp_path):
+    mem = TranslationMemory(str(tmp_path / "m.json"), "de")
+    b = make_batches(["Hi {0}", "Bye"], 1000)[0]
+    ok, ref, bad = apply_response(b, "0\tHallo", mem, "m")       # placeholder lost, 2nd missing
+    assert (ok, ref, bad) == (0, 0, 2)

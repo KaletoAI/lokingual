@@ -1,0 +1,57 @@
+# Lokingual
+
+Translate games and game mods with LLMs. It is token-efficient, plugin-based and
+keeps a translation memory.
+
+> Named after Loki, the silver-tongued shapeshifter: it turns text into another language.
+
+## Features
+
+- **Token-efficient.** Each unique string is sent once. A translation memory makes sure nothing is ever
+  sent twice. Placeholders are shortened (`[INITIATOR_nameDef]` → `[A_nameDef]`) and the batch format
+  is compact.
+- **Every string has a status:** `open`, `translated`, `reviewed`, `refused`, `failed` or `stale`.
+  - When a model refuses or answers with something that isn't a translation, the string is marked
+    `refused` instead of saving the refusal text. The next model in the fallback chain picks it up.
+  - When a mod changes a string, the old translation becomes a suggestion and only that string is
+    translated again.
+- **Any OpenAI-compatible endpoint:** LiteLLM proxy, OpenAI, Ollama, LM Studio, koboldcpp, vLLM and others.
+- **API keys live in the system keyring:** Secret Service/KWallet on Linux, Credential Manager on Windows.
+  They are never stored in config files.
+- **Game plugins** find the game, extract its texts and deploy the translation.
+  - Included: **RimWorld**.
+
+## Install (from source)
+
+```bash
+uv venv && uv pip install -e ".[dev]"
+```
+
+## Quick start
+
+```bash
+lokingual games                                   # detected games
+lokingual provider add hub http://192.168.1.10:4000/v1
+lokingual key set hub                             # prompts for the key, stores it in the keyring
+lokingual scan rimworld
+lokingual status rimworld
+lokingual translate rimworld --model MODEL --fallback OTHER_MODEL --mods "Dirty Talk" --max 1
+lokingual build rimworld                          # writes the translation mod, backs up the old one
+```
+
+## Data locations
+
+| | Linux | Windows |
+|---|---|---|
+| Settings | `~/.config/lokingual/config.json` | `%APPDATA%\lokingual` |
+| Scans and translation memory | `~/.local/share/lokingual/<game>/` | `%LOCALAPPDATA%\lokingual` |
+
+The repository contains only the tool. Never commit mod texts, translation memories or keys.
+
+## Roadmap
+
+See [docs/ROADMAP.md](docs/ROADMAP.md).
+
+## License
+
+MIT
