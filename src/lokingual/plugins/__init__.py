@@ -31,4 +31,7 @@ def load_plugins() -> dict[str, GamePlugin]:
     if "rimworld" not in found:                 # running from source without install
         from .rimworld import RimWorldPlugin
         found["rimworld"] = RimWorldPlugin()
+    if "rpgmaker" not in found:
+        from .rpgmaker import RpgMakerPlugin
+        found["rpgmaker"] = RpgMakerPlugin()
     return found

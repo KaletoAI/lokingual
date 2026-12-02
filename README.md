@@ -19,7 +19,10 @@ keeps a translation memory.
 - **API keys live in the system keyring:** Secret Service/KWallet on Linux, Credential Manager on Windows.
   They are never stored in config files.
 - **Game plugins** find the game, extract its texts and deploy the translation.
-  - Included: **RimWorld**.
+  - Included: **RimWorld** and **RPG Maker MV/MZ**.
+  - RPG Maker: set the game folder with `lokingual set-path rpgmaker /path/to/game`. Games that use
+    SRD_TranslationEngine get the translation as a new language in the game's options menu; other games
+    get their data files replaced. Every changed file is kept in `lokingual_original/` inside the game.
 
 ## Install (from source)
 

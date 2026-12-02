@@ -1,0 +1,1765 @@
+"""RPG Maker MV and MZ plugin: extracts dialogue, database entries, system terms,
+SRD custom interface strings, TextStore.js entries and JEF quests, and builds translations
+either via SRD_TranslationEngine + Lokingual JS overlay or in-place in data/*.json."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import tempfile
+from typing import Iterator
+
+from ...core.fsutil import atomic_write_json, atomic_write_text
+from ...core.memory import TranslationMemory
+from ...core.units import ModInfo, TextUnit
+from ..base import BuildResult, GameInstall, GamePlugin, inside
+from .codes import decode, encode, is_translatable, looks_like_script
+from .srd import (
+    SrdConfig,
+    active_plugins,
+    notetag_fields,
+    parse_notetags,
+    read_srd_config,
+    render_overlay_js,
+    update_plugins_js,
+)
+from .textstore import parse_textstore
+
+__all__ = [
+    "LANGUAGES",
+    "RpgMakerPlugin",
+    "decode",
+    "encode",
+    "is_translatable",
+    "source_languages",
+]
+
+LANGUAGES: dict[str, str] = {
+    "de": "Deutsch",
+    "en": "English",
+    "fr": "Français",
+    "es": "Español",
+    "it": "Italiano",
+    "pl": "Polski",
+    "ru": "Русский",
+    "pt-br": "Português (Brasil)",
+    "ja": "日本語",
+    "ko": "한국어",
+    "zh": "简体中文",
+    "nl": "Nederlands",
+    "cs": "Čeština",
+    "tr": "Türkçe",
+    "uk": "Українська",
+    "sv": "Svenska",
+}
+
+ORIG_DIR_NAME = "lokingual_original"
+MANIFEST_NAME = "manifest.json"
+
+DB_FILES: tuple[str, ...] = (
+    "Actors.json",
+    "Classes.json",
+    "Skills.json",
+    "Items.json",
+    "Weapons.json",
+    "Armors.json",
+    "Enemies.json",
+    "States.json",
+)
+DB_GLOBALS: dict[str, str] = {
+    "Actors.json": "$dataActors",
+    "Classes.json": "$dataClasses",
+    "Skills.json": "$dataSkills",
+    "Items.json": "$dataItems",
+    "Weapons.json": "$dataWeapons",
+    "Armors.json": "$dataArmors",
+    "Enemies.json": "$dataEnemies",
+    "States.json": "$dataStates",
+}
+DB_FIELDS: tuple[str, ...] = (
+    "name",
+    "nickname",
+    "profile",
+    "description",
+    "message1",
+    "message2",
+    "message3",
+    "message4",
+)
+SYSTEM_LIST_FIELDS: tuple[str, ...] = (
+    "elements",
+    "skillTypes",
+    "weaponTypes",
+    "armorTypes",
+    "equipTypes",
+)
+
+_SAFE_CODE_RE = re.compile(r"[A-Za-z0-9_-]+")
+_MAP_FILE_RE = re.compile(r"^Map(\d+)\.json$")
+_MV_VER_RE = re.compile(r"rpg_core\.js\s+v([0-9]+(?:\.[0-9A-Za-z._-]+)*)")
+_MZ_VER_RE = re.compile(r"rmmz_core\.js\s+v([0-9]+(?:\.[0-9A-Za-z._-]+)*)")
+_SLASH_REGEX_RE = re.compile(r"^/.+/[gimsuy]*\Z")
+_REGEX_META = frozenset(r"\^$.|?*+()[]{}")
+
+
+# --------------------------------------------------------- original backup I/O
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _atomic_write_bytes(path: str, data: bytes) -> None:
+    parent = os.path.dirname(path) or "."
+    basename = os.path.basename(path)
+    os.makedirs(parent, exist_ok=True)
+    fd = tempfile.NamedTemporaryFile("wb", dir=parent, prefix="." + basename + ".", suffix=".tmp", delete=False)
+    tmp = fd.name
+    try:
+        try:
+            fd.write(data)
+            fd.flush()
+            os.fsync(fd.fileno())
+        finally:
+            fd.close()
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _norm_rel(rel: str) -> str:
+    s = (rel or "").replace("\\", "/").strip("/")
+    parts = s.split("/") if s else []
+    if not parts or any(p in ("", ".", "..") for p in parts) or parts[0] == ORIG_DIR_NAME:
+        raise ValueError(f"Invalid relative game path: {rel!r}")
+    return "/".join(parts)
+
+
+def _checked_paths(root: str, rel: str) -> tuple[str, str, str]:
+    """Return ``(norm_rel, game_path, orig_path)`` after verifying containment inside ``root``."""
+    norm = _norm_rel(rel)
+    parts = norm.split("/")
+    game_path = os.path.join(root, *parts)
+    orig_root = os.path.join(root, ORIG_DIR_NAME)
+    orig_path = os.path.join(orig_root, *parts)
+    if not inside(game_path, root) or os.path.realpath(game_path) == os.path.realpath(root):
+        raise ValueError(f"Path escapes game root: {game_path}")
+    if os.path.lexists(orig_root) and os.path.islink(orig_root):
+        raise ValueError(f"Backup folder must not be a symlink: {orig_root}")
+    if not inside(orig_path, orig_root) or os.path.realpath(orig_path) == os.path.realpath(orig_root):
+        raise ValueError(f"Backup path escapes backup folder: {orig_path}")
+    return norm, game_path, orig_path
+
+
+def _manifest_path(root: str) -> str:
+    orig_root = os.path.join(root, ORIG_DIR_NAME)
+    mp = os.path.join(orig_root, MANIFEST_NAME)
+    if os.path.lexists(orig_root) and os.path.islink(orig_root):
+        raise ValueError(f"Backup folder must not be a symlink: {orig_root}")
+    if not inside(mp, orig_root):
+        raise ValueError(f"Manifest path escapes backup folder: {mp}")
+    return mp
+
+
+def _load_manifest_state(root: str) -> tuple[dict[str, str], set[str]]:
+    """Return ``(files_sha_map, created_set)`` from ``lokingual_original/manifest.json``."""
+    mp = _manifest_path(root)
+    if not os.path.isfile(mp) or os.path.islink(mp):
+        return {}, set()
+    try:
+        with open(mp, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}, set()
+    if not isinstance(data, dict):
+        return {}, set()
+    raw_created = data.get("created")
+    created = {x for x in raw_created if isinstance(x, str)} if isinstance(raw_created, list) else set()
+    if isinstance(data.get("files"), dict):
+        files = {k: v for k, v in data["files"].items() if isinstance(k, str) and isinstance(v, str)}
+    else:
+        files = {k: v for k, v in data.items() if k != "created" and isinstance(k, str) and isinstance(v, str)}
+    return files, created
+
+
+def _prune_empty_dirs(start_dir: str, stop_root: str) -> None:
+    cur = start_dir
+    stop_real = os.path.realpath(stop_root)
+    while cur and inside(cur, stop_root):
+        try:
+            os.rmdir(cur)
+        except OSError:
+            break
+        if os.path.realpath(cur) == stop_real:
+            break
+        cur = os.path.dirname(cur)
+
+
+def _save_manifest_state(root: str, files: dict[str, str], created: set[str]) -> None:
+    mp = _manifest_path(root)
+    orig_root = os.path.join(root, ORIG_DIR_NAME)
+    if os.path.lexists(mp) and os.path.islink(mp):
+        raise ValueError(f"Refusing to overwrite symlink manifest: {mp}")
+    if not files and not created:
+        if os.path.isfile(mp):
+            try:
+                os.unlink(mp)
+            except OSError:
+                pass
+        _prune_empty_dirs(orig_root, orig_root)
+        return
+    payload: dict = dict(files)
+    if created:
+        payload["created"] = sorted(created)
+    atomic_write_json(mp, payload, indent=2)
+
+
+def _read(root: str, rel: str) -> bytes:
+    """Read ``rel`` under ``root`` from ``lokingual_original/`` if backed up.
+
+    When the live game file differs from ``manifest.json`` (e.g. after a game update),
+    the current game file becomes the new original and replaces the backup copy.
+    Files newly created by Lokingual (listed in ``created``) raise ``FileNotFoundError``
+    unless externally replaced. Never writes anything when ``lokingual_original/`` has no entry.
+    """
+    norm, game_path, orig_path = _checked_paths(root, rel)
+    orig_root = os.path.join(root, ORIG_DIR_NAME)
+    if os.path.isdir(orig_root):
+        files, created = _load_manifest_state(root)
+        if norm in created:
+            if os.path.isfile(game_path) and not os.path.islink(game_path):
+                with open(game_path, "rb") as f:
+                    game_bytes = f.read()
+                cur_sha = _sha256_bytes(game_bytes)
+                if files.get(norm) == cur_sha:
+                    raise FileNotFoundError(game_path)
+                # Replaced externally -> becomes a real original
+                created.discard(norm)
+                _atomic_write_bytes(orig_path, game_bytes)
+                files[norm] = cur_sha
+                _save_manifest_state(root, files, created)
+                return game_bytes
+            raise FileNotFoundError(game_path)
+
+        if os.path.lexists(orig_path):
+            if os.path.islink(orig_path):
+                raise ValueError(f"Refusing to read symlink in backup folder: {orig_path}")
+            if os.path.isfile(orig_path):
+                if os.path.isfile(game_path) and not os.path.islink(game_path):
+                    with open(game_path, "rb") as f:
+                        game_bytes = f.read()
+                    cur_sha = _sha256_bytes(game_bytes)
+                    if files.get(norm) == cur_sha:
+                        with open(orig_path, "rb") as f:
+                            return f.read()
+                    _atomic_write_bytes(orig_path, game_bytes)
+                    files[norm] = cur_sha
+                    _save_manifest_state(root, files, created)
+                    return game_bytes
+                with open(orig_path, "rb") as f:
+                    return f.read()
+
+    with open(game_path, "rb") as f:
+        return f.read()
+
+
+def _read_json(root: str, rel: str):
+    return json.loads(_read(root, rel).decode("utf-8-sig"))
+
+
+def _ensure_backup(norm: str, game_path: str, orig_path: str, files: dict[str, str], created: set[str]) -> None:
+    if os.path.lexists(game_path) and os.path.islink(game_path):
+        raise ValueError(f"Refusing to modify symlink game file: {game_path}")
+    if os.path.lexists(orig_path) and os.path.islink(orig_path):
+        raise ValueError(f"Refusing to write symlink backup file: {orig_path}")
+    if norm in created:
+        if os.path.isfile(game_path):
+            with open(game_path, "rb") as f:
+                cur_bytes = f.read()
+            if files.get(norm) != _sha256_bytes(cur_bytes):
+                created.discard(norm)
+                _atomic_write_bytes(orig_path, cur_bytes)
+        return
+    if not os.path.isfile(orig_path):
+        if os.path.isfile(game_path):
+            with open(game_path, "rb") as f:
+                _atomic_write_bytes(orig_path, f.read())
+        else:
+            created.add(norm)
+    elif os.path.isfile(game_path):
+        with open(game_path, "rb") as f:
+            cur_bytes = f.read()
+        if files.get(norm) != _sha256_bytes(cur_bytes):
+            _atomic_write_bytes(orig_path, cur_bytes)
+
+
+def _write_bytes_with_backup(root: str, rel: str, data: bytes, files: dict[str, str], created: set[str]) -> None:
+    norm, game_path, orig_path = _checked_paths(root, rel)
+    _ensure_backup(norm, game_path, orig_path, files, created)
+    _atomic_write_bytes(game_path, data)
+    files[norm] = _sha256_bytes(data)
+    _save_manifest_state(root, files, created)
+
+
+def _write_compact_json_with_backup(root: str, rel: str, payload, files: dict[str, str], created: set[str]) -> None:
+    norm, game_path, orig_path = _checked_paths(root, rel)
+    _ensure_backup(norm, game_path, orig_path, files, created)
+    text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    atomic_write_text(game_path, text)
+    with open(game_path, "rb") as f:
+        files[norm] = _sha256_bytes(f.read())
+    _save_manifest_state(root, files, created)
+
+
+def _cleanup_unwritten_manifest_files(
+    root: str, files: dict[str, str], created: set[str], written_rels: set[str]
+) -> None:
+    """Restore backed-up files (and delete newly created files) that were in the manifest
+    but not written during the current build."""
+    orig_root = os.path.join(root, ORIG_DIR_NAME)
+    tracked = sorted(set(files) | set(created))
+    changed = False
+    for rel in tracked:
+        if rel in written_rels:
+            continue
+        norm, game_path, orig_path = _checked_paths(root, rel)
+        if norm in created:
+            if os.path.lexists(game_path):
+                if os.path.islink(game_path):
+                    raise ValueError(f"Refusing to delete symlink game file: {game_path}")
+                if os.path.isfile(game_path):
+                    os.unlink(game_path)
+            created.discard(norm)
+            files.pop(norm, None)
+            changed = True
+            continue
+
+        expected_sha = files.pop(norm, None)
+        changed = True
+        if os.path.lexists(orig_path):
+            if os.path.islink(orig_path):
+                raise ValueError(f"Refusing to read symlink backup file: {orig_path}")
+            if os.path.isfile(orig_path):
+                restore = True
+                if os.path.isfile(game_path) and not os.path.islink(game_path):
+                    with open(game_path, "rb") as f:
+                        cur_sha = _sha256_bytes(f.read())
+                    if expected_sha is not None and cur_sha != expected_sha:
+                        restore = False
+                if restore:
+                    if os.path.lexists(game_path) and os.path.islink(game_path):
+                        raise ValueError(f"Refusing to overwrite symlink game file: {game_path}")
+                    with open(orig_path, "rb") as f:
+                        _atomic_write_bytes(game_path, f.read())
+                os.unlink(orig_path)
+                _prune_empty_dirs(os.path.dirname(orig_path), orig_root)
+
+    if changed:
+        _save_manifest_state(root, files, created)
+
+
+# --------------------------------------------------------- engine & SRD helpers
+def _read_optional(root: str, rel: str) -> bytes | None:
+    try:
+        return _read(root, rel)
+    except (OSError, ValueError):
+        return None
+
+
+def _srd_config(install: GameInstall) -> SrdConfig:
+    if "srd" in install.extra and not install.extra["srd"]:
+        return SrdConfig(active=False, source_language="Original", languages=[])
+    cfg = read_srd_config(_read_optional(install.path, "js/plugins.js"))
+    if not cfg.active:
+        return SrdConfig(active=False, source_language="Original", languages=[])
+    return cfg
+
+
+def source_languages(install: GameInstall) -> list[str]:
+    """Available source languages for ``install``: Original name first, followed by SRD ``Languages``."""
+    cfg = _srd_config(install)
+    return [cfg.source_language, *cfg.languages]
+
+
+def _resolve_source_language(install: GameInstall, settings: dict | None) -> tuple[str, str, bool]:
+    """Return ``(orig_lang, chosen_lang, has_english_ref)`` or raise ``ValueError`` if invalid."""
+    cfg = _srd_config(install)
+    valid = [cfg.source_language, *cfg.languages]
+    req = str((settings or {}).get("source_language") or "").strip()
+    if not req or req == cfg.source_language:
+        chosen = cfg.source_language
+    elif req in cfg.languages:
+        chosen = req
+    else:
+        raise ValueError(f"Unknown source_language {req!r}. Valid values: {', '.join(valid)}")
+    has_en_ref = cfg.active and chosen == cfg.source_language and "English" in cfg.languages
+    return cfg.source_language, chosen, has_en_ref
+
+
+def _load_srd_translations(root: str) -> dict[str, dict]:
+    raw = _read_optional(root, "data/Translations.json")
+    if not raw:
+        return {"msg": {}, "cmd": {}, "terms": {}, "custom": {}}
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))
+    except ValueError:
+        return {"msg": {}, "cmd": {}, "terms": {}, "custom": {}}
+    if not isinstance(data, dict):
+        return {"msg": {}, "cmd": {}, "terms": {}, "custom": {}}
+    return {
+        "msg": data.get("msg") if isinstance(data.get("msg"), dict) else {},
+        "cmd": data.get("cmd") if isinstance(data.get("cmd"), dict) else {},
+        "terms": data.get("terms") if isinstance(data.get("terms"), dict) else {},
+        "custom": data.get("custom") if isinstance(data.get("custom"), dict) else {},
+    }
+
+
+def _valid_custom_value(val) -> str:
+    if isinstance(val, str) and val and not _SLASH_REGEX_RE.match(val):
+        return val
+    return ""
+
+
+def _norm_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _detect_engine_and_version(root: str, sys_data: dict) -> tuple[str, str]:
+    mz_raw = _read_optional(root, "js/rmmz_core.js")
+    if mz_raw is not None:
+        head = mz_raw[:4096].decode("utf-8-sig", errors="replace")
+        m = _MZ_VER_RE.search(head)
+        return "MZ", f"MZ {m.group(1)}" if m else "MZ"
+    mv_raw = _read_optional(root, "js/rpg_core.js")
+    if mv_raw is not None:
+        head = mv_raw[:4096].decode("utf-8-sig", errors="replace")
+        m = _MV_VER_RE.search(head)
+        return "MV", f"MV {m.group(1)}" if m else "MV"
+    if os.path.basename(root).lower() == "www":
+        return "MV", "MV"
+    if "advanced" in sys_data or "effectSize" in sys_data:
+        return "MZ", "MZ"
+    return "MV", "MV"
+
+
+def _map_files(root: str) -> list[str]:
+    data_dir = os.path.join(root, "data")
+    if not os.path.isdir(data_dir) or not inside(data_dir, root):
+        return []
+    try:
+        names = os.listdir(data_dir)
+    except OSError:
+        return []
+    matched: list[tuple[int, str]] = []
+    for fn in names:
+        m = _MAP_FILE_RE.match(fn)
+        if not m:
+            continue
+        full = os.path.join(data_dir, fn)
+        if inside(full, root) and os.path.isfile(full):
+            matched.append((int(m.group(1)), fn))
+    matched.sort()
+    return [fn for _, fn in matched]
+
+
+# ---------------------------------------------------------------------- plugin
+class RpgMakerPlugin(GamePlugin):
+    id = "rpgmaker"
+    name = "RPG Maker MV/MZ"
+    languages = LANGUAGES
+
+    def __init__(self) -> None:
+        self._settings: dict = {}
+
+    def source_languages(self, install: GameInstall) -> list[str]:
+        return source_languages(install)
+
+    # ------------------------------------------------------------------ detect
+    def detect(self, settings: dict) -> list[GameInstall]:
+        if isinstance(settings, dict):
+            self._settings = dict(settings)
+        raw_path = settings.get("game_path") if isinstance(settings, dict) else ""
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return []
+        base = os.path.realpath(os.path.expanduser(raw_path.strip()))
+        if not os.path.isdir(base):
+            return []
+        for cand in (os.path.join(base, "www"), base):
+            if not inside(cand, base) or not os.path.isdir(cand):
+                continue
+            root = os.path.realpath(cand)
+            sys_file = os.path.join(root, "data", "System.json")
+            if not inside(sys_file, root) or not os.path.isfile(sys_file):
+                continue
+            try:
+                sys_data = _read_json(root, "data/System.json")
+            except (OSError, ValueError):
+                continue
+            if not isinstance(sys_data, dict):
+                continue
+            engine, version = _detect_engine_and_version(root, sys_data)
+            title = sys_data.get("gameTitle")
+            title_str = title if isinstance(title, str) else ""
+            srd_cfg = read_srd_config(_read_optional(root, "js/plugins.js"))
+            return [
+                GameInstall(
+                    plugin_id=self.id,
+                    path=root,
+                    version=version,
+                    extra={"engine": engine, "title": title_str, "srd": srd_cfg.active},
+                )
+            ]
+        return []
+
+    # --------------------------------------------------------------- list_mods
+    def begin_scan(self, install: GameInstall, settings: dict) -> None:
+        self._settings = dict(settings) if isinstance(settings, dict) else {}
+        _resolve_source_language(install, self._settings)
+
+    def list_mods(self, install: GameInstall, settings: dict) -> list[ModInfo]:
+        self._settings = dict(settings) if isinstance(settings, dict) else {}
+        _resolve_source_language(install, self._settings)
+        raw_title = install.extra.get("title")
+        if isinstance(raw_title, str) and raw_title.strip():
+            title = raw_title.strip()
+        else:
+            folder = os.path.dirname(install.path) if os.path.basename(install.path).lower() == "www" else install.path
+            title = os.path.basename(folder) or self.name
+
+        mods: list[ModInfo] = []
+        candidates = [
+            ("dialogue", f"{title} – Dialogue", self._iter_dialogue),
+            ("database", f"{title} – Database", self._iter_database),
+        ]
+        if install.extra.get("srd"):
+            candidates.extend([
+                ("interface", f"{title} – Interface", self._iter_interface),
+                ("textstore", f"{title} – TextStore", self._iter_textstore),
+                ("quests", f"{title} – Quests", self._iter_quests),
+            ])
+        for mod_id, mod_label, gen_fn in candidates:
+            if any(u.translatable for u in gen_fn(install, self._settings, mod_id=mod_id)):
+                mods.append(ModInfo(mod_id=mod_id, name=mod_label, path=install.path))
+        return mods
+
+    # ----------------------------------------------------------------- extract
+    def extract(self, install: GameInstall, mod: ModInfo, settings: dict | None = None) -> list[TextUnit]:
+        eff_settings = self._settings if settings is None else settings
+        _resolve_source_language(install, eff_settings)
+        if mod.mod_id == "dialogue":
+            return list(self._iter_dialogue(install, eff_settings, mod_id=mod.mod_id))
+        if mod.mod_id == "database":
+            return list(self._iter_database(install, eff_settings, mod_id=mod.mod_id))
+        if install.extra.get("srd"):
+            if mod.mod_id == "interface":
+                return list(self._iter_interface(install, eff_settings, mod_id=mod.mod_id))
+            if mod.mod_id == "textstore":
+                return list(self._iter_textstore(install, eff_settings, mod_id=mod.mod_id))
+            if mod.mod_id == "quests":
+                return list(self._iter_quests(install, eff_settings, mod_id=mod.mod_id))
+        return []
+
+    @staticmethod
+    def _make_unit(
+        mod_id: str,
+        kind: str,
+        key: str,
+        orig_text: str,
+        context: str,
+        rel_file: str,
+        orig_lang: str,
+        chosen_lang: str,
+        has_en_ref: bool,
+        *,
+        srd_key: str | None = None,
+        srd_table: dict | None = None,
+        notetag_map: dict[str, dict[str, str]] | None = None,
+        notetag_field: str | None = None,
+        alt_lookup=None,
+        extra_fields: dict | None = None,
+        max_lines: int | None = None,
+    ) -> TextUnit | None:
+        if not orig_text or not orig_text.strip():
+            return None
+
+        def lookup_lang(lang_name: str) -> str:
+            if alt_lookup is not None:
+                val = alt_lookup(lang_name)
+                return val if isinstance(val, str) and val else ""
+            if srd_table is not None and srd_key is not None:
+                entry = srd_table.get(srd_key)
+                if isinstance(entry, dict):
+                    val = entry.get(lang_name)
+                    if isinstance(val, str) and val:
+                        return val
+            elif notetag_map is not None and notetag_field is not None:
+                entry = notetag_map.get(lang_name)
+                if isinstance(entry, dict):
+                    val = entry.get(notetag_field)
+                    if isinstance(val, str) and val:
+                        return val
+            return ""
+
+        if chosen_lang != orig_lang:
+            alt = lookup_lang(chosen_lang)
+            if alt:
+                raw_source = alt
+                actual_lang = chosen_lang
+            else:
+                raw_source = orig_text
+                actual_lang = orig_lang
+        else:
+            raw_source = orig_text
+            actual_lang = orig_lang
+
+        extra: dict = {"file": rel_file, "source_lang": actual_lang}
+        if srd_key is not None:
+            extra["srd"] = srd_key
+        if extra_fields:
+            extra.update(extra_fields)
+        if max_lines is not None:
+            extra["max_lines"] = max_lines
+        if has_en_ref:
+            en_val = lookup_lang("English")
+            if en_val:
+                extra["reference"] = {"English": en_val}
+
+        encoded = encode(raw_source)
+        return TextUnit(
+            mod_id=mod_id,
+            kind=kind,
+            key=key,
+            source=encoded,
+            context=context,
+            extra=extra,
+            translatable=is_translatable(encoded) and not looks_like_script(raw_source),
+        )
+
+    def _iter_event_list(
+        self,
+        cmd_list: list,
+        mod_id: str,
+        key_prefix: str,
+        rel_file: str,
+        is_mz: bool,
+        srd_active: bool,
+        orig_lang: str,
+        chosen_lang: str,
+        has_en_ref: bool,
+        srd_trans: dict[str, dict],
+    ) -> Iterator[TextUnit]:
+        msg_table = srd_trans["msg"]
+        cmd_table = srd_trans["cmd"]
+        n = len(cmd_list)
+        ci = 0
+        while ci < n:
+            cmd = cmd_list[ci]
+            if not isinstance(cmd, dict):
+                ci += 1
+                continue
+            code = cmd.get("code")
+            params = cmd.get("parameters")
+            if not isinstance(params, list):
+                params = []
+
+            if code == 101:
+                if is_mz and not srd_active and len(params) > 4 and isinstance(params[4], str):
+                    u_spk = self._make_unit(
+                        mod_id, "speaker", f"{key_prefix}/i{ci}/speaker", params[4], "name",
+                        rel_file, orig_lang, chosen_lang, False,
+                    )
+                    if u_spk is not None:
+                        yield u_spk
+                lines: list[str] = []
+                end_ci = ci + 1
+                while end_ci < n and isinstance(cmd_list[end_ci], dict) and cmd_list[end_ci].get("code") == 401:
+                    p401 = cmd_list[end_ci].get("parameters")
+                    line = p401[0] if isinstance(p401, list) and p401 and isinstance(p401[0], str) else ""
+                    lines.append(line)
+                    end_ci += 1
+                if lines:
+                    joined = "\n".join(lines)
+                    u_msg = self._make_unit(
+                        mod_id, "message", f"{key_prefix}/i{ci}", joined, "dialogue",
+                        rel_file, orig_lang, chosen_lang, has_en_ref,
+                        srd_key=joined, srd_table=msg_table, max_lines=4,
+                    )
+                    if u_msg is not None:
+                        yield u_msg
+                ci = end_ci
+                continue
+
+            if code == 105:
+                lines = []
+                end_ci = ci + 1
+                while end_ci < n and isinstance(cmd_list[end_ci], dict) and cmd_list[end_ci].get("code") == 405:
+                    p405 = cmd_list[end_ci].get("parameters")
+                    line = p405[0] if isinstance(p405, list) and p405 and isinstance(p405[0], str) else ""
+                    lines.append(line)
+                    end_ci += 1
+                if lines:
+                    joined = "\n".join(lines)
+                    u_scr = self._make_unit(
+                        mod_id, "scroll", f"{key_prefix}/i{ci}", joined, "dialogue",
+                        rel_file, orig_lang, chosen_lang, has_en_ref,
+                        srd_key=joined, srd_table=msg_table,
+                    )
+                    if u_scr is not None:
+                        yield u_scr
+                ci = end_ci
+                continue
+
+            if code == 102:
+                choices = params[0] if params and isinstance(params[0], list) else []
+                for c_idx, ch in enumerate(choices):
+                    if isinstance(ch, str):
+                        u_ch = self._make_unit(
+                            mod_id, "choice", f"{key_prefix}/i{ci}/c{c_idx}", ch, "choice",
+                            rel_file, orig_lang, chosen_lang, has_en_ref,
+                            srd_key=ch, srd_table=cmd_table,
+                        )
+                        if u_ch is not None:
+                            yield u_ch
+                ci += 1
+                continue
+
+            ci += 1
+
+    def _iter_dialogue(self, install: GameInstall, settings: dict | None, mod_id: str = "dialogue") -> Iterator[TextUnit]:
+        root = install.path
+        orig_lang, chosen_lang, has_en_ref = _resolve_source_language(install, settings)
+        srd_active = bool(install.extra.get("srd"))
+        is_mz = install.extra.get("engine") == "MZ"
+        srd_trans = _load_srd_translations(root) if (srd_active and (chosen_lang != orig_lang or has_en_ref)) else {
+            "msg": {}, "cmd": {}, "terms": {}, "custom": {}
+        }
+
+        for fname in _map_files(root):
+            rel = f"data/{fname}"
+            try:
+                data = _read_json(root, rel)
+            except (OSError, ValueError):
+                continue
+            events = data.get("events") if isinstance(data, dict) else None
+            if not isinstance(events, list):
+                continue
+            for ei, ev in enumerate(events):
+                if not isinstance(ev, dict):
+                    continue
+                pages = ev.get("pages")
+                if not isinstance(pages, list):
+                    continue
+                for pi, page in enumerate(pages):
+                    if not isinstance(page, dict):
+                        continue
+                    cmd_list = page.get("list")
+                    if isinstance(cmd_list, list):
+                        yield from self._iter_event_list(
+                            cmd_list, mod_id, f"{fname}/e{ei}/p{pi}", rel,
+                            is_mz, srd_active, orig_lang, chosen_lang, has_en_ref, srd_trans,
+                        )
+
+        ce_rel = "data/CommonEvents.json"
+        try:
+            ce_data = _read_json(root, ce_rel)
+        except (OSError, ValueError):
+            ce_data = None
+        if isinstance(ce_data, list):
+            for ei, ce in enumerate(ce_data):
+                if not isinstance(ce, dict):
+                    continue
+                cmd_list = ce.get("list")
+                if isinstance(cmd_list, list):
+                    yield from self._iter_event_list(
+                        cmd_list, mod_id, f"CommonEvents.json/e{ei}", ce_rel,
+                        is_mz, srd_active, orig_lang, chosen_lang, has_en_ref, srd_trans,
+                    )
+
+        tr_rel = "data/Troops.json"
+        try:
+            tr_data = _read_json(root, tr_rel)
+        except (OSError, ValueError):
+            tr_data = None
+        if isinstance(tr_data, list):
+            for ei, troop in enumerate(tr_data):
+                if not isinstance(troop, dict):
+                    continue
+                pages = troop.get("pages")
+                if not isinstance(pages, list):
+                    continue
+                for pi, page in enumerate(pages):
+                    if not isinstance(page, dict):
+                        continue
+                    cmd_list = page.get("list")
+                    if isinstance(cmd_list, list):
+                        yield from self._iter_event_list(
+                            cmd_list, mod_id, f"Troops.json/e{ei}/p{pi}", tr_rel,
+                            is_mz, srd_active, orig_lang, chosen_lang, has_en_ref, srd_trans,
+                        )
+
+    def _iter_database(self, install: GameInstall, settings: dict | None, mod_id: str = "database") -> Iterator[TextUnit]:
+        root = install.path
+        orig_lang, chosen_lang, has_en_ref = _resolve_source_language(install, settings)
+        srd_active = bool(install.extra.get("srd"))
+        need_srd_lookup = srd_active and (chosen_lang != orig_lang or has_en_ref)
+        srd_trans = _load_srd_translations(root) if need_srd_lookup else {"msg": {}, "cmd": {}, "terms": {}, "custom": {}}
+        srd_terms = srd_trans["terms"]
+        srd_custom = srd_trans["custom"]
+        srd_cmd = srd_trans["cmd"]
+
+        def custom_lookup_for(raw_text: str, *, allow_cmd: bool = False):
+            if not need_srd_lookup:
+                return None
+
+            def _lookup(lang_name: str) -> str:
+                lang_dict = srd_custom.get(lang_name)
+                if isinstance(lang_dict, dict):
+                    v = _valid_custom_value(lang_dict.get(raw_text))
+                    if v:
+                        return v
+                if allow_cmd:
+                    cmd_entry = srd_cmd.get(raw_text)
+                    if isinstance(cmd_entry, dict):
+                        v2 = cmd_entry.get(lang_name)
+                        if isinstance(v2, str) and v2:
+                            return v2
+                return ""
+
+            return _lookup
+
+        # 1. Database JSON files
+        for fname in DB_FILES:
+            rel = f"data/{fname}"
+            try:
+                db_list = _read_json(root, rel)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(db_list, list):
+                continue
+            for idx, entry in enumerate(db_list):
+                if not isinstance(entry, dict):
+                    continue
+                note_str = entry.get("note") if isinstance(entry.get("note"), str) else ""
+                notes = parse_notetags(note_str) if need_srd_lookup and note_str else None
+                for fld in DB_FIELDS:
+                    val = entry.get(fld)
+                    if not isinstance(val, str):
+                        continue
+                    if fld in ("name", "nickname"):
+                        ctx = "name"
+                    elif fld in ("description", "profile"):
+                        ctx = "description"
+                    else:
+                        ctx = "dialogue"
+                    u = self._make_unit(
+                        mod_id, "db", f"{fname}/{idx}/{fld}", val, ctx,
+                        rel, orig_lang, chosen_lang, has_en_ref,
+                        notetag_map=notes, notetag_field=fld,
+                    )
+                    if u is not None:
+                        yield u
+
+        # 2. System.json
+        sys_rel = "data/System.json"
+        try:
+            sys_data = _read_json(root, sys_rel)
+        except (OSError, ValueError):
+            sys_data = None
+        if not isinstance(sys_data, dict):
+            return
+
+        for scalar_key, ctx in (("gameTitle", "name"), ("currencyUnit", "term")):
+            val = sys_data.get(scalar_key)
+            if isinstance(val, str):
+                u = self._make_unit(
+                    mod_id, "term", f"System.json/{scalar_key}", val, ctx,
+                    sys_rel, orig_lang, chosen_lang, has_en_ref if srd_active else False,
+                    alt_lookup=custom_lookup_for(val),
+                    extra_fields={"srd_custom": val} if srd_active else None,
+                )
+                if u is not None:
+                    yield u
+
+        for arr_name in SYSTEM_LIST_FIELDS:
+            arr = sys_data.get(arr_name)
+            if isinstance(arr, list):
+                for i, val in enumerate(arr):
+                    if isinstance(val, str):
+                        u = self._make_unit(
+                            mod_id, "term", f"System.json/{arr_name}/{i}", val, "term",
+                            sys_rel, orig_lang, chosen_lang, has_en_ref if srd_active else False,
+                            alt_lookup=custom_lookup_for(val),
+                            extra_fields={"srd_custom": val} if srd_active else None,
+                        )
+                        if u is not None:
+                            yield u
+
+        terms = sys_data.get("terms")
+        if not isinstance(terms, dict):
+            return
+
+        basic = terms.get("basic")
+        if isinstance(basic, list):
+            for i, val in enumerate(basic):
+                if isinstance(val, str):
+                    u = self._make_unit(
+                        mod_id, "term", f"System.json/terms.basic/{i}", val, "term",
+                        sys_rel, orig_lang, chosen_lang, has_en_ref,
+                        srd_key=f"basic-{i}", srd_table=srd_terms,
+                    )
+                    if u is not None:
+                        yield u
+
+        commands = terms.get("commands")
+        if isinstance(commands, list):
+            for i, val in enumerate(commands):
+                if isinstance(val, str):
+                    u = self._make_unit(
+                        mod_id, "term", f"System.json/terms.commands/{i}", val, "term",
+                        sys_rel, orig_lang, chosen_lang, has_en_ref if srd_active else False,
+                        alt_lookup=custom_lookup_for(val, allow_cmd=True),
+                        extra_fields={"srd_custom": val} if srd_active else None,
+                    )
+                    if u is not None:
+                        yield u
+
+        params = terms.get("params")
+        if isinstance(params, list):
+            for i, val in enumerate(params):
+                if isinstance(val, str):
+                    u = self._make_unit(
+                        mod_id, "term", f"System.json/terms.params/{i}", val, "term",
+                        sys_rel, orig_lang, chosen_lang, has_en_ref,
+                        srd_key=f"param-{i}", srd_table=srd_terms,
+                    )
+                    if u is not None:
+                        yield u
+
+        messages = terms.get("messages")
+        if isinstance(messages, dict):
+            for mkey, val in messages.items():
+                if isinstance(mkey, str) and isinstance(val, str):
+                    u = self._make_unit(
+                        mod_id, "term", f"System.json/terms.messages/{mkey}", val, "term",
+                        sys_rel, orig_lang, chosen_lang, has_en_ref,
+                        srd_key=f"message-{mkey}", srd_table=srd_terms,
+                    )
+                    if u is not None:
+                        yield u
+
+    def _iter_interface(self, install: GameInstall, settings: dict | None, mod_id: str = "interface") -> Iterator[TextUnit]:
+        if not install.extra.get("srd"):
+            return
+        root = install.path
+        orig_lang, chosen_lang, has_en_ref = _resolve_source_language(install, settings)
+        custom = _load_srd_translations(root)["custom"]
+        if not custom:
+            return
+        rel = "data/Translations.json"
+
+        # 1. Union of literal custom keys across all language dicts in stable order (excluding "_regex")
+        seen_keys: dict[str, None] = {}
+        for lang_dict in custom.values():
+            if isinstance(lang_dict, dict):
+                for k in lang_dict:
+                    if isinstance(k, str) and k != "_regex":
+                        seen_keys.setdefault(k, None)
+
+        for raw_key in seen_keys:
+            def lookup_custom(lang_name: str, rk: str = raw_key) -> str:
+                ld = custom.get(lang_name)
+                return _valid_custom_value(ld.get(rk)) if isinstance(ld, dict) else ""
+
+            u = self._make_unit(
+                mod_id, "custom", f"custom/{raw_key}", raw_key, "term",
+                rel, orig_lang, chosen_lang, has_en_ref,
+                srd_key=raw_key, alt_lookup=lookup_custom,
+            )
+            if u is not None:
+                yield u
+
+        # 2. _regex entries whose pattern has a letter and NO regex metacharacters
+        regex_lists = [
+            ld["_regex"]
+            for ld in custom.values()
+            if isinstance(ld, dict) and isinstance(ld.get("_regex"), list)
+        ]
+        max_len = max((len(lst) for lst in regex_lists), default=0)
+        for i in range(max_len):
+            found_pat: str | None = None
+            found_flags: str = ""
+            for lst in regex_lists:
+                if i < len(lst):
+                    item = lst[i]
+                    if (
+                        isinstance(item, list)
+                        and len(item) >= 3
+                        and isinstance(item[0], str)
+                        and isinstance(item[1], str)
+                    ):
+                        found_pat = item[0]
+                        found_flags = item[1]
+                        break
+            if found_pat is None:
+                continue
+            if not any(c.isalpha() for c in found_pat) or any(c in _REGEX_META for c in found_pat):
+                continue
+
+            def lookup_regex(lang_name: str, idx: int = i) -> str:
+                ld = custom.get(lang_name)
+                if not isinstance(ld, dict):
+                    return ""
+                rl = ld.get("_regex")
+                if not isinstance(rl, list) or idx >= len(rl):
+                    return ""
+                entry = rl[idx]
+                if isinstance(entry, list) and len(entry) >= 3 and isinstance(entry[2], str) and entry[2]:
+                    return entry[2]
+                return ""
+
+            u = self._make_unit(
+                mod_id, "custom_regex", f"custom_regex/{i}", found_pat, "term",
+                rel, orig_lang, chosen_lang, has_en_ref,
+                alt_lookup=lookup_regex,
+                extra_fields={"index": i, "pattern": found_pat, "flags": found_flags},
+            )
+            if u is not None:
+                yield u
+
+    def _iter_textstore(self, install: GameInstall, settings: dict | None, mod_id: str = "textstore") -> Iterator[TextUnit]:
+        if not install.extra.get("srd"):
+            return
+        root = install.path
+        if "TextStore" not in active_plugins(_read_optional(root, "js/plugins.js")):
+            return
+        rel = "js/plugins/TextStore.js"
+        raw_ts = _read_optional(root, rel)
+        parsed = parse_textstore(raw_ts)
+        if parsed is None:
+            return
+        orig_objs, en_objs = parsed
+        orig_lang, chosen_lang, has_en_ref = _resolve_source_language(install, settings)
+
+        for obj_name, entries in orig_objs.items():
+            en_entries = en_objs.get(obj_name, {})
+            ctx = "choice" if obj_name == "choice" else ("term" if obj_name == "system" else "dialogue")
+            max_ln = 4 if obj_name == "text" else None
+            for prop_key, orig_val in entries.items():
+                def lookup_ts(lang_name: str, en_map: dict = en_entries, pk: str = prop_key) -> str:
+                    if lang_name == "English":
+                        v = en_map.get(pk)
+                        if isinstance(v, str) and v.strip():
+                            return v
+                    return ""
+
+                u = self._make_unit(
+                    mod_id, "textstore", f"TextStore/{obj_name}/{prop_key}", orig_val, ctx,
+                    rel, orig_lang, chosen_lang, has_en_ref,
+                    alt_lookup=lookup_ts,
+                    extra_fields={"object": obj_name, "name": prop_key},
+                    max_lines=max_ln,
+                )
+                if u is not None:
+                    yield u
+
+    def _iter_quests(self, install: GameInstall, settings: dict | None, mod_id: str = "quests") -> Iterator[TextUnit]:
+        if not install.extra.get("srd"):
+            return
+        root = install.path
+        if "JEF_QuestLocalization" not in active_plugins(_read_optional(root, "js/plugins.js")):
+            return
+        ru_rel = "data/Quests_ru.json"
+        try:
+            quests_ru = _read_json(root, ru_rel)
+        except (OSError, ValueError):
+            return
+        if not isinstance(quests_ru, list) or not quests_ru:
+            return
+
+        orig_lang, chosen_lang, has_en_ref = _resolve_source_language(install, settings)
+        need_en = chosen_lang == "English" or has_en_ref
+        quests_en: list = []
+        if need_en:
+            try:
+                loaded_en = _read_json(root, "data/Quests_en.json")
+                if isinstance(loaded_en, list):
+                    quests_en = loaded_en
+            except (OSError, ValueError):
+                quests_en = []
+
+        cats_en = quests_en[0] if quests_en and isinstance(quests_en[0], list) else []
+        en_by_id: dict = {}
+        for qe in quests_en[1:]:
+            if isinstance(qe, dict) and "id" in qe:
+                en_by_id[qe["id"]] = qe
+
+        # Categories at index 0
+        if isinstance(quests_ru[0], list):
+            for i, cat in enumerate(quests_ru[0]):
+                if not isinstance(cat, str):
+                    continue
+                en_cat = cats_en[i] if i < len(cats_en) and isinstance(cats_en[i], str) else ""
+
+                def lookup_cat(lang_name: str, ev: str = en_cat) -> str:
+                    return _norm_newlines(ev) if lang_name == "English" and ev.strip() else ""
+
+                u = self._make_unit(
+                    mod_id, "quest", f"Quests/cat/{i}", _norm_newlines(cat), "name",
+                    ru_rel, orig_lang, chosen_lang, has_en_ref,
+                    alt_lookup=lookup_cat,
+                )
+                if u is not None:
+                    yield u
+
+        # Quest objects at indices 1..
+        for q in quests_ru[1:]:
+            if not isinstance(q, dict) or "id" not in q or q["id"] is None:
+                continue
+            qid = q["id"]
+            en_q = en_by_id.get(qid)
+            en_q_dict = en_q if isinstance(en_q, dict) else {}
+
+            for fld, ctx in (("name", "name"), ("desc", "description")):
+                val = q.get(fld)
+                if not isinstance(val, str):
+                    continue
+                en_val = en_q_dict.get(fld) if isinstance(en_q_dict.get(fld), str) else ""
+
+                def lookup_qfld(lang_name: str, ev: str = en_val) -> str:
+                    return _norm_newlines(ev) if lang_name == "English" and ev.strip() else ""
+
+                u = self._make_unit(
+                    mod_id, "quest", f"Quests/{qid}/{fld}", _norm_newlines(val), ctx,
+                    ru_rel, orig_lang, chosen_lang, has_en_ref,
+                    alt_lookup=lookup_qfld,
+                )
+                if u is not None:
+                    yield u
+
+            steps = q.get("steps")
+            en_steps = en_q_dict.get("steps") if isinstance(en_q_dict.get("steps"), list) else []
+            if isinstance(steps, list):
+                for j, step in enumerate(steps):
+                    if not (isinstance(step, list) and step and isinstance(step[0], str)):
+                        continue
+                    en_step = (
+                        en_steps[j][0]
+                        if j < len(en_steps) and isinstance(en_steps[j], list) and en_steps[j] and isinstance(en_steps[j][0], str)
+                        else ""
+                    )
+
+                    def lookup_qstep(lang_name: str, ev: str = en_step) -> str:
+                        return _norm_newlines(ev) if lang_name == "English" and ev.strip() else ""
+
+                    u = self._make_unit(
+                        mod_id, "quest", f"Quests/{qid}/step{j}", _norm_newlines(step[0]), "dialogue",
+                        ru_rel, orig_lang, chosen_lang, has_en_ref,
+                        alt_lookup=lookup_qstep,
+                    )
+                    if u is not None:
+                        yield u
+
+    # ------------------------------------------------------------------- build
+    def build(
+        self,
+        install: GameInstall,
+        units: dict[str, list[TextUnit]],
+        mods: dict[str, ModInfo],
+        memory: TranslationMemory,
+        lang: str,
+        settings: dict,
+        backup_dir: str = "",
+    ) -> BuildResult:
+        if not isinstance(lang, str) or not _SAFE_CODE_RE.fullmatch(lang):
+            raise ValueError(f"Invalid language code: {lang!r}")
+        target_name = self.languages.get(lang)
+        if not target_name:
+            raise ValueError(f"{self.name} has no language for {lang!r}")
+        root = install.path
+        if not root or not os.path.isdir(root):
+            raise ValueError(f"Game root does not exist: {root!r}")
+        settings = settings if isinstance(settings, dict) else {}
+        if install.extra.get("srd"):
+            return self._build_srd(install, units, mods, memory, lang, target_name, settings)
+        return self._build_inplace(install, units, mods, memory, settings)
+
+    def _build_srd(
+        self,
+        install: GameInstall,
+        units: dict[str, list[TextUnit]],
+        mods: dict[str, ModInfo],
+        memory: TranslationMemory,
+        lang: str,
+        target_name: str,
+        settings: dict,
+    ) -> BuildResult:
+        root = install.path
+        raw_plugins = _read(root, "js/plugins.js")
+        srd_cfg = read_srd_config(raw_plugins)
+        if not srd_cfg.active:
+            raise ValueError("SRD_TranslationEngine is not active in js/plugins.js")
+        if target_name == srd_cfg.source_language:
+            raise ValueError(
+                f"Target language {target_name!r} equals the game's original language {srd_cfg.source_language!r}"
+            )
+        overlay_stem = f"Lokingual_{lang}"
+        if not _SAFE_CODE_RE.fullmatch(overlay_stem):
+            raise ValueError(f"Invalid overlay filename stem: {overlay_stem!r}")
+
+        try:
+            raw_trans = _read(root, "data/Translations.json")
+            trans_data = json.loads(raw_trans.decode("utf-8-sig"))
+            if not isinstance(trans_data, dict):
+                trans_data = {}
+        except FileNotFoundError:
+            trans_data = {}
+        for section in ("msg", "cmd", "terms", "custom"):
+            if not isinstance(trans_data.get(section), dict):
+                trans_data[section] = {}
+
+        warnings: list[str] = []
+        srd_json_changed = False
+        db_edits: dict[str, dict[int, dict[str, str]]] = {}
+        ts_edits: dict[str, dict[str, str]] = {}
+        quest_edits: list[tuple[str, TextUnit, str]] = []
+        regex_edits: dict[int, tuple[str, str, str]] = {}
+        seen_srd: set[tuple[str, str]] = set()
+        counts_by_mod: dict[str, int] = {}
+
+        def bump(mid: str) -> None:
+            counts_by_mod[mid] = counts_by_mod.get(mid, 0) + 1
+
+        for mod_id, mod_units in units.items():
+            for u in mod_units:
+                raw_dst = memory.translation(u.source) if u.translatable else None
+                if raw_dst is None:
+                    continue
+                dst = decode(raw_dst)
+
+                if u.kind in ("message", "scroll"):
+                    srd_key = u.extra.get("srd")
+                    if not isinstance(srd_key, str):
+                        continue
+                    entry = trans_data["msg"].setdefault(srd_key, {})
+                    if isinstance(entry, dict):
+                        entry[target_name] = dst
+                        srd_json_changed = True
+                        if ("msg", srd_key) not in seen_srd:
+                            seen_srd.add(("msg", srd_key))
+                            bump(mod_id)
+
+                elif u.kind == "choice":
+                    srd_key = u.extra.get("srd")
+                    if not isinstance(srd_key, str):
+                        continue
+                    entry = trans_data["cmd"].setdefault(srd_key, {})
+                    if isinstance(entry, dict):
+                        entry[target_name] = dst
+                        srd_json_changed = True
+                        if ("cmd", srd_key) not in seen_srd:
+                            seen_srd.add(("cmd", srd_key))
+                            bump(mod_id)
+
+                elif u.kind == "term":
+                    srd_key = u.extra.get("srd")
+                    if isinstance(srd_key, str):
+                        entry = trans_data["terms"].setdefault(srd_key, {})
+                        if isinstance(entry, dict):
+                            entry[target_name] = dst
+                            srd_json_changed = True
+                            if ("terms", srd_key) not in seen_srd:
+                                seen_srd.add(("terms", srd_key))
+                                bump(mod_id)
+                        continue
+                    srd_cust = u.extra.get("srd_custom")
+                    if isinstance(srd_cust, str):
+                        cdict = trans_data["custom"].setdefault(target_name, {})
+                        if isinstance(cdict, dict):
+                            cdict[srd_cust] = dst
+                            srd_json_changed = True
+                            if ("custom", srd_cust) not in seen_srd:
+                                seen_srd.add(("custom", srd_cust))
+                                bump(mod_id)
+
+                elif u.kind == "custom":
+                    raw_key = u.extra.get("srd")
+                    if not isinstance(raw_key, str) and u.key.startswith("custom/"):
+                        raw_key = u.key[len("custom/") :]
+                    if isinstance(raw_key, str):
+                        cdict = trans_data["custom"].setdefault(target_name, {})
+                        if isinstance(cdict, dict):
+                            cdict[raw_key] = dst
+                            srd_json_changed = True
+                            if ("custom", raw_key) not in seen_srd:
+                                seen_srd.add(("custom", raw_key))
+                                bump(mod_id)
+
+                elif u.kind == "custom_regex":
+                    idx = self._parse_regex_index(u)
+                    if idx is None:
+                        continue
+                    pat, flg = self._lookup_regex_meta(u, idx, trans_data["custom"])
+                    if pat is None or flg is None:
+                        continue
+                    regex_edits[idx] = (pat, flg, dst)
+                    srd_json_changed = True
+                    if ("custom_regex", str(idx)) not in seen_srd:
+                        seen_srd.add(("custom_regex", str(idx)))
+                        bump(mod_id)
+
+                elif u.kind == "db":
+                    parsed = self._parse_db_key(u.key, u.extra.get("file"))
+                    if parsed is None:
+                        continue
+                    rel_file, item_idx, fld = parsed
+                    _checked_paths(root, rel_file)
+                    db_edits.setdefault(rel_file, {}).setdefault(item_idx, {})[fld] = dst
+                    bump(mod_id)
+
+                elif u.kind == "textstore":
+                    obj_name = u.extra.get("object")
+                    prop_key = u.extra.get("name")
+                    if not (isinstance(obj_name, str) and isinstance(prop_key, str)):
+                        parts = u.key.split("/", 2)
+                        if len(parts) == 3 and parts[0] == "TextStore":
+                            obj_name, prop_key = parts[1], parts[2]
+                    if isinstance(obj_name, str) and obj_name and isinstance(prop_key, str) and prop_key:
+                        ts_edits.setdefault(obj_name, {})[prop_key] = dst.replace("\\", "\x1b")
+                        bump(mod_id)
+
+                elif u.kind == "quest":
+                    quest_edits.append((mod_id, u, dst))
+
+        if regex_edits:
+            other_lens = [
+                len(d["_regex"])
+                for k, d in trans_data["custom"].items()
+                if k != target_name and isinstance(d, dict) and isinstance(d.get("_regex"), list)
+            ]
+            max_len = max(other_lens + [max(regex_edits) + 1], default=0)
+            cdict = trans_data["custom"].setdefault(target_name, {})
+            if isinstance(cdict, dict):
+                cdict["_regex"] = [
+                    [regex_edits[i][0], regex_edits[i][1], regex_edits[i][2]] if i in regex_edits else None
+                    for i in range(max_len)
+                ]
+
+        # Build DATA.db overlay structure (no DB files modified on disk)
+        db_overlay: dict[str, dict[str, dict[str, str]]] = {}
+        for rel_file, by_idx in sorted(db_edits.items()):
+            fname = os.path.basename(rel_file)
+            global_name = DB_GLOBALS.get(fname)
+            if not global_name:
+                continue
+            try:
+                db_list = _read_json(root, rel_file)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(db_list, list):
+                continue
+            for item_idx, tr_fields in sorted(by_idx.items()):
+                if not (0 <= item_idx < len(db_list)) or not isinstance(db_list[item_idx], dict) or not tr_fields:
+                    continue
+                entry = db_list[item_idx]
+                note_str = entry.get("note") if isinstance(entry.get("note"), str) else ""
+                nt_flds = notetag_fields(note_str)
+                out_fields: dict[str, str] = {}
+                for fld in DB_FIELDS:
+                    orig_val = entry.get(fld)
+                    if isinstance(orig_val, str) and (fld in tr_fields or fld in nt_flds):
+                        out_fields[fld] = tr_fields.get(fld, orig_val)
+                if out_fields:
+                    db_overlay.setdefault(global_name, {})[str(item_idx)] = out_fields
+
+        files, created = _load_manifest_state(root)
+        written_rels: set[str] = set()
+
+        # Build Quests_<code>.json if any quest units were translated
+        quests_rel: str | None = None
+        if quest_edits:
+            try:
+                quests_data = _read_json(root, "data/Quests_ru.json")
+            except (OSError, ValueError):
+                quests_data = None
+            if isinstance(quests_data, list) and quests_data:
+                applied_q = self._apply_quests(quests_data, quest_edits, counts_by_mod)
+                if applied_q > 0:
+                    quests_rel = f"data/Quests_{lang}.json"
+                    _write_compact_json_with_backup(root, quests_rel, quests_data, files, created)
+                    written_rels.add(quests_rel)
+
+        # Assemble overlay data if needed
+        overlay_data: dict = {}
+        if db_overlay:
+            overlay_data["db"] = db_overlay
+        if ts_edits:
+            overlay_data["textstore"] = ts_edits
+        if quests_rel:
+            overlay_data["quests"] = quests_rel
+        need_overlay = bool(overlay_data)
+
+        if srd_json_changed:
+            _write_compact_json_with_backup(root, "data/Translations.json", trans_data, files, created)
+            written_rels.add("data/Translations.json")
+
+        if srd_json_changed or need_overlay:
+            set_default = bool(settings.get("srd_set_default", True))
+            new_plugins, lang_index = update_plugins_js(
+                raw_plugins,
+                target_name,
+                set_default=set_default,
+                overlay_name=overlay_stem if need_overlay else None,
+            )
+            if need_overlay:
+                overlay_rel = f"js/plugins/{overlay_stem}.js"
+                overlay_js = render_overlay_js(target_name, lang_index, overlay_data)
+                _write_bytes_with_backup(root, overlay_rel, overlay_js.encode("utf-8"), files, created)
+                written_rels.add(overlay_rel)
+            _write_bytes_with_backup(root, "js/plugins.js", new_plugins, files, created)
+            written_rels.add("js/plugins.js")
+
+        _cleanup_unwritten_manifest_files(root, files, created, written_rels)
+
+        summary: list[tuple[str, int]] = []
+        total = 0
+        for mod_id in units:
+            n = counts_by_mod.get(mod_id, 0)
+            if n:
+                mod_name = mods[mod_id].name if mod_id in mods else mod_id
+                summary.append((mod_name, n))
+                total += n
+
+        orig_dir = os.path.join(root, ORIG_DIR_NAME)
+        return BuildResult(
+            output_path=root,
+            entries=total,
+            mods=summary,
+            backup_path=orig_dir if os.path.isdir(orig_dir) else "",
+            warnings=warnings,
+        )
+
+    def _build_inplace(
+        self,
+        install: GameInstall,
+        units: dict[str, list[TextUnit]],
+        mods: dict[str, ModInfo],
+        memory: TranslationMemory,
+        settings: dict,
+    ) -> BuildResult:
+        root = install.path
+        warnings: list[str] = []
+        per_file: dict[str, list[tuple[str, TextUnit, str]]] = {}
+
+        for mod_id, mod_units in units.items():
+            for u in mod_units:
+                raw_dst = memory.translation(u.source) if u.translatable else None
+                if raw_dst is None:
+                    continue
+                rel_file = u.extra.get("file")
+                if not isinstance(rel_file, str):
+                    continue
+                norm, _, _ = _checked_paths(root, rel_file)
+                per_file.setdefault(norm, []).append((mod_id, u, decode(raw_dst)))
+
+        files, created = _load_manifest_state(root)
+        written_rels: set[str] = set()
+        counts_by_mod: dict[str, int] = {}
+
+        for rel_file in sorted(per_file):
+            try:
+                data = _read_json(root, rel_file)
+            except FileNotFoundError:
+                continue
+            edits = per_file[rel_file]
+            fname = os.path.basename(rel_file)
+            before = sum(counts_by_mod.values())
+            if fname == "System.json" and isinstance(data, dict):
+                self._apply_inplace_system(data, edits, counts_by_mod)
+            elif fname in DB_FILES and isinstance(data, list):
+                self._apply_inplace_db(data, edits, counts_by_mod)
+            else:
+                self._apply_inplace_events(fname, data, edits, counts_by_mod)
+            if sum(counts_by_mod.values()) > before:
+                _write_compact_json_with_backup(root, rel_file, data, files, created)
+                written_rels.add(rel_file)
+
+        _cleanup_unwritten_manifest_files(root, files, created, written_rels)
+
+        summary: list[tuple[str, int]] = []
+        total = 0
+        for mod_id in units:
+            n = counts_by_mod.get(mod_id, 0)
+            if n:
+                mod_name = mods[mod_id].name if mod_id in mods else mod_id
+                summary.append((mod_name, n))
+                total += n
+
+        orig_dir = os.path.join(root, ORIG_DIR_NAME)
+        return BuildResult(
+            output_path=root,
+            entries=total,
+            mods=summary,
+            backup_path=orig_dir if os.path.isdir(orig_dir) else "",
+            warnings=warnings,
+        )
+
+    @staticmethod
+    def _parse_regex_index(u: TextUnit) -> int | None:
+        idx = u.extra.get("index")
+        if isinstance(idx, int) and idx >= 0:
+            return idx
+        if u.key.startswith("custom_regex/"):
+            try:
+                val = int(u.key[len("custom_regex/") :])
+                return val if val >= 0 else None
+            except ValueError:
+                return None
+        return None
+
+    @staticmethod
+    def _lookup_regex_meta(u: TextUnit, idx: int, custom_section: dict) -> tuple[str | None, str | None]:
+        pat = u.extra.get("pattern")
+        flg = u.extra.get("flags")
+        if isinstance(pat, str) and isinstance(flg, str):
+            return pat, flg
+        for ld in custom_section.values():
+            if isinstance(ld, dict) and isinstance(ld.get("_regex"), list):
+                rl = ld["_regex"]
+                if idx < len(rl) and isinstance(rl[idx], list) and len(rl[idx]) >= 3:
+                    p, f = rl[idx][0], rl[idx][1]
+                    if isinstance(p, str) and isinstance(f, str):
+                        return p, f
+        return None, None
+
+    @staticmethod
+    def _apply_quests(quests_data: list, edits: list[tuple[str, TextUnit, str]], counts: dict[str, int]) -> int:
+        by_id: dict[str, dict] = {}
+        for q in quests_data[1:]:
+            if isinstance(q, dict) and "id" in q and q["id"] is not None:
+                by_id[str(q["id"])] = q
+
+        applied = 0
+        for mod_id, u, dst in edits:
+            parts = u.key.split("/")
+            if len(parts) != 3 or parts[0] != "Quests":
+                continue
+            if parts[1] == "cat":
+                try:
+                    c_idx = int(parts[2])
+                except ValueError:
+                    continue
+                if isinstance(quests_data[0], list) and 0 <= c_idx < len(quests_data[0]):
+                    quests_data[0][c_idx] = dst
+                    counts[mod_id] = counts.get(mod_id, 0) + 1
+                    applied += 1
+                continue
+
+            q = by_id.get(parts[1])
+            if q is None:
+                continue
+            fld = parts[2]
+            if fld in ("name", "desc") and isinstance(q.get(fld), str):
+                q[fld] = dst
+                counts[mod_id] = counts.get(mod_id, 0) + 1
+                applied += 1
+            elif fld.startswith("step"):
+                try:
+                    s_idx = int(fld[4:])
+                except ValueError:
+                    continue
+                steps = q.get("steps")
+                if (
+                    isinstance(steps, list)
+                    and 0 <= s_idx < len(steps)
+                    and isinstance(steps[s_idx], list)
+                    and steps[s_idx]
+                ):
+                    steps[s_idx][0] = dst
+                    counts[mod_id] = counts.get(mod_id, 0) + 1
+                    applied += 1
+        return applied
+
+    @staticmethod
+    def _parse_db_key(key: str, rel_file: str | None) -> tuple[str, int, str] | None:
+        parts = key.split("/")
+        if len(parts) != 3:
+            return None
+        fname, idx_s, fld = parts
+        if fname not in DB_FILES or fld not in DB_FIELDS:
+            return None
+        try:
+            idx = int(idx_s)
+        except ValueError:
+            return None
+        rel = rel_file if isinstance(rel_file, str) and rel_file else f"data/{fname}"
+        if os.path.basename(rel) != fname:
+            return None
+        return rel, idx, fld
+
+    @staticmethod
+    def _apply_inplace_db(db_list: list, edits: list[tuple[str, TextUnit, str]], counts: dict[str, int]) -> None:
+        for mod_id, u, dst in edits:
+            if u.kind != "db":
+                continue
+            parts = u.key.split("/")
+            if len(parts) != 3:
+                continue
+            try:
+                idx = int(parts[1])
+            except ValueError:
+                continue
+            fld = parts[2]
+            if 0 <= idx < len(db_list) and isinstance(db_list[idx], dict) and fld in DB_FIELDS:
+                db_list[idx][fld] = dst
+                counts[mod_id] = counts.get(mod_id, 0) + 1
+
+    @staticmethod
+    def _apply_inplace_system(sys_data: dict, edits: list[tuple[str, TextUnit, str]], counts: dict[str, int]) -> None:
+        for mod_id, u, dst in edits:
+            if u.kind != "term" or not u.key.startswith("System.json/"):
+                continue
+            tail = u.key[len("System.json/") :]
+            if tail in ("gameTitle", "currencyUnit"):
+                sys_data[tail] = dst
+                counts[mod_id] = counts.get(mod_id, 0) + 1
+                continue
+            head, sep, rest = tail.partition("/")
+            if not sep:
+                continue
+            if head in SYSTEM_LIST_FIELDS:
+                arr = sys_data.get(head)
+                try:
+                    idx = int(rest)
+                except ValueError:
+                    continue
+                if isinstance(arr, list) and 0 <= idx < len(arr):
+                    arr[idx] = dst
+                    counts[mod_id] = counts.get(mod_id, 0) + 1
+            elif head in ("terms.basic", "terms.commands", "terms.params"):
+                sub = head.split(".", 1)[1]
+                terms = sys_data.get("terms")
+                arr = terms.get(sub) if isinstance(terms, dict) else None
+                try:
+                    idx = int(rest)
+                except ValueError:
+                    continue
+                if isinstance(arr, list) and 0 <= idx < len(arr):
+                    arr[idx] = dst
+                    counts[mod_id] = counts.get(mod_id, 0) + 1
+            elif head == "terms.messages" and rest:
+                terms = sys_data.get("terms")
+                msgs = terms.get("messages") if isinstance(terms, dict) else None
+                if isinstance(msgs, dict) and rest in msgs:
+                    msgs[rest] = dst
+                    counts[mod_id] = counts.get(mod_id, 0) + 1
+
+    @staticmethod
+    def _apply_inplace_events(fname: str, data, edits: list[tuple[str, TextUnit, str]], counts: dict[str, int]) -> None:
+        grouped: dict[tuple, dict[int, list[tuple[str, TextUnit, str, str]]]] = {}
+        for mod_id, u, dst in edits:
+            parts = u.key.split("/")
+            if not parts or parts[0] != fname:
+                continue
+            try:
+                if fname == "CommonEvents.json":
+                    if len(parts) < 3 or not parts[1].startswith("e") or not parts[2].startswith("i"):
+                        continue
+                    list_key = ("ce", int(parts[1][1:]))
+                    ci = int(parts[2][1:])
+                    sub = parts[3] if len(parts) > 3 else ""
+                else:
+                    if len(parts) < 4 or not parts[1].startswith("e") or not parts[2].startswith("p") or not parts[3].startswith("i"):
+                        continue
+                    list_key = ("tr" if fname == "Troops.json" else "map", int(parts[1][1:]), int(parts[2][1:]))
+                    ci = int(parts[3][1:])
+                    sub = parts[4] if len(parts) > 4 else ""
+            except ValueError:
+                continue
+            grouped.setdefault(list_key, {}).setdefault(ci, []).append((mod_id, u, dst, sub))
+
+        for list_key, by_ci in grouped.items():
+            cmd_list = RpgMakerPlugin._resolve_cmd_list(data, list_key)
+            if not isinstance(cmd_list, list):
+                continue
+            for ci in sorted(by_ci, reverse=True):
+                if not (0 <= ci < len(cmd_list)) or not isinstance(cmd_list[ci], dict):
+                    continue
+                cmd = cmd_list[ci]
+                code = cmd.get("code")
+                for mod_id, u, dst, sub in by_ci[ci]:
+                    if u.kind == "speaker" and sub == "speaker" and code == 101:
+                        params = cmd.get("parameters")
+                        if isinstance(params, list) and len(params) > 4:
+                            params[4] = dst
+                            counts[mod_id] = counts.get(mod_id, 0) + 1
+                    elif u.kind in ("message", "scroll") and not sub and code in (101, 105):
+                        line_code = 401 if code == 101 else 405
+                        end_ci = ci + 1
+                        while (
+                            end_ci < len(cmd_list)
+                            and isinstance(cmd_list[end_ci], dict)
+                            and cmd_list[end_ci].get("code") == line_code
+                        ):
+                            end_ci += 1
+                        indent = (
+                            cmd_list[ci + 1].get("indent", 0)
+                            if end_ci > ci + 1 and isinstance(cmd_list[ci + 1], dict)
+                            else cmd.get("indent", 0)
+                        )
+                        cmd_list[ci + 1 : end_ci] = [
+                            {"code": line_code, "indent": indent, "parameters": [line]}
+                            for line in dst.split("\n")
+                        ]
+                        counts[mod_id] = counts.get(mod_id, 0) + 1
+                    elif u.kind == "choice" and sub.startswith("c") and code == 102:
+                        try:
+                            c_idx = int(sub[1:])
+                        except ValueError:
+                            continue
+                        params = cmd.get("parameters")
+                        choices = params[0] if isinstance(params, list) and params and isinstance(params[0], list) else None
+                        if choices is None or not (0 <= c_idx < len(choices)):
+                            continue
+                        choices[c_idx] = dst
+                        base_indent = cmd.get("indent", 0)
+                        for k in range(ci + 1, len(cmd_list)):
+                            ck = cmd_list[k]
+                            if not isinstance(ck, dict):
+                                continue
+                            ind = ck.get("indent", 0)
+                            if ind < base_indent:
+                                break
+                            if ind > base_indent:
+                                continue
+                            ck_code = ck.get("code")
+                            if ck_code == 402:
+                                pk = ck.get("parameters")
+                                if isinstance(pk, list) and len(pk) >= 2 and pk[0] == c_idx:
+                                    pk[1] = dst
+                            elif ck_code == 403:
+                                continue
+                            else:
+                                break
+                        counts[mod_id] = counts.get(mod_id, 0) + 1
+
+    @staticmethod
+    def _resolve_cmd_list(data, list_key: tuple) -> list | None:
+        kind = list_key[0]
+        if kind == "ce":
+            ei = list_key[1]
+            if isinstance(data, list) and 0 <= ei < len(data) and isinstance(data[ei], dict):
+                lst = data[ei].get("list")
+                return lst if isinstance(lst, list) else None
+            return None
+        ei, pi = list_key[1], list_key[2]
+        events = data.get("events") if kind == "map" and isinstance(data, dict) else (data if kind == "tr" else None)
+        if not isinstance(events, list) or not (0 <= ei < len(events)) or not isinstance(events[ei], dict):
+            return None
+        pages = events[ei].get("pages")
+        if not isinstance(pages, list) or not (0 <= pi < len(pages)) or not isinstance(pages[pi], dict):
+            return None
+        lst = pages[pi].get("list")
+        return lst if isinstance(lst, list) else None

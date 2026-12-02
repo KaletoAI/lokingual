@@ -23,6 +23,7 @@ lokingual-gui = "lokingual.gui.app:main"
 
 [project.entry-points."lokingual.plugins"]
 rimworld = "lokingual.plugins.rimworld:RimWorldPlugin"
+rpgmaker = "lokingual.plugins.rpgmaker:RpgMakerPlugin"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/lokingual"]
