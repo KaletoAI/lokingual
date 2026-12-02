@@ -22,8 +22,9 @@ DATAS = [
     *collect_data_files("lokingual"),
 ]
 
+# Plugins are loaded through entry points at run time, which PyInstaller cannot see: bundle them all.
 COMMON_HIDDENIMPORTS = [
-    "lokingual.plugins.rimworld",
+    *collect_submodules("lokingual.plugins"),
     *collect_submodules("keyring.backends"),
 ]
 if sys.platform == "win32":
