@@ -35,6 +35,9 @@ from ..core import reasoning
 from ..core import secrets as keystore
 from ..core.config import _UNSET, Config, clean_context, clean_price, duplicate_name, is_legacy_provider, \
     make_provider, short_model, split_legacy_provider
+from ..core.config import (game_data_dir, game_display_name, game_ids, game_plugin_id, is_instance_id,
+                           is_multi_instance, remove_game)
+from ..core.games import source_language_choices
 from ..core.length import (
     DEFAULT_TIERS, MIN_EXTRA_MAX, MIN_EXTRA_MIN, PERCENT_MAX, PERCENT_MIN, UP_TO_MAX, UP_TO_MIN,
     Tier, clean_tiers, tiers_to_config,
@@ -1579,51 +1582,126 @@ class ProbeResultDialog(QDialog):
 
 
 class GamesTab(QWidget):
+    """One box per game (single-instance plugins and added game instances); \"Add game…\" adds game
+    instances, \"Remove\" drops one from the draft (its data folder stays). Applied on OK."""
+
     def __init__(self, draft: dict, plugins: dict, parent=None):
         super().__init__(parent)
         self.draft = draft
+        self.plugins = plugins
         self.path_edits: dict[str, QLineEdit] = {}
-        inner = QWidget()
-        lay = QVBoxLayout(inner)
-        for pid, plugin in sorted(plugins.items(), key=lambda kv: kv[1].name):
-            lay.addWidget(self._game_box(pid, plugin))
-        lay.addStretch(1)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(inner)
+        self.source_combos: dict[str, QComboBox] = {}
+        self.remove_buttons: dict[str, QPushButton] = {}
+        self.boxes: dict[str, QGroupBox] = {}
+        self.removed: list[str] = []
+        top = QHBoxLayout()
+        multi = [p for p in plugins.values() if is_multi_instance(p)]
+        hint = QLabel("Games of " + ", ".join(p.name for p in multi) + " are added one folder at a time."
+                      if multi else "")
+        hint.setWordWrap(True)
+        top.addWidget(hint, 1)
+        self.add_button = QPushButton("Add game…")
+        self.add_button.setToolTip("Add a game folder (for plugins that handle several games)")
+        self.add_button.clicked.connect(self.add_game)
+        self.add_button.setEnabled(bool(multi))
+        top.addWidget(self.add_button)
+        self.inner = QWidget()
+        self._boxes_layout = QVBoxLayout(self.inner)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setWidget(self.inner)
         outer = QVBoxLayout(self)
-        outer.addWidget(scroll)
+        outer.addLayout(top)
+        outer.addWidget(self.scroll, 1)
+        self._build_boxes()
 
-    def _game_box(self, pid: str, plugin) -> QGroupBox:
-        box = QGroupBox(plugin.name or pid)
+    # ------------------------------------------------------------------ boxes
+    def _build_boxes(self) -> None:
+        lay = self._boxes_layout
+        while lay.count():
+            item = lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        self.path_edits.clear()
+        self.source_combos.clear()
+        self.remove_buttons.clear()
+        self.boxes.clear()
+        for gid in game_ids(self.draft, self.plugins):
+            box = self._game_box(gid, self.plugins[game_plugin_id(gid)])
+            self.boxes[gid] = box
+            lay.addWidget(box)
+        lay.addStretch(1)
+
+    def _game_box(self, gid: str, plugin) -> QGroupBox:
+        instance = is_instance_id(gid)
+        box = QGroupBox(game_display_name(self.draft, self.plugins, gid) if instance else (plugin.name or gid))
         form = QFormLayout(box)
-        detected = QLabel(self._detected(plugin))
+        install, text = self._detect(gid, plugin)
+        detected = QLabel(text)
         detected.setTextFormat(Qt.TextFormat.PlainText)
         detected.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         detected.setWordWrap(True)
-        edit = QLineEdit(self.draft.get("games", {}).get(pid, {}).get("game_path", ""))
-        edit.setPlaceholderText("empty = detect automatically")
+        edit = QLineEdit(self._entry(gid).get("game_path", ""))
+        edit.setPlaceholderText("folder of the game (required)" if instance else "empty = detect automatically")
         browse = QPushButton("Browse...")
-        browse.clicked.connect(lambda _=False, p=pid: self.browse(p))
+        browse.clicked.connect(lambda _=False, p=gid: self.browse(p))
         row = QHBoxLayout()
         row.addWidget(edit, 1)
         row.addWidget(browse)
         form.addRow("Detected:", detected)
         form.addRow("Game folder:", row)
-        self.path_edits[pid] = edit
+        self.path_edits[gid] = edit
+        langs = source_language_choices(plugin, install)
+        if len(langs) > 1:
+            combo = QComboBox()
+            for lang in langs:
+                combo.addItem(lang, lang)
+            stored = self._entry(gid).get("source_language")
+            if isinstance(stored, str) and combo.findData(stored) >= 0:
+                combo.setCurrentIndex(combo.findData(stored))
+            combo.setToolTip("Language the game's texts are translated from")
+            form.addRow("Source language:", combo)
+            self.source_combos[gid] = combo
+        if instance:
+            remove = QPushButton("Remove")
+            remove.setToolTip("Remove this game from Lokingual (its translation memory and scan stay on disk)")
+            remove.clicked.connect(lambda _=False, p=gid: self.remove_game(p))
+            form.addRow("", remove)
+            self.remove_buttons[gid] = remove
         return box
 
-    def _detected(self, plugin) -> str:
-        settings = dict(self.draft.get("games", {}).get(plugin.id, {}))
-        settings.pop("game_path", None)
+    def _entry(self, gid: str) -> dict:
+        games = self.draft.get("games") if isinstance(self.draft.get("games"), dict) else {}
+        entry = games.get(gid)
+        return entry if isinstance(entry, dict) else {}
+
+    def _detect(self, gid: str, plugin) -> tuple[object, str]:
+        """(first install or None, \"Detected:\" text). Single-instance plugins: what automatic
+        detection finds (without the manual folder); game instances: the game in their folder."""
+        settings = dict(self._entry(gid))
+        auto = dict(settings)
+        if not is_instance_id(gid):
+            auto.pop("game_path", None)
         try:
-            installs = plugin.detect(settings)
+            installs = plugin.detect(auto)
         except Exception as e:                      # detection must never break the dialog
-            return f"Detection failed: {e}"
+            return None, f"Detection failed: {e}"
+        install = installs[0] if installs else None
+        if auto != settings:                        # the game actually used: the manual folder
+            try:
+                found = plugin.detect(settings)
+                install = found[0] if found else None
+            except Exception:
+                install = None
         if not installs:
-            return "Not found"
+            return install, "Not found"
         first = installs[0]
-        return f"{first.path} ({first.version})" if first.version else first.path
+        return install, f"{first.path} ({first.version})" if first.version else first.path
+
+    def _detected(self, plugin) -> str:
+        return self._detect(plugin.id, plugin)[1]
 
     def browse(self, pid: str) -> None:
         edit = self.path_edits[pid]
@@ -1631,15 +1709,64 @@ class GamesTab(QWidget):
         if folder:
             edit.setText(folder)
 
-    def write_back(self) -> None:
+    # ------------------------------------------------------------------ add / remove
+    def add_game(self) -> list[str]:
+        from .new_game_dialog import NewGameDialog
+        self._sync_draft()
+        dialog = NewGameDialog(self.draft, self.plugins, self)
+        try:
+            added = list(dialog.added) if dialog.exec() == QDialog.DialogCode.Accepted else []
+        finally:
+            dialog.deleteLater()
+        if added:
+            self._build_boxes()
+        return added
+
+    def confirm_remove(self, name: str, folder: str) -> bool:
+        """Ask before removing a game (tests patch this)."""
+        b = QMessageBox.StandardButton
+        answer = QMessageBox.question(
+            self, "Remove game",
+            f"Remove '{name}' from Lokingual? Its translation memory and scan stay on disk in {folder}; "
+            f"the game folder is not touched.", b.Yes | b.No, b.No)
+        return answer == b.Yes
+
+    def remove_game(self, gid: str) -> bool:
+        name = game_display_name(self.draft, self.plugins, gid)
+        if not self.confirm_remove(name, game_data_dir(gid)):
+            return False
+        self._sync_draft()
+        try:
+            remove_game(self.draft, gid)
+        except (KeyError, ValueError):
+            return False
+        self.removed.append(gid)
+        self._build_boxes()
+        return True
+
+    # ------------------------------------------------------------------ write back
+    def _sync_draft(self) -> None:
+        """Copy the edited fields into the draft (no checks)."""
         games = self.draft.setdefault("games", {})
         for pid, edit in self.path_edits.items():
             path = edit.text().strip()
             settings = games.setdefault(pid, {})
             if path:
                 settings["game_path"] = path
-            else:
+            elif not is_instance_id(pid):
                 settings.pop("game_path", None)
+        for gid, combo in self.source_combos.items():
+            games.setdefault(gid, {})["source_language"] = combo.currentData()
+
+    def write_back(self) -> bool:
+        empty = [gid for gid, edit in self.path_edits.items() if is_instance_id(gid) and not edit.text().strip()]
+        if empty:
+            names = ", ".join(game_display_name(self.draft, self.plugins, g) for g in empty)
+            QMessageBox.warning(self, "Game folder missing",
+                                f"Set the game folder of {names}, or remove the game.")
+            return False
+        self._sync_draft()
+        return True
 
 
 class GeneralTab(QWidget):
@@ -2052,7 +2179,9 @@ class SettingsDialog(QDialog):
         if not self.general_tab.write_back():
             self.tabs.setCurrentWidget(self.general_tab)
             return False
-        self.games_tab.write_back()
+        if not self.games_tab.write_back():
+            self.tabs.setCurrentWidget(self.games_tab)
+            return False
         for data in self.draft.get("providers", {}).values():
             if isinstance(data, dict):
                 for key in OBSOLETE_KEYS:

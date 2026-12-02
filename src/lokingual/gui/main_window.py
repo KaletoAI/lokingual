@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComb
                                QProgressBar, QPushButton, QSizePolicy, QStackedWidget, QTableView, QToolBar,
                                QToolButton, QVBoxLayout, QWidget)
 
-from ..core.config import Config
+from ..core.config import Config, game_display_name, game_ids, game_plugin_id, is_instance_id, is_multi_instance
 from ..core.memory import DONE, TODO
 from ..core.translator import estimate_tokens
 from ..core.workspace import LANG_NAMES, PackageStatus, Workspace, WorkspaceError
@@ -38,6 +38,7 @@ SETTINGS_ORG = "Lokingual"
 SETTINGS_APP = "Lokingual"
 SORT_ROLE = Qt.ItemDataRole.UserRole
 LOAD_GRACE_MS = 250          # wait this long for a background load before showing the "Loading" page
+NEW_GAME = "\x00new-game"    # data of the "New …" entry of the game combo (never a game id)
 
 # Errors that reading the workspace files can raise besides WorkspaceError (UnicodeDecodeError is a ValueError,
 # json errors too); shown in the error state instead of crashing.
@@ -135,7 +136,7 @@ def load_status(ws: Workspace) -> tuple[str, Any]:
     except WorkspaceError as e:                  # different game folder / damaged scan: a new scan fixes it
         return "empty", str(e)
     except READ_ERRORS as e:
-        return "error", f"Could not read the scan of {ws.plugin.name}:\n{e}"
+        return "error", f"Could not read the scan of {getattr(ws, 'name', '') or ws.plugin.name}:\n{e}"
 
 
 def _preferences_shortcut() -> QKeySequence:
@@ -194,7 +195,7 @@ class MainWindow(QMainWindow):
 
     def _startup_notes(self) -> None:
         """Tell about providers created by the config migration and keys that must be entered again."""
-        notes = []
+        notes = list(getattr(self.cfg, "game_notes", None) or [])     # game instance migration (app.main)
         migrated = list(getattr(self.cfg, "migrated", []) or [])
         if migrated:
             notes.append("Providers now have exactly one model each; created from your old settings: "
@@ -548,10 +549,17 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ games
     def _fill_games(self) -> None:
         current = self.game_combo.currentData()
+        if current == NEW_GAME:
+            current = getattr(self, "_workspace_game", None)
         self.game_combo.blockSignals(True)
         self.game_combo.clear()
-        for pid, plugin in self.plugins.items():
-            self.game_combo.addItem(f"{plugin.name} ({self._detected_version(pid)})", pid)
+        for gid in game_ids(self.cfg, self.plugins):
+            self.game_combo.addItem(f"{game_display_name(self.cfg, self.plugins, gid)} "
+                                    f"({self._detected_version(gid)})", gid)
+        self.game_combo.addItem("New …", NEW_GAME)
+        self.game_combo.setItemData(self.game_combo.count() - 1,
+                                    "Add a game folder (for plugins that handle several games, such as RPG Maker)",
+                                    Qt.ItemDataRole.ToolTipRole)
         if current is not None:
             self._select_game(current)
         self.game_combo.blockSignals(False)
@@ -559,9 +567,9 @@ class MainWindow(QMainWindow):
         if hasattr(self, "toolbar"):
             self._fit_game_combo()
 
-    def _detected_version(self, pid: str) -> str:
+    def _detected_version(self, game_id: str) -> str:
         try:
-            installs = self.plugins[pid].detect(dict(self.cfg.game(pid)))
+            installs = self.plugins[game_plugin_id(game_id)].detect(dict(self.cfg.game(game_id)))
         except Exception:
             installs = []
         return (installs[0].version or "found") if installs else "not found"
@@ -572,11 +580,54 @@ class MainWindow(QMainWindow):
             self.game_combo.setCurrentIndex(index)
 
     def current_game(self) -> str:
-        return self.game_combo.currentData() or ""
+        data = self.game_combo.currentData()
+        return "" if data == NEW_GAME else (data or "")
 
     def _on_game_changed(self, _index: int) -> None:
+        if self.game_combo.currentData() == NEW_GAME:
+            self.new_game()
+            return
         if self._open_workspace(self.current_game()):
             qsettings().setValue("last_game", self.current_game())
+
+    def _restore_game_selection(self) -> None:
+        """Select the game of the open workspace again (without reopening it)."""
+        self.game_combo.blockSignals(True)
+        old = getattr(self, "_workspace_game", "")
+        if old and self.game_combo.findData(old) >= 0:
+            self._select_game(old)
+        elif self.game_combo.count() > 1:
+            self.game_combo.setCurrentIndex(0)
+        self.game_combo.blockSignals(False)
+        self.game_combo.setToolTip(self.game_combo.currentText())
+
+    def new_game(self) -> list[str]:
+        """"New …": add game instances (NewGameDialog). The new games are saved and the first one is
+        opened; on cancel the previous game stays selected. Returns the new ids."""
+        self._restore_game_selection()
+        from .new_game_dialog import NewGameDialog
+        dialog = NewGameDialog(self.cfg, self.plugins, self)
+        try:
+            accepted = dialog.exec() == NewGameDialog.DialogCode.Accepted
+            added = list(dialog.added) if accepted else []
+        finally:
+            dialog.deleteLater()
+        if not added:
+            return []
+        try:
+            self.cfg.save()
+        except (OSError, ValueError) as e:
+            for gid in added:
+                self.cfg.remove_game(gid)
+            self._show_message(QMessageBox.Icon.Critical, "Could not save",
+                               f"The new game could not be saved: {e}")
+            return []
+        for gid in added:
+            self.log_view.appendPlainText(f"Game added: {game_display_name(self.cfg, self.plugins, gid)} "
+                                          f"({self.cfg.game(gid).get('game_path', '')})")
+        self._fill_games()
+        self._select_game(added[0])                  # opens it via currentIndexChanged
+        return added
 
     # ------------------------------------------------------------------ workspace
     def _open_workspace(self, game: str) -> bool:
@@ -657,7 +708,7 @@ class MainWindow(QMainWindow):
             self._show_rows(payload)
         elif kind == "empty":
             self.model.set_rows([], None)
-            name = ws.plugin.name if ws is not None else "this game"
+            name = (getattr(ws, "name", "") or ws.plugin.name) if ws is not None else "this game"
             if payload is None:
                 self.empty_label.setText(f"No scan yet for {name}.\n"
                                          "Scan the game to find all translatable texts.")
@@ -1274,7 +1325,12 @@ class MainWindow(QMainWindow):
             self.restoreState(state)
         last = s.value("last_game")
         self.game_combo.blockSignals(True)
-        if isinstance(last, str) and last in self.plugins:
+        ids = game_ids(self.cfg, self.plugins)
+        if isinstance(last, str) and last not in ids and last in self.plugins \
+                and is_multi_instance(self.plugins[last]):
+            # saved before games had instances: the first game of that plugin
+            last = next((g for g in ids if is_instance_id(g) and game_plugin_id(g) == last), None)
+        if isinstance(last, str) and last in ids:
             self._select_game(last)
         self.game_combo.blockSignals(False)
 

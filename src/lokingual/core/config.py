@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import sys
+import unicodedata
 from urllib.parse import urlsplit
 
 from .errors import CREDENTIALS_IN_URL_MSG, LokingualError
@@ -59,8 +60,143 @@ DEFAULTS = {
     #          under the provider name.
     "providers": {},
     "default_provider": "",
-    "games": {},                # plugin id -> plugin specific settings
+    # game id -> settings. Single-instance plugins: game id = plugin id. Game instances of a
+    # multi-instance plugin: "<plugin id>:<slug>" -> {"plugin", "title", "game_path", ...}
+    "games": {},
 }
+
+GAME_ID_SEP = ":"
+SLUG_MAX = 40
+
+
+def game_plugin_id(game_id: str) -> str:
+    """Plugin id of a game id (the part before ":"; the id itself for single-instance plugins)."""
+    return str(game_id or "").split(GAME_ID_SEP, 1)[0]
+
+
+def is_instance_id(game_id: str) -> bool:
+    return GAME_ID_SEP in str(game_id or "")
+
+
+def is_multi_instance(plugin) -> bool:
+    return bool(getattr(plugin, "multi_instance", False))
+
+
+def game_slug(title: str) -> str:
+    """Lowercase ASCII slug of a game title: [a-z0-9-], other characters -> "-", at most 40
+    characters, "game" when nothing is left."""
+    s = unicodedata.normalize("NFKD", str(title or ""))
+    s = "".join(c for c in s if not unicodedata.combining(c)).lower()
+    s = re.sub(r"[^a-z0-9-]+", "-", s)
+    s = re.sub(r"-{2,}", "-", s).strip("-")
+    s = s[:SLUG_MAX].strip("-")
+    return s or "game"
+
+
+def game_data_dir(game_id: str) -> str:
+    """Folder with all files of a game (memory, scan, backups): ``data_dir()/<plugin id>`` for
+    single-instance plugins, ``data_dir()/<plugin id>/games/<slug>`` for game instances."""
+    pid = game_plugin_id(game_id)
+    if is_instance_id(game_id):
+        return os.path.join(data_dir(), pid, "games", str(game_id).split(GAME_ID_SEP, 1)[1])
+    return os.path.join(data_dir(), pid)
+
+
+def norm_path(path: str) -> str:
+    """Comparable form of a folder path (absolute, real, case-normalised on Windows)."""
+    try:
+        return os.path.normcase(os.path.realpath(os.path.expanduser(str(path or "").strip())))
+    except (OSError, ValueError):
+        return os.path.normcase(os.path.abspath(str(path or "")))
+
+
+def _games_of(cfg: dict) -> dict:
+    games = cfg.get("games")
+    if not isinstance(games, dict):
+        games = cfg["games"] = {}
+    return games
+
+
+def instance_ids(cfg: dict, plugins: dict) -> list[str]:
+    """Ids of the configured game instances whose plugin is loaded (unsorted)."""
+    games = cfg.get("games") if isinstance(cfg.get("games"), dict) else {}
+    return [gid for gid, entry in games.items()
+            if is_instance_id(gid) and isinstance(entry, dict) and game_plugin_id(gid) in plugins]
+
+
+def game_display_name(cfg: dict, plugins: dict, game_id: str) -> str:
+    """"<plugin name> – <title>" for game instances, the plugin name otherwise."""
+    plugin = plugins.get(game_plugin_id(game_id))
+    pname = (getattr(plugin, "name", "") or game_plugin_id(game_id)) if plugin is not None else str(game_id)
+    if not is_instance_id(game_id):
+        return pname
+    games = cfg.get("games") if isinstance(cfg.get("games"), dict) else {}
+    entry = games.get(game_id) if isinstance(games.get(game_id), dict) else {}
+    title = entry.get("title") if isinstance(entry.get("title"), str) and entry.get("title").strip() else \
+        str(game_id).split(GAME_ID_SEP, 1)[1]
+    return f"{pname} – {title.strip()}"
+
+
+def game_ids(cfg: dict, plugins: dict) -> list[str]:
+    """Selectable games: the ids of the single-instance plugins and of the game instances whose
+    plugin is loaded, sorted by display name."""
+    ids = [pid for pid, p in plugins.items() if not is_multi_instance(p)] + instance_ids(cfg, plugins)
+    return sorted(ids, key=lambda g: (game_display_name(cfg, plugins, g).casefold(), g))
+
+
+def find_game_by_path(cfg: dict, plugin_id: str, path: str) -> str | None:
+    """Id of the game instance of ``plugin_id`` whose folder is ``path`` (normalised), or None."""
+    want = norm_path(path)
+    games = cfg.get("games") if isinstance(cfg.get("games"), dict) else {}
+    for gid, entry in games.items():
+        if is_instance_id(gid) and game_plugin_id(gid) == plugin_id and isinstance(entry, dict) \
+                and isinstance(entry.get("game_path"), str) and norm_path(entry["game_path"]) == want:
+            return gid
+    return None
+
+
+def new_instance_id(cfg: dict, plugin_id: str, title: str) -> str:
+    """"<plugin id>:<slug>" not used by any configured game ("-2", "-3" … appended)."""
+    taken = set(cfg.get("games") or {}) if isinstance(cfg.get("games"), dict) else set()
+    base = game_slug(title)
+    gid, n = f"{plugin_id}{GAME_ID_SEP}{base}", 1
+    while gid in taken:
+        n += 1
+        gid = f"{plugin_id}{GAME_ID_SEP}{base}-{n}"
+    return gid
+
+
+def install_title(install, path: str = "") -> str:
+    """Display title of a found game: ``install.extra["title"]``, else the folder name."""
+    extra = getattr(install, "extra", None) or {}
+    title = extra.get("title") if isinstance(extra, dict) else None
+    if isinstance(title, str) and title.strip():
+        return title.strip()
+    folder = getattr(install, "path", "") or path
+    return os.path.basename(os.path.normpath(folder)) if folder else "game"
+
+
+def add_game_instance(cfg: dict, plugin, install, settings: dict | None = None) -> str:
+    """Create the config entry of a new game instance of ``plugin`` (``install.path`` = game root)
+    and return its id. ``settings`` are copied into the entry first (e.g. migrated ones)."""
+    pid = plugin.id
+    title = install_title(install)
+    gid = new_instance_id(cfg, pid, title)
+    entry = dict(settings or {})
+    entry.update({"plugin": pid, "title": title, "game_path": install.path})
+    _games_of(cfg)[gid] = entry
+    return gid
+
+
+def remove_game(cfg: dict, game_id: str) -> dict:
+    """Remove the config entry of a game instance (its data folder is not touched). Returns the
+    removed entry. KeyError if there is no such instance, ValueError for a plugin id."""
+    if not is_instance_id(game_id):
+        raise ValueError(f"'{game_id}' is not a game instance; only added games can be removed")
+    games = _games_of(cfg)
+    if game_id not in games:
+        raise KeyError(game_id)
+    return games.pop(game_id)
 
 
 _UNSET = object()
@@ -375,3 +511,13 @@ class Config(dict):
         if not isinstance(entry, dict):
             entry = games[plugin_id] = {}
         return entry
+
+    # ------------------------------------------------------------ game instances
+    def game_ids(self, plugins: dict) -> list[str]:
+        return game_ids(self, plugins)
+
+    def add_game_instance(self, plugin, install, settings: dict | None = None) -> str:
+        return add_game_instance(self, plugin, install, settings)
+
+    def remove_game(self, game_id: str) -> dict:
+        return remove_game(self, game_id)

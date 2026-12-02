@@ -18,7 +18,8 @@ from dataclasses import dataclass
 from typing import Callable, Iterable
 
 from . import length, llm as _llm, masking, reasoning, refusal, secrets
-from .config import Config, clean_context, data_dir
+from .config import (Config, clean_context, game_data_dir, game_display_name, game_ids, game_plugin_id,
+                     is_multi_instance)
 from .errors import LokingualError
 from .llm import DEFAULT_TEMPERATURE, OpenAICompatible
 from .memory import DONE, REFUSED, REVIEWED, STALE, Selection, TranslationMemory
@@ -168,17 +169,28 @@ def _suggestion(row: dict, source: str | None = None) -> tuple[str, str]:
 class Workspace:
     def __init__(self, cfg: Config, game: str):
         plugins = load_plugins()
-        if game not in plugins:
-            raise WorkspaceError(f"Unknown game '{game}'. Available: {', '.join(plugins)}")
-        self.cfg, self.plugin = cfg, plugins[game]
+        available = game_ids(cfg, plugins)
+        pid = game_plugin_id(game)
+        if game not in available:
+            plugin = plugins.get(pid)
+            if game == pid and plugin is not None and is_multi_instance(plugin):
+                raise WorkspaceError(
+                    f"{plugin.name} handles several games: add a game first (Game: New … in the main "
+                    f"window, CLI: lokingual game add {pid} /path/to/game). "
+                    f"Available: {', '.join(available) or 'none'}")
+            raise WorkspaceError(f"Unknown game '{game}'. Available: {', '.join(available) or 'none'}")
+        self.cfg, self.plugin = cfg, plugins[pid]
+        self.game_id = game
+        self.name = game_display_name(cfg, plugins, game)
         self.settings = dict(cfg.game(game))
         installs = self.plugin.detect(self.settings)
         if not installs:
-            raise WorkspaceError(f"{self.plugin.name} not found. Set the game folder in the settings "
+            raise WorkspaceError(f"{self.name} not found. Set the game folder in the settings "
                                  f"(CLI: lokingual set-path {game} /path/to/game).")
         self.install = installs[0]
         self.lang = cfg["target_language"]
-        self.dir = os.path.join(data_dir(), game)
+        # every game has its own folder (memory, scan, backups); game instances never share one
+        self.dir = game_data_dir(game)
         self.scan_path = os.path.join(self.dir, "scan.json")
         try:
             self.memory = TranslationMemory(

@@ -13,9 +13,11 @@ import time
 
 from .core import llm as _llm
 from .core import reasoning, secrets
-from .core.config import _UNSET, Config, clean_context, data_dir
+from .core.config import (_UNSET, Config, clean_context, find_game_by_path, game_data_dir, game_display_name,
+                          game_ids, game_plugin_id, is_instance_id, is_multi_instance, remove_game)
 from .core.errors import LokingualError
 from .core.exchange import FORMAT as EXCHANGE_FORMAT
+from .core.games import add_installs, find_game_installs, migrate_single_instance_games, probe_game
 from .core.llm import AuthError, ProviderError
 from .core.memory import REVIEWED, STATUSES, TODO, TRANSLATED, Selection, TranslationMemory
 from .core.workspace import _CFG, LANG_NAMES, Workspace, WorkspaceError
@@ -23,14 +25,94 @@ from .plugins import load_plugins
 
 
 def cmd_games(cfg, a):
-    for pid, p in load_plugins().items():
-        installs = p.detect(cfg.game(pid))
-        where = "; ".join(f"{i.path} ({i.version})" for i in installs) or "not found"
-        print(f"{pid:12} {p.name:20} {where}")
+    plugins = load_plugins()
+    for gid in game_ids(cfg, plugins):
+        p = plugins[game_plugin_id(gid)]
+        try:
+            installs = p.detect(dict(cfg.game(gid)))
+        except Exception as e:                       # one broken game must not hide the others
+            installs, where = [], f"detection failed: {e}"
+        else:
+            where = "; ".join(f"{i.path} ({i.version})" for i in installs) or "not found"
+        print(f"{gid:12} {game_display_name(cfg, plugins, gid):20} {where}")
+    for pid, p in plugins.items():
+        if is_multi_instance(p) and not any(game_plugin_id(g) == pid for g in game_ids(cfg, plugins)):
+            print(f"{pid:12} {p.name:20} no game added (lokingual game add {pid} /path/to/game)")
+
+
+def cmd_game(cfg, a):
+    plugins = load_plugins()
+    if a.action == "list":
+        ids = [g for g in game_ids(cfg, plugins) if is_instance_id(g)]
+        if not ids:
+            print("No games added. Add one: lokingual game add PLUGIN /path/to/game")
+        for gid in ids:
+            print(f"{gid}\t{game_display_name(cfg, plugins, gid)}\t{cfg.game(gid).get('game_path', '')}")
+        return
+    if a.action == "remove":
+        if not a.target or a.path:
+            raise WorkspaceError("Usage: lokingual game remove GAME_ID")
+        if not is_instance_id(a.target):
+            raise WorkspaceError(f"'{a.target}' is not an added game; only added games can be removed. "
+                                 f"Added: {', '.join(g for g in game_ids(cfg, plugins) if is_instance_id(g)) or 'none'}")
+        name = game_display_name(cfg, plugins, a.target)
+        try:
+            remove_game(cfg, a.target)
+        except KeyError:
+            raise WorkspaceError(f"Unknown game '{a.target}'. Added: "
+                                 f"{', '.join(g for g in game_ids(cfg, plugins) if is_instance_id(g)) or 'none'}") from None
+        cfg.save()
+        print(f"Removed '{name}' ({a.target}) from Lokingual. Its translation memory and scan stay on disk "
+              f"in {game_data_dir(a.target)}; the game folder is not touched.")
+        return
+    # add PLUGIN PATH
+    if not a.target or not a.path:
+        raise WorkspaceError("Usage: lokingual game add PLUGIN /path/to/game")
+    plugin = plugins.get(a.target)
+    multi = [pid for pid, p in plugins.items() if is_multi_instance(p)]
+    if plugin is None or not is_multi_instance(plugin):
+        raise WorkspaceError(f"'{a.target}' is not a plugin for several games. Use one of: {', '.join(multi) or 'none'}"
+                             + (f" (for {plugin.name} use: lokingual set-path {a.target} PATH)" if plugin else ""))
+    folder = os.path.abspath(os.path.expanduser(a.path))
+    inst = probe_game(plugin, folder)
+    installs = [inst] if inst is not None else find_game_installs(plugin, folder)
+    if not installs:
+        raise WorkspaceError(f"No {plugin.name} game found in {folder} (searched up to 3 folder levels deep).")
+    added, notes = add_installs(cfg, plugin, installs)
+    for n in notes:
+        print(n)
+    if added:
+        cfg.save()
+    for gid in added:
+        print(f"{gid}\t{game_display_name(cfg, plugins, gid)}\t{cfg.game(gid)['game_path']}")
+    if not added:
+        print("No new game added.")
+
+
+def _check_game(cfg, game: str) -> None:
+    plugins = load_plugins()
+    if game not in game_ids(cfg, plugins):
+        raise WorkspaceError(f"Unknown game '{game}'. Available: {', '.join(game_ids(cfg, plugins)) or 'none'}")
 
 
 def cmd_set_path(cfg, a):
-    cfg.game(a.game)["game_path"] = os.path.abspath(os.path.expanduser(a.path))
+    plugins = load_plugins()
+    plugin = plugins.get(a.game)
+    if plugin is not None and is_multi_instance(plugin):
+        raise WorkspaceError(f"{plugin.name} handles several games: add each with "
+                             f"lokingual game add {a.game} /path/to/game")
+    path = os.path.abspath(os.path.expanduser(a.path))
+    if is_instance_id(a.game):
+        _check_game(cfg, a.game)
+        p = plugins[game_plugin_id(a.game)]
+        inst = probe_game(p, path)
+        if inst is None:
+            raise WorkspaceError(f"No {p.name} game found in {path}.")
+        other = find_game_by_path(cfg, p.id, inst.path)
+        if other is not None and other != a.game:
+            raise WorkspaceError(f"{inst.path} is already configured as '{other}'.")
+        path = inst.path
+    cfg.game(a.game)["game_path"] = path
     cfg.save()
     print("saved")
 
@@ -415,14 +497,13 @@ def cmd_import_legacy(cfg, a):
 
 def cmd_memory(cfg, a):
     plugins = load_plugins()
-    if a.game not in plugins:
-        raise WorkspaceError(f"Unknown game '{a.game}'. Available: {', '.join(plugins)}")
-    if plugins[a.game].detect(dict(cfg.game(a.game))):
+    _check_game(cfg, a.game)
+    if plugins[game_plugin_id(a.game)].detect(dict(cfg.game(a.game))):
         ws = _open_workspace(cfg, a.game)
         mem, mem_dir, lang = ws.memory, ws.dir, ws.lang
     else:
         lang = cfg["target_language"]
-        mem_dir = os.path.join(data_dir(), a.game)
+        mem_dir = game_data_dir(a.game)
         try:
             mem = TranslationMemory(os.path.join(mem_dir, f"memory-{lang}.sqlite"), lang, game=a.game)
         except (sqlite3.DatabaseError, ValueError):
@@ -452,7 +533,12 @@ def cmd_memory(cfg, a):
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="lokingual", description="Translate games and game mods with LLMs.")
     s = p.add_subparsers(dest="cmd", required=True)
-    s.add_parser("games", help="list plugins and detected installations")
+    s.add_parser("games", help="list games and detected installations")
+    x = s.add_parser("game", help="add, list or remove games of plugins that serve several games (RPG Maker)")
+    x.add_argument("action", choices=["add", "list", "remove"],
+                   help="add PLUGIN PATH: add the game in PATH (or the games below it); list; remove GAME_ID")
+    x.add_argument("target", nargs="?", help="add: plugin id (e.g. rpgmaker), remove: game id")
+    x.add_argument("path", nargs="?", help="add: game folder (or a folder with several games)")
     x = s.add_parser("set-path", help="set the game folder manually")
     x.add_argument("game"); x.add_argument("path")
     x = s.add_parser("scan", help="read all texts of a game")
@@ -525,6 +611,8 @@ def main(argv=None):
     a = p.parse_args(argv)
     try:
         cfg = Config()
+        for note in migrate_single_instance_games(cfg, load_plugins()):
+            print(f"Note: {note}", file=sys.stderr)
         for name in cfg.get("keys_to_reenter") or []:
             if not secrets.get_key(name):
                 print(f"Note: the API key of provider '{name}' could not be copied. Set it: lokingual key set {name}",
@@ -533,7 +621,7 @@ def main(argv=None):
             p.error("provider add NAME URL --model MODEL")
         if a.cmd == "provider" and a.action == "duplicate" and not (a.name and (a.url or a.model)):
             p.error("provider duplicate SOURCE [NEW] --model MODEL")
-        {"games": cmd_games, "set-path": cmd_set_path, "scan": cmd_scan, "status": cmd_status,
+        {"games": cmd_games, "game": cmd_game, "set-path": cmd_set_path, "scan": cmd_scan, "status": cmd_status,
          "translate": cmd_translate, "build": cmd_build, "deploy": cmd_build, "provider": cmd_provider,
          "key": cmd_key, "import-legacy": cmd_import_legacy, "backfill-model": cmd_backfill_model,
          "memory": cmd_memory}[a.cmd](cfg, a)

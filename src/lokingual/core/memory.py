@@ -267,6 +267,29 @@ class TranslationMemory:
                 self._conn.close()
                 self._conn = None
 
+    def rename_game(self, old: str, new: str) -> int:
+        """Move the per-game unit hashes from game key ``old`` to ``new`` (one UPDATE in a
+        transaction; entries are shared and stay as they are). Returns the number of moved units.
+        sqlite3.IntegrityError (nothing changed) if ``new`` already has one of the units."""
+        if old == new:
+            return 0
+        with self._lock:
+            conn = self._conn
+            if conn is None:
+                raise ValueError(f"{self.path} is closed")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                n = conn.execute("UPDATE units SET game = ? WHERE game = ?", (new, old)).rowcount
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            if self.game in (old, new) and not self._units_changed:
+                self.game = new
+                self.units = _TrackedDict(self._dirty_units, self._removed_units, self._mutations,
+                                          dict(conn.execute("SELECT uid, hash FROM units WHERE game = ?", (new,))))
+        return n
+
     def _connect(self) -> sqlite3.Connection:
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
         conn = sqlite3.connect(

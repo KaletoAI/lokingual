@@ -157,7 +157,7 @@ class ExportDialog(QDialog):
         self.zip_check = QCheckBox("Pack each package into a ZIP file")
         opts.addRow("", self.zip_check)
         dest_row = QHBoxLayout()
-        self.dest_edit = QLineEdit(self.ws.cfg.game(self.ws.plugin.id).get("export_dir", ""))
+        self.dest_edit = QLineEdit(self._game_settings().get("export_dir", ""))
         self.dest_edit.setPlaceholderText("Choose a destination folder")
         self.browse_btn = QPushButton("Browse…")
         self.browse_btn.setAutoDefault(False)
@@ -239,8 +239,12 @@ class ExportDialog(QDialog):
         self.setMinimumHeight(max(560, need))
 
     # ------------------------------------------------------------- packages
+    def _game_settings(self) -> dict:
+        """Config entry of this game (game instances have their own; mod ids repeat across games)."""
+        return self.ws.cfg.game(getattr(self.ws, "game_id", None) or self.ws.plugin.id)
+
     def _permissions(self) -> dict:
-        return self.ws.cfg.game(self.ws.plugin.id).setdefault("permissions", {})
+        return self._game_settings().setdefault("permissions", {})
 
     def _fill(self, packages: list[str] | None) -> None:
         wanted = {p.strip().lower() for p in packages or [] if isinstance(p, str)}
@@ -446,7 +450,7 @@ class ExportDialog(QDialog):
             return
         fmt = self.format_combo.currentData()
         zip_ = self.zip_check.isChecked() and fmt != LOKINGUAL_FILE
-        self.ws.cfg.game(self.ws.plugin.id)["export_dir"] = dest
+        self._game_settings()["export_dir"] = dest
         try:
             self.ws.cfg.save()
         except OSError:

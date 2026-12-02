@@ -7,6 +7,8 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QApplication
 
 from ..core.config import Config
+from ..core.games import migrate_single_instance_games
+from ..plugins import load_plugins
 from .icons import app_icon
 from .main_window import MainWindow
 from .theme import apply_theme
@@ -21,6 +23,8 @@ def main() -> int:
     app.setOrganizationName("Lokingual")
     app.setWindowIcon(app_icon())
     cfg = Config()
+    # one-time move of old single RPG Maker games to game instances; MainWindow logs the notes
+    cfg.game_notes = migrate_single_instance_games(cfg, load_plugins())
     apply_theme(app, cfg.get("theme", "system"))
     window = MainWindow(cfg)
     window.show()
