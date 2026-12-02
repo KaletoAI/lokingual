@@ -186,3 +186,81 @@ def test_copy_key_never_persists_environment_key(monkeypatch):
     assert real.copy_key("envonly", "copy") is False and stored == {}
     stored["inring"] = "sk-ring"
     assert real.copy_key("inring", "copy") is True and stored["copy"] == "sk-ring"
+
+
+def test_secrets_keyring_error_propagates_and_get_key_records_last_error(tmp_path, monkeypatch):
+    from lokingual.core.errors import LokingualError
+    assert issubclass(secrets.SecretsError, LokingualError)
+
+    # conftest blocks real keyring with RuntimeError -> _keyring_key raises SecretsError
+    with pytest.raises(secrets.SecretsError, match="blocked in tests"):
+        secrets._keyring_key("hub")
+    with pytest.raises(secrets.SecretsError):
+        secrets.copy_key("hub", "copy")
+
+    # get_key stays tolerant and records last_error; env key clears last_error
+    assert secrets.get_key("hub") == ""
+    assert secrets.last_error and "blocked in tests" in secrets.last_error
+    assert not secrets.has_env_key("hub")
+    monkeypatch.setenv("LOKINGUAL_KEY_HUB", "sk-from-env")
+    assert secrets.has_env_key("hub")
+    assert secrets.get_key("hub") == "sk-from-env"
+    assert secrets.last_error is None
+
+    # Config.migrate and duplicate_provider catch SecretsError from copy_key read failure
+    cfg = Config(_write(tmp_path / "config.json", OLD))
+    assert sorted(cfg["keys_to_reenter"]) == ["hub · aion", "hub · claude-x"]
+    name, copied = cfg.duplicate_provider("hub", model="other-m")
+    assert not copied and name in cfg["keys_to_reenter"]
+
+
+def test_corrupt_or_non_dict_config_raises_lokingual_error_and_games_null_ok(tmp_path):
+    from lokingual.core.errors import LokingualError
+
+    bad = tmp_path / "corrupt.json"
+    bad.write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(LokingualError, match="not valid JSON – fix or delete it") as exc:
+        Config(str(bad))
+    assert str(bad) in str(exc.value)
+
+    arr = tmp_path / "list.json"
+    arr.write_text("[1, 2, 3]", encoding="utf-8")
+    with pytest.raises(LokingualError, match="not valid JSON – fix or delete it") as exc2:
+        Config(str(arr))
+    assert str(arr) in str(exc2.value)
+
+    null_games = tmp_path / "null_games.json"
+    null_games.write_text('{"games": null}', encoding="utf-8")
+    cfg = Config(str(null_games))
+    cfg.game("rimworld")["game_path"] = "/tmp/rw"
+    assert cfg["games"]["rimworld"]["game_path"] == "/tmp/rw"
+
+
+def test_config_rejects_url_credentials_and_validates_target_language(tmp_path, capsys):
+    from lokingual.core.config import DEFAULTS, make_provider
+
+    for bad_url in ("https://user:pass@api.example.com/v1", "http://token@localhost:8000/v1"):
+        with pytest.raises(ValueError, match="Do not put credentials in the URL"):
+            make_provider(bad_url, "m")
+        cfg = Config(str(tmp_path / "c.json"))
+        with pytest.raises(ValueError, match="Do not put credentials in the URL"):
+            cfg.set_provider("p", bad_url, "m")
+
+    # deepcopy of DEFAULTS keeps module defaults untouched
+    cfg = Config(str(tmp_path / "fresh.json"))
+    cfg["providers"]["x"] = {"url": "http://localhost/v1", "model": "m"}
+    assert DEFAULTS["providers"] == {}
+
+    # valid target_language tags kept
+    valid_path = tmp_path / "valid_lang.json"
+    valid_path.write_text('{"target_language": "pt-BR"}', encoding="utf-8")
+    assert Config(str(valid_path))["target_language"] == "pt-BR"
+    assert capsys.readouterr().err == ""
+
+    # invalid target_language falls back to default and warns on stderr
+    for bad_lang in ("../evil", "de/fr", "de\n", "", 42):
+        p = tmp_path / "bad_lang.json"
+        p.write_text(json.dumps({"target_language": bad_lang}), encoding="utf-8")
+        loaded = Config(str(p))
+        assert loaded["target_language"] == DEFAULTS["target_language"]
+        assert "target_language" in capsys.readouterr().err

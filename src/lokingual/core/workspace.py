@@ -18,6 +18,7 @@ from typing import Callable
 
 from . import masking, reasoning, refusal, secrets
 from .config import Config, clean_context, data_dir
+from .errors import LokingualError
 from .llm import OpenAICompatible
 from .memory import DONE, REFUSED, REVIEWED, STALE, Selection, TranslationMemory
 from .reuse import Match, ReuseIndex
@@ -64,7 +65,7 @@ LANG_NAMES = {"de": "German", "fr": "French", "es": "Spanish", "it": "Italian", 
               "nl": "Dutch", "cs": "Czech", "tr": "Turkish", "uk": "Ukrainian", "sv": "Swedish"}
 
 
-class WorkspaceError(Exception):
+class WorkspaceError(LokingualError):
     """Error with a message meant for the user."""
 
 
@@ -179,14 +180,13 @@ class Workspace:
     @property
     def has_scan(self) -> bool:
         """A scan exists and was made from the current installation."""
-        if not os.path.exists(self.scan_path):
-            return False
+        if self._scan is not None:
+            return True
         try:
-            with open(self.scan_path, encoding="utf-8") as f:
-                head = json.load(f).get("install")
-        except (OSError, ValueError):
+            self.load_scan()
+            return True
+        except (WorkspaceError, OSError):
             return False
-        return os.path.realpath(head or "") == os.path.realpath(self.install.path)
 
     def scan(self, only_active: bool = False, log: Callable[[str], None] = lambda _: None,
              should_stop: Callable[[], bool] = lambda: False) -> int:
@@ -202,15 +202,18 @@ class Workspace:
             u = self.plugin.extract(self.install, m)
             if any(x.translatable for x in u):
                 units[m.mod_id] = u
+        kept_mods = {m.mod_id: m for m in mods if m.mod_id in units}
         from .fsutil import atomic_write_json
         atomic_write_json(self.scan_path, {
             "install": self.install.path, "version": self.install.version,
-            "mods": [vars(m) for m in mods if m.mod_id in units],
+            "mods": [vars(m) for m in kept_mods.values()],
             "units": {k: [x.to_dict() for x in v] for k, v in units.items()}})
         stale = self.memory.sync(u for v in units.values() for u in v)
         self.revalidated = self.memory.revalidate(_line_ok, _refusal_ok)
         self.memory.save()
-        self._scan, self._rules = None, None
+        self._scan = (kept_mods, units)
+        self._rules = None
+        self._costs.clear()
         return stale
 
     def revalidate(self) -> int:
@@ -231,10 +234,15 @@ class Workspace:
                     data = json.load(f)
             except ValueError:
                 raise WorkspaceError("The scan file is damaged. Run a new scan.") from None
+            if not isinstance(data, dict):
+                raise WorkspaceError("The scan file is damaged. Run a new scan.")
             if os.path.realpath(data.get("install", "")) != os.path.realpath(self.install.path):
                 raise WorkspaceError("The last scan was made from a different game folder. Run a new scan.")
-            mods = {m["mod_id"]: ModInfo(**m) for m in data["mods"]}
-            units = {k: [TextUnit.from_dict(u) for u in v] for k, v in data["units"].items()}
+            try:
+                mods = {m["mod_id"]: ModInfo(**m) for m in data["mods"]}
+                units = {k: [TextUnit.from_dict(u) for u in v] for k, v in data["units"].items()}
+            except (KeyError, TypeError, ValueError):
+                raise WorkspaceError("The scan file is damaged. Run a new scan.") from None
             self._scan = (mods, units)
         return self._scan
 
@@ -319,14 +327,6 @@ class Workspace:
         if url is None:
             url = self.provider_info(name).url
         return OpenAICompatible(url, secrets.get_key(name), extra_body=extra, prompt_suffix=suffix)
-
-    def _pcfg(self, name: str) -> dict:
-        p = (self.cfg.get("providers") or {}).get(name)
-        return p if isinstance(p, dict) else {}
-
-    def _extra(self, name: str) -> dict:
-        """Extra request fields of a provider: tested reasoning switch + manual "request_extra"."""
-        return self.request_options(name)[0]
 
     def request_options(self, name: str | None = None, mode: str | None = None) -> tuple[dict, str, str, str]:
         """(extra request body, prompt suffix, note, effective reasoning mode) of a provider.

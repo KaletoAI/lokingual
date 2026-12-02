@@ -486,3 +486,52 @@ def test_request_options_per_run_override():
     extra, _, note, mode = request_options(pcfg, "high")
     assert extra == {"reasoning_effort": "high"} and mode == "high" and not note
     assert request_options(pcfg, "default")[0] == {} and request_options(pcfg, "default")[3] == "default"
+
+
+def test_request_options_untested_override_note():
+    from lokingual.core.reasoning import request_options
+    for pcfg in ({"model": "m"}, {"model": ""}, {"model": "m", "reasoning": {}}):
+        extra, suffix, note, mode = request_options(pcfg, "high")
+        assert (extra, suffix, mode) == ({}, "", "default")
+        assert note == "Reasoning setting 'high' ignored: no reasoning test has been run for this provider yet."
+
+
+def test_cli_test_reasoning_passes_target_language_and_unused_ws_helpers_removed(env, monkeypatch, capsys):
+    from lokingual import cli
+    from lokingual.core.workspace import Workspace
+    assert not hasattr(Workspace, "_pcfg") and not hasattr(Workspace, "_extra")
+
+    cfg, _ = env
+    cfg["target_language"] = "fr"
+    cfg["providers"]["hub"]["url"] = "http://127.0.0.1:9999/v1"
+    cfg.save()
+    seen_lang = []
+
+    def fake_probe(client, model, *, language="German", include_effort=True, log=None, should_stop=None):
+        seen_lang.append(language)
+        base = reasoning.VariantResult("baseline", "baseline (no switch)", "ok", 0, 10, 10, output_ok=True)
+        return reasoning.ProbeResult(model, base, tested="2026-12-02")
+
+    monkeypatch.setattr(reasoning, "probe", fake_probe)
+    cli.main(["provider", "test-reasoning", "hub", "-y", "--no-effort"])
+    capsys.readouterr()
+    assert seen_lang == ["French"]
+
+
+def test_rule_index_deduplication_preserves_order_and_types(tmp_path):
+    mem = TranslationMemory(str(tmp_path / "m.json"), "de")
+    units = [
+        _rule("D1", "k->", "alpha"),
+        _rule("D1", "k(p=2)->", "beta"),
+        _rule("D1", "k(p=3)->", "alpha"),   # duplicate in same def
+        _rule("D2", "g->", "x"),
+        _rule("D3", "g->", "y"),
+        _rule("D3", "g(p=2)->", "x"),       # duplicate across defs
+        _rule("D1", "r->", "Use [k] and [g] and [k]."),
+    ]
+    idx = RuleIndex(units)
+    assert idx.by_kw["k"][("RulePackDef", "D1")] == ["alpha", "beta"]
+    assert idx.definers("k", "Use [k] and [g] and [k].") == ["alpha", "beta"]
+    assert idx.definers("g", "Use [k] and [g] and [k].") == ["x", "y"]
+    levels = idx.plan(["Use [k] and [g] and [k].", "beta", "alpha", "x", "y"], mem)
+    assert levels == [["beta", "alpha", "x", "y"], ["Use [k] and [g] and [k]."]]

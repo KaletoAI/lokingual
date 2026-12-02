@@ -201,3 +201,203 @@ def test_extra_body_and_reasoning_tokens(monkeypatch):
     text, u = p.chat("m", "sys", "user")
     assert sent["thinking"] == {"type": "disabled"} and sent["model"] == "m"
     assert u.reasoning_tokens == 79 and u.completion_tokens == 97
+
+
+@pytest.mark.parametrize("url", [
+    "file:///etc/passwd",
+    "ftp://127.0.0.1/v1",
+    "data:text/plain,hello",
+    "http:///v1",
+    "not-a-url",
+    "",
+])
+def test_non_http_and_hostless_urls_rejected(url):
+    with pytest.raises(ProviderError, match="only http:// and https:// are supported"):
+        OpenAICompatible(url, "my-secret-token")
+
+
+def test_opener_excludes_file_ftp_and_data_handlers():
+    import urllib.request
+    client = OpenAICompatible("http://127.0.0.1:8000/v1", KEY)
+    forbidden = (urllib.request.FileHandler, urllib.request.FTPHandler, urllib.request.DataHandler)
+    assert not any(isinstance(h, forbidden) for h in client._opener.handlers)
+    for scheme in ("file", "ftp", "data"):
+        assert scheme not in client._opener.handle_open
+
+
+@pytest.mark.parametrize("url", [
+    "http://user:supersecret@127.0.0.1:8000/v1",
+    "https://sk-secret-token@api.example.com/v1",
+    "http://:onlypass@127.0.0.1:8000/v1",
+])
+def test_userinfo_url_rejected_without_echoing_credentials(url):
+    with pytest.raises(ProviderError, match="Do not put credentials in the URL") as exc:
+        OpenAICompatible(url)
+    assert "supersecret" not in str(exc.value)
+    assert "sk-secret-token" not in str(exc.value)
+    assert "onlypass" not in str(exc.value)
+
+
+def test_redirect_to_another_host_drops_authorization_while_same_host_keeps_it():
+    seen_a, seen_b = [], []
+
+    class TargetHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen_b.append((self.path, self.headers.get("Authorization")))
+            data = json.dumps({"data": [{"id": "m-target"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    srv_b = ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+    tb = threading.Thread(target=srv_b.serve_forever, daemon=True)
+    tb.start()
+    url_b = f"http://127.0.0.1:{srv_b.server_address[1]}"
+
+    class RedirectorHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen_a.append((self.path, self.headers.get("Authorization")))
+            if self.path == "/cross/models":
+                self.send_response(302)
+                self.send_header("Location", f"{url_b}/v1/models")
+                self.end_headers()
+                return
+            if self.path == "/same/models":
+                self.send_response(302)
+                self.send_header("Location", "/dest/models")
+                self.end_headers()
+                return
+            data = json.dumps({"data": [{"id": "m-same"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    srv_a = ThreadingHTTPServer(("127.0.0.1", 0), RedirectorHandler)
+    ta = threading.Thread(target=srv_a.serve_forever, daemon=True)
+    ta.start()
+    url_a = f"http://127.0.0.1:{srv_a.server_address[1]}"
+    try:
+        assert OpenAICompatible(url_a + "/cross", "my-secret-key").list_models() == ["m-target"]
+        assert seen_a == [("/cross/models", "Bearer my-secret-key")]
+        assert seen_b == [("/v1/models", None)]
+
+        seen_a.clear()
+        assert OpenAICompatible(url_a + "/same", "my-secret-key").list_models() == ["m-same"]
+        assert seen_a == [("/same/models", "Bearer my-secret-key"), ("/dest/models", "Bearer my-secret-key")]
+    finally:
+        srv_a.shutdown()
+        srv_a.server_close()
+        srv_b.shutdown()
+        srv_b.server_close()
+        ta.join(5)
+        tb.join(5)
+
+
+def test_redirect_refuses_https_downgrade_and_non_http_schemes(server):
+    import urllib.request
+    from lokingual.core.llm import _RedirectHandler
+
+    rh = _RedirectHandler()
+    https_req = urllib.request.Request("https://api.example.com/v1/models")
+    https_req.add_unredirected_header("Authorization", "Bearer top-secret")
+    with pytest.raises(ProviderError, match="https:// to http://"):
+        rh.redirect_request(https_req, None, 302, "Found", {}, "http://api.example.com/v1/models")
+    with pytest.raises(ProviderError, match="only http:// and https://"):
+        rh.redirect_request(https_req, None, 302, "Found", {}, "ftp://api.example.com/v1/models")
+
+
+def test_error_messages_redact_api_key_bearer_and_sk_tokens():
+    secret = "custom-api-secret-98765"
+
+    class EchoErrorHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            auth = self.headers.get("Authorization", "")
+            if self.path == "/err/models":
+                body = json.dumps({"error": f"rejected {secret}, auth={auth}, other=sk-live-xyz999"}).encode()
+                status = 500
+            elif self.path == "/auth/models":
+                body = json.dumps({"error": f"invalid key {secret}"}).encode()
+                status = 401
+            elif self.path == "/bigerr/models":
+                body = (f"bad key {secret} " + ("x" * (80 * 1024))).encode()
+                status = 502
+            else:
+                body = json.dumps({"unexpected": f"echo {secret} and sk-echoed-12345"}).encode()
+                status = 200
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), EchoErrorHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        with pytest.raises(ProviderError) as exc:
+            OpenAICompatible(base + "/err", secret).list_models()
+        msg = str(exc.value)
+        assert secret not in msg
+        assert "sk-live-xyz999" not in msg
+        assert "[REDACTED]" in msg
+
+        with pytest.raises(AuthError) as auth_exc:
+            OpenAICompatible(base + "/auth", secret).list_models()
+        assert secret not in str(auth_exc.value) and "[REDACTED]" in str(auth_exc.value)
+
+        with pytest.raises(ProviderError) as exc2:
+            OpenAICompatible(base + "/bigerr", secret).list_models()
+        assert secret not in str(exc2.value) and "[REDACTED]" in str(exc2.value)
+        assert len(str(exc2.value)) < 400
+
+        with pytest.raises(ProviderError) as exc3:
+            OpenAICompatible(base + "/echo", secret).list_models()
+        assert secret not in str(exc3.value)
+        assert "sk-echoed-12345" not in str(exc3.value)
+        assert "[REDACTED]" in str(exc3.value)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(5)
+
+
+def test_oversized_response_raises_provider_error(monkeypatch):
+    from lokingual.core import llm as llm_mod
+
+    class BigHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            payload = b'{"data": "' + (b"a" * 2048) + b'"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), BigHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    monkeypatch.setattr(llm_mod, "MAX_RESPONSE_BYTES", 1024)
+    try:
+        with pytest.raises(ProviderError, match="response too large"):
+            OpenAICompatible(f"http://127.0.0.1:{srv.server_address[1]}/v1", KEY).list_models()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(5)

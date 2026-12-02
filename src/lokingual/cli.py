@@ -10,9 +10,11 @@ import sys
 
 from .core import reasoning, secrets
 from .core.config import Config, clean_context
-from .core.llm import AuthError, BadRequest, OpenAICompatible
+from .core.errors import LokingualError
+from .core.exchange import FORMAT as EXCHANGE_FORMAT
+from .core.llm import AuthError, OpenAICompatible, ProviderError
 from .core.memory import REVIEWED, STATUSES, TODO, TRANSLATED, Selection
-from .core.workspace import Workspace, WorkspaceError
+from .core.workspace import LANG_NAMES, Workspace, WorkspaceError
 from .plugins import load_plugins
 
 
@@ -64,29 +66,39 @@ def _provider_for_model(cfg, model: str) -> str:
 
 def selection_from_args(a, cfg=None) -> Selection:
     explicit = bool(a.status)
-    statuses = set(_split(a.status)) if explicit else set(TODO)
-    unknown = statuses - set(STATUSES)
-    if unknown:
-        raise WorkspaceError(f"Unknown status: {', '.join(sorted(unknown))}. Known: {', '.join(STATUSES)}")
-    if REVIEWED in statuses and not a.include_reviewed:
-        raise WorkspaceError("Re-translating reviewed (hand-checked) strings replaces your own work. "
-                             "Add --include-reviewed to really do that.")
-    models = None
-    if a.model_filter is not None:
-        models = set(_split(a.model_filter)) or {""}          # '' = translations without a known model
-        if not explicit:
-            statuses = {TRANSLATED}
-            print("Note: --model-filter without --status re-translates translated strings of these models "
-                  "(--status translated).", file=sys.stderr)
-        elif not statuses & {TRANSLATED, REVIEWED}:
+    models = (set(_split(a.model_filter)) or {""}) if a.model_filter is not None else None
+    refused_by = None
+    refused_items = _split(getattr(a, "refused_by", None))
+    if refused_items:
+        names = set(cfg.provider_names()) if cfg is not None else set()
+        refused_by = set()
+        for v in refused_items:
+            if v in names:
+                m = cfg.provider(v)["model"]
+                if not m:
+                    raise WorkspaceError(f"Provider '{v}' has no model set.")
+                refused_by.add(m)
+            else:
+                refused_by.add(v)
+    if explicit:
+        statuses = set(_split(a.status))
+        unknown = statuses - set(STATUSES)
+        if unknown:
+            raise WorkspaceError(f"Unknown status: {', '.join(sorted(unknown))}. Known: {', '.join(STATUSES)}")
+        if REVIEWED in statuses and not a.include_reviewed:
+            raise WorkspaceError("Re-translating reviewed (hand-checked) strings replaces your own work. "
+                                 "Add --include-reviewed to really do that.")
+        if models is not None and not (statuses & {TRANSLATED, REVIEWED}):
             print("Warning: --model-filter only applies to translated/reviewed strings; add "
                   "--status translated to re-translate them.", file=sys.stderr)
-    refused_by = None
-    if getattr(a, "refused_by", None):
-        names = set(cfg.provider_names()) if cfg is not None else set()
-        refused_by = {cfg.provider(v)["model"] if v in names else v for v in _split(a.refused_by)}
-        if not explicit:
-            statuses = set(TODO) | {TRANSLATED} | ({REVIEWED} if a.include_reviewed else set())
+    elif refused_by is not None:
+        statuses = set(TODO) | {TRANSLATED} | ({REVIEWED} if a.include_reviewed else set())
+    elif models is not None:
+        statuses = {TRANSLATED}
+        print("Note: --model-filter without --status re-translates translated strings of these models "
+              "(--status translated).", file=sys.stderr)
+    else:
+        statuses = set(TODO)
     return Selection(statuses, models, _split(a.mods) or None, bool(a.include_reviewed), refused_by=refused_by)
 
 
@@ -95,6 +107,8 @@ def _retry_hint(a, provider: str) -> str:
     parts = ["lokingual", "translate", a.game, "--provider", "OTHER", "--refused-by", provider]
     if a.status:
         parts += ["--status", a.status]
+    if getattr(a, "model_filter", None) is not None:
+        parts += ["--model-filter", a.model_filter]
     if a.include_reviewed:
         parts.append("--include-reviewed")
     if a.mods:
@@ -121,9 +135,10 @@ def cmd_translate(cfg, a):
     try:
         st = ws.translate(name, sel, max_batches=a.max, batch_tokens=a.tokens)
     except AuthError as e:
-        raise WorkspaceError(f"{e}\nSet the key: lokingual key set {name}")
-    except BadRequest as e:
-        raise WorkspaceError(str(e))
+        extra = f"\nKeyring error: {secrets.last_error}" if secrets.last_error else ""
+        raise WorkspaceError(f"{e}{extra}\nSet the key: lokingual key set {name}") from None
+    except ProviderError as e:
+        raise WorkspaceError(str(e)) from None
     print(f"Done: {st.ok} translated, {st.refused} refused, {st.failed} failed in {st.batches} batches; "
           f"tokens {st.usage.prompt_tokens}+{st.usage.completion_tokens}.")
     if st.refused_texts:
@@ -159,7 +174,10 @@ def cmd_provider(cfg, a):
     if a.action == "add":
         if a.name in cfg.provider_names():
             raise WorkspaceError(f"Provider '{a.name}' already exists.")
-        cfg.set_provider(a.name, a.url, a.model or "", _price(a), a.context)
+        try:
+            cfg.set_provider(a.name, a.url, a.model or "", _price(a), a.context)
+        except ValueError as e:
+            raise WorkspaceError(str(e)) from None
         cfg.save()
         if not a.model:
             print("Note: no model set (--model). Translation needs one.")
@@ -199,11 +217,15 @@ def cmd_provider(cfg, a):
         if not a.yes and not _confirm():
             print("Nothing sent.")
             return
-        client = OpenAICompatible(p["url"], secrets.get_key(a.name))
+        lang = LANG_NAMES.get(cfg["target_language"], cfg["target_language"])
         try:
-            res = reasoning.probe(client, p["model"], include_effort=not a.no_effort, log=print)
+            client = OpenAICompatible(p["url"], secrets.get_key(a.name))
+            res = reasoning.probe(client, p["model"], language=lang, include_effort=not a.no_effort, log=print)
         except AuthError as e:
-            raise WorkspaceError(f"{e}\nSet the key: lokingual key set {a.name}") from None
+            extra = f"\nKeyring error: {secrets.last_error}" if secrets.last_error else ""
+            raise WorkspaceError(f"{e}{extra}\nSet the key: lokingual key set {a.name}") from None
+        except ProviderError as e:
+            raise WorkspaceError(str(e)) from None
         for line in res.summary():
             print(" ", line)
         cfg["providers"][a.name]["reasoning"] = res.to_config(a.mode)
@@ -225,13 +247,26 @@ def cmd_provider(cfg, a):
         print(f"batch size of {a.name}: {own or cfg['batch_tokens']} tokens" + ("" if own else " (default)"))
     elif a.action == "list":
         missing = set(cfg.get("keys_to_reenter") or [])
+        keyring_err = None
         for n in cfg.provider_names():
             p = cfg.provider(n)
             mark = "*" if n == cfg.get("default_provider") else " "
             price = p.get("price")
             price = f"  ${price['in']:g}/${price['out']:g} per 1M" if price else ""
-            key = "yes" if secrets.get_key(n) else ("re-enter!" if n in missing else "no")
+            secrets.last_error = None
+            if secrets.has_env_key(n):
+                key = "env"
+            elif secrets.get_key(n):
+                key = "keyring"
+            elif n in missing:
+                key = "re-enter!"
+            else:
+                key = "no"
+            if secrets.last_error and keyring_err is None:
+                keyring_err = secrets.last_error
             print(f"{mark} {n:20} {p['model'] or '-':30} {p['url']}  key: {key}{price}")
+        if keyring_err:
+            print(f"Warning: {keyring_err}", file=sys.stderr)
 
 
 def _known(cfg, name):
@@ -257,19 +292,18 @@ def cmd_backfill_model(cfg, a):
         return
     print(f"{n} translated strings have no recorded model. They will be marked as translated by "
           f"{info.model} ({info.name}). Reviewed strings are not changed.")
-    if not a.yes:
-        try:
-            answer = input("Continue? [y/N] ").strip().lower()
-        except EOFError:
-            answer = ""
-        if answer not in ("y", "yes"):
-            print("Nothing changed.")
-            return
+    if not a.yes and not _confirm():
+        print("Nothing changed.")
+        return
     print(f"Updated {ws.backfill_model(info.name)} strings.")
 
 
 def cmd_key(cfg, a):
     if a.action == "set":
+        _known(cfg, a.provider)
+        if secrets.has_env_key(a.provider):
+            print(f"Warning: {secrets.env_name(a.provider)} is set in the environment and overrides the keyring.",
+                  file=sys.stderr)
         key = getpass.getpass(f"API key for {a.provider} (input hidden): ").strip()
         if not key:
             raise WorkspaceError("Empty key – nothing saved.")
@@ -279,15 +313,30 @@ def cmd_key(cfg, a):
             cfg.save()
         print(f"Saved in the system keyring ({secrets.backend_name()}).")
     else:
+        if secrets.has_env_key(a.provider):
+            print(f"Warning: {secrets.env_name(a.provider)} is set in the environment and overrides the keyring.",
+                  file=sys.stderr)
         secrets.delete_key(a.provider)
         print("deleted")
 
 
 def cmd_import_legacy(cfg, a):
     ws = Workspace(cfg, a.game)
-    with open(a.file, encoding="utf-8") as f:
-        pairs = json.load(f)
-    n = ws.memory.import_pairs(pairs)
+    try:
+        with open(a.file, encoding="utf-8") as f:
+            pairs = json.load(f)
+    except (OSError, UnicodeDecodeError) as e:
+        raise WorkspaceError(f"Cannot read {a.file}: {e}") from None
+    except json.JSONDecodeError as e:
+        raise WorkspaceError(f"{a.file} is not valid JSON: {e}") from None
+    if isinstance(pairs, dict) and pairs.get("format") == EXCHANGE_FORMAT:
+        raise WorkspaceError(
+            f"{a.file} is a Lokingual exchange file (.lokingual.json) – use the exchange import instead."
+        )
+    try:
+        n = ws.memory.import_pairs(pairs)
+    except ValueError as e:
+        raise WorkspaceError(f"{a.file}: {e}") from None
     ws.memory.save()
     print(f"Imported {n} translations.")
 
@@ -350,20 +399,20 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None):
     p = build_parser()
     a = p.parse_args(argv)
-    cfg = Config()
-    for name in cfg.get("keys_to_reenter") or []:
-        if not secrets.get_key(name):
-            print(f"Note: the API key of provider '{name}' could not be copied. Set it: lokingual key set {name}",
-                  file=sys.stderr)
-    if a.cmd == "provider" and a.action == "add" and not (a.name and a.url):
-        p.error("provider add NAME URL --model MODEL")
-    if a.cmd == "provider" and a.action == "duplicate" and not (a.name and (a.url or a.model)):
-        p.error("provider duplicate SOURCE [NEW] --model MODEL")
     try:
+        cfg = Config()
+        for name in cfg.get("keys_to_reenter") or []:
+            if not secrets.get_key(name):
+                print(f"Note: the API key of provider '{name}' could not be copied. Set it: lokingual key set {name}",
+                      file=sys.stderr)
+        if a.cmd == "provider" and a.action == "add" and not (a.name and a.url):
+            p.error("provider add NAME URL --model MODEL")
+        if a.cmd == "provider" and a.action == "duplicate" and not (a.name and (a.url or a.model)):
+            p.error("provider duplicate SOURCE [NEW] --model MODEL")
         {"games": cmd_games, "set-path": cmd_set_path, "scan": cmd_scan, "status": cmd_status,
          "translate": cmd_translate, "build": cmd_build, "deploy": cmd_build, "provider": cmd_provider,
          "key": cmd_key, "import-legacy": cmd_import_legacy, "backfill-model": cmd_backfill_model}[a.cmd](cfg, a)
-    except WorkspaceError as e:
+    except LokingualError as e:
         sys.exit(str(e))
 
 

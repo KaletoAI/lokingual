@@ -348,6 +348,7 @@ def request_options(pcfg: dict, override: str | None = None) -> tuple[dict, str,
     extra: dict = {}
     suffix, note, mode = "", "", "default"
     r = pcfg.get("reasoning")
+    has_test = isinstance(r, dict) and any(k in r for k in ("tested", "model", "off", "off_suffix", "effort"))
     wanted = r.get("mode", "default") if isinstance(r, dict) else "default"
     if override is not None:                      # per-run override (e.g. raise the effort for a re-translation)
         wanted = override
@@ -357,7 +358,9 @@ def request_options(pcfg: dict, override: str | None = None) -> tuple[dict, str,
         wanted = "default"
     if wanted != "default":
         model = pcfg.get("model", "")
-        if r.get("model") != model:
+        if not has_test:
+            note = f"Reasoning setting '{wanted}' ignored: no reasoning test has been run for this provider yet."
+        elif r.get("model") != model:
             note = (f"Reasoning setting '{wanted}' ignored: it was tested with model {r.get('model') or '?'}, "
                     f"the provider now uses {model or '(none)'}. Run the reasoning test again.")
         elif wanted == "off":

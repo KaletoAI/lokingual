@@ -578,3 +578,47 @@ def test_deploy_warns_when_translation_mod_inactive_or_too_early(tmp_path):
     assert res.warnings and "loads before" in res.warnings[0]
     _mods_config(tmp_path, "ludeon.rimworld", "rule.mod", "other.mod", "lokingual.de")   # correct
     assert p.build(inst, units, mods, mem, "de", {}, str(tmp_path / "bk")).warnings == []
+
+
+def test_workspace_scan_keeps_cache_and_has_scan_loads_once(tmp_path, monkeypatch):
+    import json
+    from lokingual.core.config import Config
+    from lokingual.core.workspace import Workspace
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    g = tmp_path / "RimWorld"
+    m = g / "Mods" / "rulemod"
+    empty_mod = g / "Mods" / "emptymod"
+    (m / "Defs").mkdir(parents=True)
+    (m / "About").mkdir()
+    (empty_mod / "About").mkdir(parents=True)
+    (g / "Version.txt").write_text("1.6.4871 rev600")
+    (m / "About" / "About.xml").write_text(ABOUT)
+    (m / "Defs" / "d.xml").write_text(DEFS)
+    (empty_mod / "About" / "About.xml").write_text('<ModMetaData><name>Empty</name><packageId>e.m</packageId></ModMetaData>')
+
+    c = Config(str(tmp_path / "config" / "lokingual" / "config.json"))
+    c.game("rimworld")["game_path"] = str(g)
+    c.game("rimworld")["config_path"] = str(tmp_path / "rwconfig")
+    ws = Workspace(c, "rimworld")
+    assert ws.has_scan is False
+
+    ws._costs["stale_key"] = 99
+    ws.scan()
+    # scan() keeps _scan populated with only mods that have translatable units, and clears _costs/_rules
+    assert ws._scan is not None
+    assert list(ws._scan[0]) == ["rulemod"]
+    assert ws._costs == {} and ws._rules is None
+    assert ws.has_scan is True
+
+    # Fresh Workspace: has_scan parses scan.json once and caches it for subsequent load_scan/status calls
+    ws2 = Workspace(c, "rimworld")
+    assert ws2._scan is None
+    loads = []
+    real_load = json.load
+    monkeypatch.setattr(json, "load", lambda f, *a, **k: loads.append(1) or real_load(f, *a, **k))
+    assert ws2.has_scan is True
+    assert ws2._scan is not None and len(loads) == 1
+    assert len(ws2.status()) == 1
+    assert len(loads) == 1

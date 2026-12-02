@@ -4,9 +4,34 @@ from __future__ import annotations
 import http.client
 import json
 import math
+import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from urllib.parse import SplitResult, urlsplit
+
+from .config import has_url_credentials
+from .errors import CREDENTIALS_IN_URL_MSG
+
+MAX_RESPONSE_BYTES = 32 * 1024 * 1024
+MAX_ERROR_BYTES = 64 * 1024
+
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+(?!\[REDACTED\])[^\s\"'`,;)}\]]+")
+_SK_KEY_RE = re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9._-]+")
+_URL_USERINFO_RE = re.compile(r"(://)(?!\[REDACTED\]@)[^/@\s]+@")
+
+
+def _redact(text: str, api_key: str = "") -> str:
+    """Strip the API key, Bearer tokens, sk-… keys and URL userinfo from error text."""
+    if not text:
+        return text
+    out = str(text)
+    if api_key:
+        out = out.replace(api_key, "[REDACTED]")
+    out = _BEARER_RE.sub("Bearer [REDACTED]", out)
+    out = _SK_KEY_RE.sub("[REDACTED]", out)
+    out = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", out)
+    return out
 
 
 class ProviderError(Exception):
@@ -106,15 +131,96 @@ def parse_model_info(item) -> ModelInfo | None:
     return ModelInfo(name.strip(), price_in, price_out, context, chat)
 
 
+def _validate_base_url(base_url: str, api_key: str = "") -> str:
+    url = (base_url or "").strip()
+    if has_url_credentials(url):
+        raise ProviderError(CREDENTIALS_IN_URL_MSG)
+    try:
+        parts = urlsplit(url)
+        _ = parts.port
+    except ValueError as e:
+        raise ProviderError(_redact(f"invalid URL {url!r}: {e}", api_key)) from None
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+        redacted = _redact(url, api_key)
+        raise ProviderError(f"invalid URL {redacted!r}: only http:// and https:// are supported")
+    if any(c.isspace() for c in url):
+        raise ProviderError(_redact(f"invalid URL {url!r}: URL must not contain whitespace", api_key))
+    return url.rstrip("/")
+
+
+def _same_host(old: SplitResult, new: SplitResult) -> bool:
+    if (old.hostname or "").lower() != (new.hostname or "").lower():
+        return False
+    old_scheme, new_scheme = old.scheme.lower(), new.scheme.lower()
+    old_port = old.port or (443 if old_scheme == "https" else 80)
+    new_port = new.port or (443 if new_scheme == "https" else 80)
+    if old_scheme == new_scheme:
+        return old_port == new_port
+    if old_scheme == "http" and new_scheme == "https":
+        return old.port in (None, 80) and new.port in (None, 443)
+    return False
+
+
+class _RedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuses non-http(s) redirects and https->http downgrades; drops Authorization across hosts."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if has_url_credentials(newurl):
+            raise ProviderError(CREDENTIALS_IN_URL_MSG)
+        try:
+            old_parts = urlsplit(req.full_url)
+            new_parts = urlsplit(newurl)
+            _ = new_parts.port
+        except ValueError as e:
+            raise ProviderError(_redact(f"invalid redirect URL {newurl!r}: {e}")) from None
+        old_scheme, new_scheme = old_parts.scheme.lower(), new_parts.scheme.lower()
+        if new_scheme not in ("http", "https") or not new_parts.hostname:
+            raise ProviderError(f"invalid redirect URL {_redact(newurl)!r}: only http:// and https:// are supported")
+        if old_scheme == "https" and new_scheme != "https":
+            raise ProviderError(f"refusing redirect from https:// to http:// ({_redact(newurl)!r})")
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        for store in (new_req.headers, new_req.unredirected_hdrs):
+            for k in [k for k in store if k.lower() == "authorization"]:
+                del store[k]
+        if _same_host(old_parts, new_parts):
+            auth = req.get_header("Authorization")
+            if auth:
+                new_req.add_unredirected_header("Authorization", auth)
+        return new_req
+
+
+def _build_opener() -> urllib.request.OpenerDirector:
+    # OpenerDirector directly: urllib.request.build_opener() always includes FileHandler,
+    # FTPHandler and DataHandler from its default_classes.
+    opener = urllib.request.OpenerDirector()
+    proxies = {k: v for k, v in urllib.request.getproxies().items() if k in ("http", "https", "no")}
+    handlers: list[urllib.request.BaseHandler] = [
+        urllib.request.ProxyHandler(proxies),
+        urllib.request.UnknownHandler(),
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPDefaultErrorHandler(),
+        _RedirectHandler(),
+        urllib.request.HTTPErrorProcessor(),
+    ]
+    if hasattr(urllib.request, "HTTPSHandler"):
+        handlers.append(urllib.request.HTTPSHandler())
+    for h in handlers:
+        opener.add_handler(h)
+    return opener
+
+
 class OpenAICompatible:
     """Works with OpenAI, LiteLLM proxies, Ollama, LM Studio, koboldcpp, vLLM …"""
 
     def __init__(self, base_url: str, api_key: str = "", temperature: float = 0.2, timeout: int = 900,
                  extra_body: dict | None = None, prompt_suffix: str = ""):
-        self.base_url = base_url.rstrip("/")
         self.api_key, self.temperature, self.timeout = api_key, temperature, timeout
+        self.base_url = _validate_base_url(base_url, api_key)
         self.extra_body = dict(extra_body or {})   # e.g. {"thinking": {"type": "disabled"}} to switch reasoning off
         self.prompt_suffix = prompt_suffix or ""   # e.g. "/no_think", appended to the user message
+        self._opener = _build_opener()
 
     def chat(self, model: str, system: str, user: str) -> tuple[str, Usage]:
         body = {**self.extra_body, "model": model, "temperature": self.temperature, "stream": False,
@@ -124,7 +230,7 @@ class OpenAICompatible:
         try:
             text = data["choices"][0]["message"]["content"] or ""
         except (KeyError, IndexError, TypeError):
-            raise ProviderError(f"unexpected response: {str(data)[:200]}") from None
+            raise ProviderError(_redact(f"unexpected response: {_redact(str(data), self.api_key)[:200]}", self.api_key)) from None
         u = data.get("usage") or {}
         details = u.get("completion_tokens_details") or {}
         return text, Usage(u.get("prompt_tokens", 0) or 0, u.get("completion_tokens", 0) or 0,
@@ -136,7 +242,7 @@ class OpenAICompatible:
         data = self._request("/models", None, timeout=timeout)
         items = data.get("data") if isinstance(data, dict) else data
         if not isinstance(items, list):
-            raise ProviderError(f"unexpected response: {str(data)[:200]}")
+            raise ProviderError(_redact(f"unexpected response: {_redact(str(data), self.api_key)[:200]}", self.api_key))
         infos: dict[str, ModelInfo] = {}
         for item in items:
             info = parse_model_info(item)
@@ -153,30 +259,41 @@ class OpenAICompatible:
         headers = {"Accept": "application/json"}
         if body is not None:
             headers["Content-Type"] = "application/json"
-        if self.api_key:
-            headers["Authorization"] = "Bearer " + self.api_key
         try:
             req = urllib.request.Request(self.base_url + path, headers=headers,
                                          data=None if body is None else json.dumps(body).encode())
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                raw = r.read()
+            if self.api_key:
+                req.add_unredirected_header("Authorization", "Bearer " + self.api_key)
+            with self._opener.open(req, timeout=timeout) as r:
+                raw = r.read(MAX_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as e:
-            full = e.read().decode("utf-8", "replace")
-            msg = full[:300]
+            try:
+                err_bytes = e.read(MAX_ERROR_BYTES) if e.fp is not None else b""
+            finally:
+                try:
+                    e.close()
+                except Exception:
+                    pass
+            full = err_bytes.decode("utf-8", "replace")
+            msg = _redact(full, self.api_key)[:300]
             if _is_policy_block(e.code, full):
-                raise ContentBlocked(f"blocked by the provider's content policy ({e.code}): {msg}") from None
+                raise ContentBlocked(_redact(f"blocked by the provider's content policy ({e.code}): {msg}", self.api_key)) from None
             if e.code in (401, 403):
-                raise AuthError(f"access denied ({e.code}): {msg}") from None
+                raise AuthError(_redact(f"access denied ({e.code}): {msg}", self.api_key)) from None
             if e.code in (400, 404, 422):
-                raise BadRequest(f"request rejected ({e.code}) – check model/URL: {msg}") from None
-            raise ProviderError(f"HTTP {e.code}: {msg}") from None
+                raise BadRequest(_redact(f"request rejected ({e.code}) – check model/URL: {msg}", self.api_key)) from None
+            raise ProviderError(_redact(f"HTTP {e.code}: {msg}", self.api_key)) from None
+        except ProviderError as e:
+            raise type(e)(_redact(str(e), self.api_key)) from None
         except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
-            raise ProviderError(f"connection failed: {e}") from None
+            raise ProviderError(_redact(f"connection failed: {e}", self.api_key)) from None
         except (http.client.InvalidURL, ValueError) as e:      # e.g. a space in the host, bad port
-            raise ProviderError(f"invalid URL {self.base_url!r}: {e}") from None
+            raise ProviderError(_redact(f"invalid URL {self.base_url!r}: {e}", self.api_key)) from None
         except (http.client.HTTPException, OSError) as e:      # broken/incomplete HTTP response
-            raise ProviderError(f"connection failed: {e}") from None
+            raise ProviderError(_redact(f"connection failed: {e}", self.api_key)) from None
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise ProviderError("response too large")
         try:
             return json.loads(raw)
         except ValueError as e:                     # invalid JSON (json.JSONDecodeError, bad encoding)
-            raise ProviderError(f"invalid response from {self.base_url}: {e}") from None
+            raise ProviderError(_redact(f"invalid response from {self.base_url}: {e}", self.api_key)) from None

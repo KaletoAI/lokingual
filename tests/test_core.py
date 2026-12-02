@@ -214,9 +214,9 @@ def test_policy_403_is_not_an_auth_error(monkeypatch):
     from lokingual.core.llm import ContentBlocked, AuthError, OpenAICompatible
     body = b'{"error":{"code":"policy_violation","message":"The request was blocked by a safety policy."}}'
 
-    def fake(req, timeout=0):
+    def fake(self, req, timeout=0):
         raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(body))
-    monkeypatch.setattr(urllib.request, "urlopen", fake)
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", fake)
     try:
         OpenAICompatible("http://h/v1", "k").chat("m", "s", "u")
     except ContentBlocked:
@@ -224,9 +224,9 @@ def test_policy_403_is_not_an_auth_error(monkeypatch):
     else:
         raise AssertionError("expected ContentBlocked")
 
-    def fake_auth(req, timeout=0):
+    def fake_auth(self, req, timeout=0):
         raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(b'{"error":"invalid api key"}'))
-    monkeypatch.setattr(urllib.request, "urlopen", fake_auth)
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", fake_auth)
     try:
         OpenAICompatible("http://h/v1", "k").chat("m", "s", "u")
     except AuthError as e:

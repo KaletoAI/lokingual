@@ -1,13 +1,34 @@
 """Settings and data locations (Linux: XDG, Windows: %APPDATA%)."""
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
+import re
 import shutil
 import sys
+from urllib.parse import urlsplit
+
+from .errors import CREDENTIALS_IN_URL_MSG, LokingualError
 
 APP = "lokingual"
+_LANG_RE = re.compile(r"\A[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*\Z")
+
+
+def has_url_credentials(url: str) -> bool:
+    """True if ``url`` embeds userinfo (``user:pass@`` or ``token@``)."""
+    s = (url or "").strip()
+    if not s:
+        return False
+    try:
+        parts = urlsplit(s)
+        if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+            return True
+    except ValueError:
+        pass
+    rest = s.split("://", 1)[1] if "://" in s else (s[2:] if s.startswith("//") else s)
+    return "@" in rest.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
 
 
 def config_dir() -> str:
@@ -79,8 +100,11 @@ def short_model(model: str) -> str:
 
 def make_provider(url: str, model: str = "", price=None, context=None, **extra) -> dict:
     """A provider entry in the current schema (invalid price/context are dropped)."""
+    clean_url = (url or "").strip()
+    if has_url_credentials(clean_url):
+        raise ValueError(CREDENTIALS_IN_URL_MSG)
     p = dict(extra)
-    p["url"] = (url or "").strip()
+    p["url"] = clean_url
     p["model"] = (model or "").strip()
     price, context = clean_price(price), clean_context(context)
     if price is not None:
@@ -158,12 +182,25 @@ class Config(dict):
     provider per model; see ``migrated`` and ``keys_to_reenter`` afterwards."""
 
     def __init__(self, path: str | None = None):
-        super().__init__(json.loads(json.dumps(DEFAULTS)))
+        super().__init__(copy.deepcopy(DEFAULTS))
         self.path = path or os.path.join(config_dir(), "config.json")
         self.migrated: list[str] = []          # providers created by the last migration
         if os.path.exists(self.path):
-            with open(self.path, encoding="utf-8") as f:
-                self.update(json.load(f))
+            try:
+                with open(self.path, encoding="utf-8") as f:
+                    loaded = json.load(f)
+            except (OSError, UnicodeDecodeError) as e:
+                raise LokingualError(f"cannot read config file {self.path}: {e}") from None
+            except json.JSONDecodeError:
+                raise LokingualError(f"config file {self.path} is not valid JSON – fix or delete it") from None
+            if not isinstance(loaded, dict):
+                raise LokingualError(f"config file {self.path} is not valid JSON – fix or delete it")
+            self.update(loaded)
+            lang = self.get("target_language")
+            if not isinstance(lang, str) or not _LANG_RE.match(lang):
+                print(f"Warning: invalid target_language {lang!r} in {self.path}; "
+                      f"falling back to '{DEFAULTS['target_language']}'.", file=sys.stderr)
+                self["target_language"] = DEFAULTS["target_language"]
             if self.migrate():
                 try:
                     shutil.copy2(self.path, backup_path(self.path + ".before-migration"))
@@ -276,4 +313,10 @@ class Config(dict):
         atomic_write_json(self.path, dict(self), indent=2)
 
     def game(self, plugin_id: str) -> dict:
-        return self.setdefault("games", {}).setdefault(plugin_id, {})
+        games = self.get("games")
+        if not isinstance(games, dict):
+            games = self["games"] = {}
+        entry = games.get(plugin_id)
+        if not isinstance(entry, dict):
+            entry = games[plugin_id] = {}
+        return entry

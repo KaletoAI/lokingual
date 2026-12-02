@@ -21,7 +21,7 @@ GLOBAL_DEFINERS = 50           # cap for keywords looked up across all defs
 
 class RuleIndex:
     def __init__(self, units: Iterable[TextUnit] = ()):
-        self.by_kw: dict[str, dict[DefKey | None, list[str]]] = {}   # keyword -> def -> sources
+        by_kw: dict[str, dict[DefKey | None, dict[str, None]]] = {}
         self.defs_of: dict[str, set] = {}                            # source -> defs it occurs in
         self.verbatim: set[str] = set()                              # rule items kept untranslated
         self.rule_sources: set[str] = set()                          # texts of rule items (only they resolve [kw])
@@ -33,11 +33,12 @@ class RuleIndex:
             if not kw:
                 continue
             self.rule_sources.add(u.source)
-            lst = self.by_kw.setdefault(kw, {}).setdefault(dk, [])
-            if u.source not in lst:
-                lst.append(u.source)
+            by_kw.setdefault(kw, {}).setdefault(dk, {})[u.source] = None
             if not u.translatable:
                 self.verbatim.add(u.source)
+        self.by_kw: dict[str, dict[DefKey | None, list[str]]] = {
+            kw: {dk: list(srcs) for dk, srcs in defs.items()} for kw, defs in by_kw.items()
+        }
 
     def __bool__(self) -> bool:
         return bool(self.by_kw)
@@ -55,17 +56,20 @@ class RuleIndex:
         when none of its defs defines it (shared rule pack), the ones across all defs."""
         per_def = self.by_kw.get(keyword) or {}
         out: list[str] = []
+        seen: set[str] = set()
         for dk in (self.defs_of.get(source, ()) if source is not None else ()):
             for s in per_def.get(dk, ()):
-                if s not in out:
+                if s not in seen:
+                    seen.add(s)
                     out.append(s)
         if not out:
             for lst in per_def.values():
                 for s in lst:
-                    if s not in out:
+                    if s not in seen:
+                        seen.add(s)
                         out.append(s)
-                    if len(out) >= GLOBAL_DEFINERS:
-                        return out
+                        if len(out) >= GLOBAL_DEFINERS:
+                            return out
         return out
 
     def values(self, source: str, memory, limit: int = 10) -> dict[str, list[tuple[str, str | None]]]:
@@ -121,15 +125,15 @@ class RuleIndex:
         deps: dict[str, list[str]] = {}
         needed: set[str] = set()
         for t in texts:
-            d = []
+            d: dict[str, None] = {}
             for kw in self.refs(t):
                 for s in self.definers(kw, t):
                     if s != t and s in in_run:
                         needed.add(s)
-                        if memory.translation(s) is None and s not in d:
-                            d.append(s)
+                        if s not in d and memory.translation(s) is None:
+                            d[s] = None
             if d:
-                deps[t] = d
+                deps[t] = list(d)
         level: dict[str, int] = {}
 
         def depth(t: str, stack: set) -> int:

@@ -555,3 +555,86 @@ def test_cli_retry_hint_retranslates_exactly_the_refused(ws, env, monkeypatch, c
 def Workspace_models(ws, packages):
     from lokingual.core.workspace import Workspace
     return Workspace(ws.cfg, "rimworld").models(packages)
+
+
+def test_selection_from_args_refused_by_beats_model_filter_and_requires_model(env, capsys):
+    from lokingual import cli
+    from lokingual.core.workspace import WorkspaceError
+    cfg, _, _ = env
+    p = cli.build_parser()
+
+    # --model-filter + --refused-by without --status: refused_by wins, no misleading note
+    args = p.parse_args(["translate", "rimworld", "--model-filter", "fake-model", "--refused-by", "strict"])
+    sel = cli.selection_from_args(args, cfg)
+    assert sel.statuses == (set(TODO) | {TRANSLATED})
+    assert sel.models == {"fake-model"} and sel.refused_by == {"refuser"}
+    assert capsys.readouterr().err == ""
+
+    # --refused-by naming a provider without a model raises WorkspaceError
+    bad_args = p.parse_args(["translate", "rimworld", "--refused-by", "empty"])
+    with pytest.raises(WorkspaceError, match="has no model"):
+        cli.selection_from_args(bad_args, cfg)
+
+    # _retry_hint carries --model-filter (including empty string)
+    hint = cli._retry_hint(args, "strict")
+    assert "--model-filter fake-model" in hint
+    empty_mf = p.parse_args(["translate", "rimworld", "--model-filter", ""])
+    assert "--model-filter ''" in cli._retry_hint(empty_mf, "strict")
+
+
+def test_cli_key_provider_list_import_legacy_and_corrupt_config(ws, env, tmp_path, monkeypatch, capsys):
+    import getpass
+    import json
+    from lokingual.core.errors import LokingualError
+    from lokingual.core.workspace import WorkspaceError
+    assert issubclass(WorkspaceError, LokingualError)
+
+    cfg, _, store = env
+    monkeypatch.setattr(getpass, "getpass", lambda *_: "sk-new-secret")
+
+    # key set rejects unknown provider before prompting
+    with pytest.raises(SystemExit, match="Unknown provider 'ghost'"):
+        _cli(["key", "set", "ghost"], monkeypatch)
+
+    # key set warns on stderr when LOKINGUAL_KEY_<NAME> overrides the keyring
+    monkeypatch.setenv("LOKINGUAL_KEY_STRICT", "sk-env-strict")
+    _cli(["key", "set", "strict"], monkeypatch)
+    captured = capsys.readouterr()
+    assert "LOKINGUAL_KEY_STRICT" in captured.err and "overrides" in captured.err
+    assert store["strict"] == "sk-new-secret"
+
+    # provider list shows env / keyring / no
+    _cli(["provider", "list"], monkeypatch)
+    lines = {line.split()[0 if not line.startswith("*") else 1]: line
+             for line in capsys.readouterr().out.splitlines()}
+    assert "key: keyring" in lines["hub"]
+    assert "key: env" in lines["strict"]
+    assert "key: no" in lines["empty"]
+
+    # cmd_import_legacy wraps missing file, bad JSON, non-object JSON, and exchange files into WorkspaceError
+    with pytest.raises(SystemExit, match="Cannot read"):
+        _cli(["import-legacy", "rimworld", str(tmp_path / "missing.json")], monkeypatch)
+
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{broken", encoding="utf-8")
+    with pytest.raises(SystemExit, match="not valid JSON"):
+        _cli(["import-legacy", "rimworld", str(bad_json)], monkeypatch)
+
+    arr_json = tmp_path / "arr.json"
+    arr_json.write_text('["not", "an", "object"]', encoding="utf-8")
+    with pytest.raises(SystemExit, match="expected a JSON object"):
+        _cli(["import-legacy", "rimworld", str(arr_json)], monkeypatch)
+
+    exch_json = tmp_path / "mod.de.lokingual.json"
+    exch_json.write_text(json.dumps({"format": "lokingual-translations", "version": 1, "entries": []}),
+                         encoding="utf-8")
+    with pytest.raises(SystemExit, match="exchange"):
+        _cli(["import-legacy", "rimworld", str(exch_json)], monkeypatch)
+
+    # cli.main catches LokingualError from corrupt config.json cleanly
+    corrupt_cfg = tmp_path / "badcfg" / "lokingual" / "config.json"
+    corrupt_cfg.parent.mkdir(parents=True)
+    corrupt_cfg.write_text("not json", encoding="utf-8")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "badcfg"))
+    with pytest.raises(SystemExit, match="not valid JSON – fix or delete it"):
+        _cli(["games"], monkeypatch)
