@@ -50,6 +50,7 @@ def data_dir() -> str:
 DEFAULTS = {
     "target_language": "de",
     "batch_tokens": 2000,
+    "theme": "system",
     # name -> {"url": str, "model": str, "price": {"in": float, "out": float} (USD per 1M tokens, optional),
     #          "context": int (optional)}. One provider = one model; the API key lives in the keyring
     #          under the provider name.

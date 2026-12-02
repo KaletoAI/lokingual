@@ -19,6 +19,7 @@ from ..core import secrets
 from ..core.memory import FAILED, LEGACY, OPEN, REFUSED, REVIEWED, STALE, TODO, TRANSLATED, Selection
 from ..core.workspace import ProviderInfo, Workspace, WorkspaceError
 from .settings_dialog import BATCH_HINT, BATCH_MAX, BATCH_MIN
+from .theme import set_role
 from .util import NO_MODEL, OUTPUT_FACTOR, ElidedCombo, FitScrollBody, approx_cost, model_label, plural, provider_label
 from .workers import Job
 
@@ -30,6 +31,8 @@ REUSE_GRACE_MS = 150               # wait this long for the reuse check before s
 REASONING_WARN_SHARE = 0.3          # warn when reasoning tokens exceed this share of the output tokens
 REASONING_WARNING = ("This model spends most output tokens on reasoning. Turn reasoning off: "
                      "Settings > Providers > Test reasoning…, then Mode: Off.")
+PROVIDER_TOOLTIP = ("A run uses exactly this provider and its model – there is no automatic "
+                    "fallback to another one.")
 
 
 @dataclass
@@ -96,7 +99,8 @@ class TranslateDialog(QDialog):
         lay.setContentsMargins(0, 0, 0, 0)
         self.notice = QLabel()
         self.notice.setWordWrap(True)
-        self.notice.setStyleSheet("color: #b00020; font-weight: bold;")
+        self.notice.setTextFormat(Qt.TextFormat.PlainText)
+        set_role(self.notice, "banner-error")
         self.notice.hide()
         lay.addWidget(self.notice)
         lay.addWidget(self._provider_box())
@@ -109,6 +113,7 @@ class TranslateDialog(QDialog):
         lay.addWidget(self.log_view, 1)
         self.summary = QLabel()
         self.summary.setWordWrap(True)
+        self.summary.setTextFormat(Qt.TextFormat.PlainText)
         lay.addWidget(self.summary)
         lay.addWidget(self._refused_panel())
         self.body_scroll = QScrollArea()
@@ -126,10 +131,8 @@ class TranslateDialog(QDialog):
         # long "name — model — price" entries must not force the dialog wider than the screen
         self.provider_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.provider_combo.setMinimumContentsLength(30)
-        self.provider_combo.setToolTip("A run uses exactly this provider and its model – there is no automatic "
-                                       "fallback to another one.")
+        self.provider_combo.setToolTip(PROVIDER_TOOLTIP)
         self.provider_combo.currentIndexChanged.connect(lambda _i: self._on_provider_changed())
-        self.provider_combo.currentTextChanged.connect(self.provider_combo.setToolTip)
         form.addRow("Provider:", self.provider_combo)
         return box
 
@@ -138,6 +141,7 @@ class TranslateDialog(QDialog):
         lay = QVBoxLayout(box)
         self.selected_label = QLabel()                 # used instead of the status filter for selected strings
         self.selected_label.setWordWrap(True)
+        self.selected_label.setTextFormat(Qt.TextFormat.PlainText)
         lay.addWidget(self.selected_label)
         self.include_reviewed_check = QCheckBox()
         self.include_reviewed_check.toggled.connect(self._on_include_reviewed)
@@ -158,7 +162,7 @@ class TranslateDialog(QDialog):
         self.status_checks[REFUSED].setToolTip("Strings refused before – only those this provider's model has "
                                                "not refused yet.")
         self.reviewed_warning = QLabel("Reviewed translations will be replaced when the new translation is valid.")
-        self.reviewed_warning.setStyleSheet("color: #b00020;")
+        set_role(self.reviewed_warning, "warning")
         self.reviewed_warning.setWordWrap(True)
         self.reviewed_warning.hide()
         lay.addWidget(self.reviewed_warning)
@@ -172,6 +176,7 @@ class TranslateDialog(QDialog):
         reuse_row = QHBoxLayout()
         self.reuse_label = QLabel()
         self.reuse_label.setWordWrap(True)
+        self.reuse_label.setTextFormat(Qt.TextFormat.PlainText)
         self.reuse_label.setToolTip("Strings that equal an already translated one after normalising (case, spaces, "
                                     "trailing punctuation, pawn placeholder names) can take over its translation. "
                                     "Very similar translated strings are sent to the model as context.")
@@ -237,6 +242,7 @@ class TranslateDialog(QDialog):
         self.batch_spin.valueChanged.connect(lambda _v: self._update_plan())
         self.plan_label = QLabel()
         self.plan_label.setWordWrap(True)
+        self.plan_label.setTextFormat(Qt.TextFormat.PlainText)
         batch_row = QHBoxLayout()
         batch_row.addWidget(self.batch_spin)
         batch_row.addWidget(self.plan_label, 1)
@@ -245,6 +251,7 @@ class TranslateDialog(QDialog):
         self.max_batches.setSpecialValueText("unlimited")
         self.max_batches.setToolTip("Limit the number of batches, e.g. for a test run. 0 = unlimited.")
         self.max_batches_of = QLabel()
+        self.max_batches_of.setTextFormat(Qt.TextFormat.PlainText)
         max_row = QHBoxLayout()
         max_row.addWidget(self.max_batches)
         max_row.addWidget(self.max_batches_of)
@@ -260,7 +267,8 @@ class TranslateDialog(QDialog):
         self.reasoning_combo.currentIndexChanged.connect(lambda _i: self._update_reasoning_hint())
         self.reasoning_hint = QLabel()
         self.reasoning_hint.setWordWrap(True)
-        self.reasoning_hint.setStyleSheet("color: gray;")
+        self.reasoning_hint.setTextFormat(Qt.TextFormat.PlainText)
+        set_role(self.reasoning_hint, "muted")
         reasoning_row = QHBoxLayout()
         reasoning_row.addWidget(self.reasoning_combo)
         reasoning_row.addWidget(self.reasoning_hint, 1)
@@ -280,10 +288,11 @@ class TranslateDialog(QDialog):
         lay.addWidget(self.progress)
         self.counters = QLabel()
         self.counters.setWordWrap(True)
+        self.counters.setTextFormat(Qt.TextFormat.PlainText)
         lay.addWidget(self.counters)
         self.reasoning_warning = QLabel(REASONING_WARNING)
         self.reasoning_warning.setWordWrap(True)
-        self.reasoning_warning.setStyleSheet("color: #b26a00; font-weight: bold;")
+        set_role(self.reasoning_warning, "banner-warning")
         self.reasoning_warning.hide()
         lay.addWidget(self.reasoning_warning)
         self._show_counters(Progress(0, 0, 0, 0, 0, 0, 0, ""))
@@ -296,6 +305,7 @@ class TranslateDialog(QDialog):
         lay = QVBoxLayout(self.refused_panel)
         self.refused_label = QLabel()
         self.refused_label.setWordWrap(True)
+        self.refused_label.setTextFormat(Qt.TextFormat.PlainText)
         lay.addWidget(self.refused_label)
         row = QHBoxLayout()
         self.retry_combo = ElidedCombo()
@@ -310,6 +320,7 @@ class TranslateDialog(QDialog):
         lay.addLayout(row)
         self.retry_estimate = QLabel()
         self.retry_estimate.setWordWrap(True)
+        self.retry_estimate.setTextFormat(Qt.TextFormat.PlainText)
         lay.addWidget(self.retry_estimate)
         self.refused_panel.hide()
         return self.refused_panel
@@ -318,6 +329,7 @@ class TranslateDialog(QDialog):
         row = QHBoxLayout()
         row.addStretch(1)
         self.start_btn = QPushButton("Start", clicked=self.start)
+        set_role(self.start_btn, "primary")
         self.stop_btn = QPushButton("Stop", clicked=self.stop)
         self.close_btn = QPushButton("Close", clicked=self.close)
         for b in (self.start_btn, self.stop_btn, self.close_btn):
@@ -376,6 +388,8 @@ class TranslateDialog(QDialog):
         return None
 
     def _on_provider_changed(self) -> None:
+        current = self.provider_combo.currentText()
+        self.provider_combo.setToolTip(f"{current}\n{PROVIDER_TOOLTIP}" if current else PROVIDER_TOOLTIP)
         problem = self._provider_problem()
         self.notice.setText(problem or "")
         self.notice.setVisible(problem is not None)

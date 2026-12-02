@@ -11,8 +11,7 @@ import html
 import os
 
 from PySide6.QtCore import Qt, QUrl, Signal
-from PySide6.QtGui import QDesktopServices
-from PySide6.QtGui import QPalette
+from PySide6.QtGui import QBrush, QColor, QDesktopServices, QPalette
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
                                QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QPlainTextEdit,
                                QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSplitter, QTableWidget,
@@ -21,6 +20,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog,
 from ..core.exchange import animal_sex_hits, done_entries
 from ..core.workspace import LANG_NAMES, Workspace, WorkspaceError
 from ..plugins.base import AUTHOR_FOLDER, LOKINGUAL_FILE, STANDALONE_MOD, dest_problem
+from .theme import current_tokens, set_role
 from .workers import Job
 
 FORMAT_LABELS = {
@@ -30,6 +30,13 @@ FORMAT_LABELS = {
 }
 PERMISSIONS = (("unknown", "Unknown"), ("asked", "Asked"), ("allowed", "Allowed"), ("denied", "Denied"))
 COL_NAME, COL_DONE, COL_AUTHOR, COL_PERMISSION = range(4)
+
+
+class _MutedItem(QTableWidgetItem):
+    def data(self, role: int = Qt.ItemDataRole.DisplayRole):
+        if role == Qt.ItemDataRole.ForegroundRole:
+            return QBrush(QColor(current_tokens().muted))
+        return super().data(role)
 
 
 class ExportDialog(QDialog):
@@ -91,10 +98,13 @@ class ExportDialog(QDialog):
         form = QGridLayout(details)
         form.setColumnStretch(1, 1)
         self.author_label = QLabel()
+        self.author_label.setTextFormat(Qt.TextFormat.PlainText)
         self.link_label = QLabel()
+        self.link_label.setTextFormat(Qt.TextFormat.RichText)
         self.link_label.setOpenExternalLinks(True)
         self.link_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
         self.license_label = QLabel()
+        self.license_label.setTextFormat(Qt.TextFormat.PlainText)
         self.license_label.setWordWrap(True)
         self.license_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self.license_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -124,7 +134,7 @@ class ExportDialog(QDialog):
         form.addLayout(perm_row, 3, 1)
         hint = QLabel("The permission note is for your own records only; it never blocks an export.")
         hint.setWordWrap(True)
-        hint.setStyleSheet("color: palette(mid);")
+        set_role(hint, "muted")
         form.addWidget(hint, 4, 1)
         self.split = QSplitter(Qt.Orientation.Vertical)
         self.split.setChildrenCollapsible(False)
@@ -152,6 +162,7 @@ class ExportDialog(QDialog):
         opts.addRow("Destination:", dest_row)
         self.dest_label = QLabel()                      # destination inside the game / a mod folder
         self.dest_label.setWordWrap(True)
+        self.dest_label.setTextFormat(Qt.TextFormat.PlainText)
         self.dest_label.hide()
         opts.addRow("", self.dest_label)
         lay.addLayout(opts)
@@ -159,7 +170,7 @@ class ExportDialog(QDialog):
         self.warning_label = QLabel()
         self.warning_label.setWordWrap(True)
         self.warning_label.setTextFormat(Qt.TextFormat.RichText)
-        self.warning_label.setStyleSheet("color: #b00020;")
+        set_role(self.warning_label, "banner-warning")
         self.warning_label.hide()
         lay.addWidget(self.warning_label)
 
@@ -179,6 +190,7 @@ class ExportDialog(QDialog):
         self.open_btn = QPushButton("Open folder")
         self.open_btn.setEnabled(False)
         self.export_btn = QPushButton("Export")
+        set_role(self.export_btn, "primary")
         self.export_btn.setDefault(True)
         self.close_btn = QPushButton("Close")
         for b in (self.open_btn, self.close_btn):
@@ -237,9 +249,8 @@ class ExportDialog(QDialog):
             done_item = QTableWidgetItem(f"{done:,} / {total:,}")
             done_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self.table.setItem(r, COL_DONE, done_item)
-            author = QTableWidgetItem(self._hint(mid).get("author") or "unknown")
-            if not self._hint(mid).get("author"):
-                author.setForeground(self.palette().color(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text))
+            raw_author = self._hint(mid).get("author")
+            author = QTableWidgetItem(raw_author) if raw_author else _MutedItem("unknown")
             self.table.setItem(r, COL_AUTHOR, author)
             self.table.setItem(r, COL_PERMISSION, QTableWidgetItem(self._permission_label(mid)))
         self._loading = False
@@ -390,7 +401,7 @@ class ExportDialog(QDialog):
         level, msg = dest_problem(os.path.abspath(os.path.expanduser(dest)), self.ws.install, self.mods) \
             if dest else ("", "")
         self.dest_label.setText(msg)
-        self.dest_label.setStyleSheet("color: #b00020;" if level == "error" else "color: #a15c00;")
+        set_role(self.dest_label, "error" if level == "error" else ("warning" if level else None))
         self.dest_label.setVisible(bool(msg))
         ok = bool(self.selected_packages()) and bool(dest) and level != "error"
         self.export_btn.setEnabled(not running and ok and bool(self.units))

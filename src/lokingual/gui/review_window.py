@@ -7,7 +7,7 @@ from typing import Any
 
 from PySide6.QtCore import (QAbstractTableModel, QEvent, QItemSelectionModel, QModelIndex, QObject, QSize,
                             QPersistentModelIndex, QSortFilterProxyModel, Qt, QTimer, Signal)
-from PySide6.QtGui import QBrush, QColor, QHelpEvent, QKeyEvent, QKeySequence, QShortcut
+from PySide6.QtGui import QBrush, QHelpEvent, QKeyEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFormLayout, QHBoxLayout, QHeaderView, QLabel,
                                QFrame, QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea,
                                QSplitter, QTableView, QToolTip, QVBoxLayout, QWidget)
@@ -17,6 +17,7 @@ from ..core.masking import placeholders, placeholders_ok
 from ..core.memory import DONE, LEGACY, REUSE, STATUSES
 from ..core.units import text_hash
 from ..core.workspace import Workspace, WorkspaceError, _suggestion
+from .theme import set_role, status_colors
 from .util import NO_MODEL, FitScrollBody, model_label
 from .workers import Job
 
@@ -27,8 +28,6 @@ ATTENTION = "attention"                              # status filter: failed + r
 ATTENTION_STATUSES = ("failed", "refused")
 ALL_PACKAGES = "All packages"
 ALL_MODELS = None                                  # model filter: any model
-STATUS_COLORS = {"open": "#9e9e9e", "translated": "#4caf50", "reviewed": "#2196f3", "refused": "#ff9800",
-                 "failed": "#f44336", "stale": "#9c27b0"}
 ROW_ROLE = Qt.ItemDataRole.UserRole + 1
 RULE_REF = re.compile(r"\[([A-Za-z_][\w.]*)\]")      # [keyword] in grammar rule texts (as in core.units)
 NOT_TRANSLATED = "not translated yet"
@@ -142,10 +141,9 @@ class ReviewModel(QAbstractTableModel):
             return r["source"] if c == COL_SOURCE else r.get("translation", "")
         if role == Qt.ItemDataRole.ToolTipRole and c == COL_MODEL:
             return model_info(r) if r["status"] in DONE else f"No translation. Last attempt: {attempt_info(r)}"
-        if role == Qt.ItemDataRole.BackgroundRole and c == COL_STATUS:
-            return QBrush(QColor(STATUS_COLORS.get(r["status"], "#9e9e9e")))
-        if role == Qt.ItemDataRole.ForegroundRole and c == COL_STATUS:
-            return QBrush(QColor("white"))
+        if role in (Qt.ItemDataRole.BackgroundRole, Qt.ItemDataRole.ForegroundRole) and c == COL_STATUS:
+            bg, fg = status_colors(r["status"])
+            return QBrush(bg if role == Qt.ItemDataRole.BackgroundRole else fg)
         if role == ROW_ROLE:
             return r
         return None
@@ -388,6 +386,7 @@ class ReviewWindow(QWidget):
         self.model_combo.setMinimumContentsLength(14)
         self.model_combo.currentIndexChanged.connect(self._on_filter_model)
         self.count_label = QLabel(self)
+        self.count_label.setTextFormat(Qt.TextFormat.PlainText)
         search_row = QHBoxLayout()
         search_row.addWidget(QLabel("Search:", self))
         search_row.addWidget(self.search_edit, 1)
@@ -523,6 +522,7 @@ class ReviewWindow(QWidget):
     def _info_label(parent: QWidget) -> QLabel:
         label = QLabel(parent)
         label.setWordWrap(True)
+        label.setTextFormat(Qt.TextFormat.PlainText)
         label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         return label
 
@@ -533,6 +533,7 @@ class ReviewWindow(QWidget):
         self.reset_btn = QPushButton("Reset to open", parent)
         self.reset_btn.clicked.connect(self.reset_current)
         self.save_btn = QPushButton("Save as reviewed", parent)
+        set_role(self.save_btn, "primary")
         self.save_btn.setToolTip("Ctrl+Enter: save as reviewed and go to the next row")
         self.save_btn.clicked.connect(self.save_current)
         self.next_btn = QPushButton("Next", parent)

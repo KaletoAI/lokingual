@@ -22,10 +22,10 @@ from decimal import Decimal
 from urllib.parse import urlsplit
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QKeyEvent
+from PySide6.QtGui import QBrush, QColor, QKeyEvent
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGroupBox,
-    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
+    QAbstractItemView, QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
+    QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
     QScrollArea, QSizePolicy, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
@@ -37,6 +37,7 @@ from ..plugins import load_plugins
 from ..core.llm import ModelInfo, OpenAICompatible
 from ..core.workspace import LANG_NAMES
 from .model_picker import INFO_ROLE, InfoDelegate, SearchableCombo, chat_models, fetch_models, info_price
+from .theme import apply_theme, current_mode, current_tokens, is_applied, set_role
 from .util import approx_cost, format_price, short_price
 from .workers import Job
 
@@ -278,6 +279,7 @@ class ProvidersTab(QWidget):
         form.addRow("Model:", self._model_widget())
         form.addRow("Price:", self._price_widget())
         self.context_label = QLabel()
+        self.context_label.setTextFormat(Qt.TextFormat.PlainText)
         self.context_label.setToolTip("Context length reported by the server (read-only)")
         form.addRow("Context:", self.context_label)
         form.addRow("Batch size (tokens):", self._batch_widget())
@@ -295,7 +297,7 @@ class ProvidersTab(QWidget):
         self._update_batch_default()
         hint = QLabel(BATCH_HINT + ".")
         hint.setWordWrap(True)
-        hint.setStyleSheet("color: palette(placeholder-text);")
+        set_role(hint, "muted")
         self.batch_hint = hint
         box = QWidget()
         lay = QVBoxLayout(box)
@@ -340,8 +342,10 @@ class ProvidersTab(QWidget):
         row.addWidget(self.test_reasoning_btn)
         self.reasoning_status = QLabel()
         self.reasoning_status.setWordWrap(True)
+        self.reasoning_status.setTextFormat(Qt.TextFormat.PlainText)
         self.custom_extra_label = QLabel()
         self.custom_extra_label.setWordWrap(True)
+        self.custom_extra_label.setTextFormat(Qt.TextFormat.PlainText)
         self.custom_extra_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.custom_extra_label.setToolTip("Everything added to each request body: the reasoning switch chosen "
                                            "above plus a manual \"request_extra\" from the config file (kept).")
@@ -364,6 +368,7 @@ class ProvidersTab(QWidget):
         self.load_models_btn.clicked.connect(self.load_models)
         self.models_status = QLabel()
         self.models_status.setWordWrap(True)
+        self.models_status.setTextFormat(Qt.TextFormat.PlainText)
         pick_row = QHBoxLayout()
         pick_row.addWidget(self.model_picker, 1)
         pick_row.addWidget(self.load_models_btn)
@@ -387,6 +392,7 @@ class ProvidersTab(QWidget):
         self.price_in_edit = edit("Input (prompt) price, USD per 1 million tokens – empty = unknown")
         self.price_out_edit = edit("Output (completion) price, USD per 1 million tokens – empty = unknown")
         self.price_status = QLabel()
+        self.price_status.setTextFormat(Qt.TextFormat.PlainText)
         row = QHBoxLayout()
         row.addWidget(QLabel("In $"))
         row.addWidget(self.price_in_edit)
@@ -408,8 +414,10 @@ class ProvidersTab(QWidget):
                       "or Enter in the key field (not in the config file, and not undone by Cancel). "
                       f"Keyring backend: {keystore.backend_name()}")
         note.setWordWrap(True)
+        note.setTextFormat(Qt.TextFormat.PlainText)
         self.key_status = QLabel()
         self.key_status.setWordWrap(True)
+        self.key_status.setTextFormat(Qt.TextFormat.PlainText)
         self.key_edit = QLineEdit()
         self.key_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.key_edit.setPlaceholderText("Enter a new API key")
@@ -1082,6 +1090,17 @@ class ProvidersTab(QWidget):
         self._update_key_state()                    # status reflects what is actually stored
 
 
+class _ProbeItem(QTableWidgetItem):
+    def __init__(self, text: str, chosen: bool = False):
+        super().__init__(text)
+        self._chosen = chosen
+
+    def data(self, role: int = Qt.ItemDataRole.DisplayRole):
+        if self._chosen and role == Qt.ItemDataRole.BackgroundRole:
+            return QBrush(QColor(current_tokens().success_bg))
+        return super().data(role)
+
+
 class ProbeResultDialog(QDialog):
     """Table of a reasoning test: variant, works?, reasoning tokens, output tokens, seconds."""
     HEADERS = ("Variant", "Works?", "Reasoning tokens", "Output tokens", "Seconds")
@@ -1093,6 +1112,7 @@ class ProbeResultDialog(QDialog):
         lay = QVBoxLayout(self)
         head = QLabel(self._headline(result))
         head.setWordWrap(True)
+        head.setTextFormat(Qt.TextFormat.PlainText)
         lay.addWidget(head)
         rows = self.rows(result)
         self.table = QTableWidget(len(rows), len(self.HEADERS))
@@ -1101,18 +1121,16 @@ class ProbeResultDialog(QDialog):
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setFocusPolicy(Qt.FocusPolicy.NoFocus)      # no "focused" first cell on open
-        chosen_bg = QColor(46, 160, 67, 60)
         for r, values in enumerate(rows):
             chosen = "chosen" in values[1] or values[1] == "yes (used)"
             for c, v in enumerate(values):
-                item = QTableWidgetItem(v)
+                item = _ProbeItem(v, chosen=chosen)
                 if c >= 2:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 if chosen:                                       # the switch that will be used
                     f = item.font()
                     f.setBold(True)
                     item.setFont(f)
-                    item.setBackground(chosen_bg)
                 self.table.setItem(r, c, item)
         hdr = self.table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
@@ -1128,6 +1146,7 @@ class ProbeResultDialog(QDialog):
         if notes:
             note = QLabel("\n".join(notes))
             note.setWordWrap(True)
+            note.setTextFormat(Qt.TextFormat.PlainText)
             lay.addWidget(note)
         foot = QLabel("The result is stored in the settings draft – press OK in Settings to save it.")
         foot.setWordWrap(True)
@@ -1194,6 +1213,7 @@ class GamesTab(QWidget):
         box = QGroupBox(plugin.name or pid)
         form = QFormLayout(box)
         detected = QLabel(self._detected(plugin))
+        detected.setTextFormat(Qt.TextFormat.PlainText)
         detected.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         detected.setWordWrap(True)
         edit = QLineEdit(self.draft.get("games", {}).get(pid, {}).get("game_path", ""))
@@ -1238,9 +1258,12 @@ class GamesTab(QWidget):
 
 
 class GeneralTab(QWidget):
-    def __init__(self, draft: dict, plugins: dict, parent=None):
+    APPEARANCE_CHOICES = (("system", "Follow system"), ("light", "Light"), ("dark", "Dark"))
+
+    def __init__(self, draft: dict, plugins: dict, parent=None, on_theme_preview=None):
         super().__init__(parent)
         self.draft = draft
+        self._on_theme_preview = on_theme_preview
         self.lang_combo = QComboBox()
         for code, name in sorted(self._languages(plugins).items()):
             self.lang_combo.addItem(f"{code} – {name}" if name else code, code)
@@ -1253,9 +1276,26 @@ class GeneralTab(QWidget):
         self.batch_spin.setSingleStep(100)
         self.batch_spin.setSuffix(" tokens")
         self.batch_spin.setValue(int(draft.get("batch_tokens", 2000)))
+        self.theme_combo = QComboBox()
+        for mode, label in self.APPEARANCE_CHOICES:
+            self.theme_combo.addItem(label, mode)
+        theme_idx = self.theme_combo.findData(draft.get("theme", "system"))
+        self.theme_combo.setCurrentIndex(theme_idx if theme_idx >= 0 else 0)
+        self.theme_combo.currentIndexChanged.connect(self._on_theme_changed)
         form = QFormLayout(self)
         form.addRow("Target language:", self.lang_combo)
         form.addRow("Batch size:", self.batch_spin)
+        form.addRow("Appearance:", self.theme_combo)
+
+    def _on_theme_changed(self, _index: int = 0) -> None:
+        mode = self.theme_combo.currentData() or "system"
+        self.draft["theme"] = mode
+        if self._on_theme_preview is not None:
+            self._on_theme_preview(mode)
+        else:
+            app = QApplication.instance()
+            if isinstance(app, QApplication):
+                apply_theme(app, mode)
 
     @staticmethod
     def _languages(plugins: dict) -> dict[str, str]:
@@ -1270,6 +1310,7 @@ class GeneralTab(QWidget):
         if code:
             self.draft["target_language"] = code
         self.draft["batch_tokens"] = self.batch_spin.value()
+        self.draft["theme"] = self.theme_combo.currentData() or "system"
 
 
 class SettingsDialog(QDialog):
@@ -1278,6 +1319,8 @@ class SettingsDialog(QDialog):
         self.setWindowTitle("Settings")
         self.resize(900, 600)
         self.cfg = cfg
+        self._initial_theme = current_mode() if is_applied() else (cfg.get("theme") or "system")
+        self._theme_previewed = False
         providers = cfg.get("providers")
         if hasattr(cfg, "migrate") and isinstance(providers, dict) and any(
                 is_legacy_provider(p) or not isinstance(p, dict) for p in providers.values()):
@@ -1286,7 +1329,7 @@ class SettingsDialog(QDialog):
         plugins = load_plugins()
         self.providers_tab = ProvidersTab(self.draft)
         self.games_tab = GamesTab(self.draft, plugins)
-        self.general_tab = GeneralTab(self.draft, plugins)
+        self.general_tab = GeneralTab(self.draft, plugins, on_theme_preview=self._preview_theme)
         self.tabs = QTabWidget()
         self.tabs.addTab(self.providers_tab, "Providers")
         self.tabs.addTab(self.games_tab, "Games")
@@ -1295,7 +1338,9 @@ class SettingsDialog(QDialog):
         self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         self.buttons.accepted.connect(self.accept)
         self.buttons.rejected.connect(self.reject)
-        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setToolTip("Save the settings (Ctrl+Enter)")
+        ok_btn = self.buttons.button(QDialogButtonBox.StandardButton.Ok)
+        ok_btn.setToolTip("Save the settings (Ctrl+Enter)")
+        set_role(ok_btn, "primary")
         lay = QVBoxLayout(self)
         lay.addWidget(self.tabs)
         lay.addWidget(self.buttons)
@@ -1340,9 +1385,23 @@ class SettingsDialog(QDialog):
             tab.stop_test()
         return True
 
+    def _preview_theme(self, mode: str) -> None:
+        self._theme_previewed = True
+        app = QApplication.instance()
+        if isinstance(app, QApplication):
+            apply_theme(app, mode)
+
+    def _restore_theme(self) -> None:
+        if self._theme_previewed:
+            self._theme_previewed = False
+            app = QApplication.instance()
+            if isinstance(app, QApplication):
+                apply_theme(app, self._initial_theme)
+
     def reject(self) -> None:
         if self._test_running():
             return
+        self._restore_theme()
         super().reject()
 
     def closeEvent(self, event) -> None:
@@ -1351,6 +1410,8 @@ class SettingsDialog(QDialog):
             self._test_running()
             return
         super().closeEvent(event)
+        if event.isAccepted() and self.result() != QDialog.DialogCode.Accepted:
+            self._restore_theme()
 
     def accept(self) -> None:
         tab = self.providers_tab

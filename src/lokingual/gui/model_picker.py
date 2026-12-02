@@ -9,11 +9,12 @@ from __future__ import annotations
 from typing import Callable
 
 from PySide6.QtCore import QEvent, QModelIndex, QObject, QPersistentModelIndex, QRect, Qt, QTimer, Signal
-from PySide6.QtGui import QFontMetrics, QGuiApplication, QKeyEvent, QPainter, QPalette
+from PySide6.QtGui import QColor, QFontMetrics, QGuiApplication, QKeyEvent, QPainter, QPalette
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QCompleter, QStyle,
                                QStyledItemDelegate, QStyleOptionViewItem, QWidget)
 
 from ..core.llm import ModelInfo, OpenAICompatible
+from .theme import current_tokens
 from .util import short_price, usd_amount
 from .workers import Job
 
@@ -94,7 +95,7 @@ class InfoDelegate(QStyledItemDelegate):
                          fm.elidedText(name, Qt.TextElideMode.ElideMiddle, name_w))
         if info:
             if not selected:
-                painter.setPen(opt.palette.color(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text))
+                painter.setPen(QColor(current_tokens().muted))
             painter.drawText(rect, align | Qt.AlignmentFlag.AlignRight, info)
         painter.restore()
 
