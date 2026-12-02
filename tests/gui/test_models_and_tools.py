@@ -244,7 +244,7 @@ def test_review_retranslate_opens_limited_modal_dialog(qtbot, providers, fake_ll
     assert "other-model" in rv.model_info_label.text()               # review rows refreshed after the run
     assert any(rv.model_combo.itemData(i) == "other-model" for i in range(rv.model_combo.count()))
     dlg.close()
-    rv.close()
+    win.show_packages()
 
 
 # ---------------------------------------------------------------- model picker popup

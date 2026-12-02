@@ -123,17 +123,18 @@ class ReuseReport:
     examples: list = dataclasses.field(default_factory=list)   # [(source, reused source, translation)]
 
 
-def _suggestion(row: dict) -> tuple[str, str]:
+def _suggestion(row: dict, source: str | None = None) -> tuple[str, str]:
     """Best text to offer as a starting point in the review:
     ("stale"|"last_output"|"previous"|"similar"|"", text).
     stale = translation of the old source text; last_output = what the last failed/attempted run
     returned (not a refusal); previous = the replaced translation (or the one before a reset);
     similar = translation of a very similar translated string (row["similar"])."""
-    status = row["status"]
+    status = row.get("status", "open")
     if status == STALE and row.get("suggestion"):
         return "stale", row["suggestion"]
     out = row.get("last_output") or ""
-    if status not in DONE and status != REFUSED and out and not refusal.looks_like_refusal(out, row["source"]):
+    src = row.get("source", "") if source is None else source
+    if status not in DONE and status != REFUSED and out and not refusal.looks_like_refusal(out, src):
         return "last_output", out
     prev = (row.get("previous") or {}).get("dst") or ""
     if status in DONE:
@@ -608,6 +609,54 @@ class Workspace:
                                  os.path.join(self.dir, "backups"))
 
     # --------------------------------------------------------------- review
+    @staticmethod
+    def suggestion_for(row: dict, source: str | None = None) -> tuple[str, str]:
+        """Best text to offer as a starting point in the review:
+        ``("stale"|"last_output"|"previous"|"similar"|"", text)``."""
+        return _suggestion(row, source)
+
+    @staticmethod
+    def entry_fields(source: str, entry: dict | None, prev_row: dict | None = None) -> dict:
+        """Memory-derived fields of a review row for ``source`` (``entry`` may be None/{}).
+        ``prev_row`` keeps an already looked-up ``similar`` suggestion while the row is not done."""
+        sim = prev_row.get("similar", "") if prev_row else ""
+        sim_src = prev_row.get("similar_source", "") if prev_row else ""
+        if not entry:
+            return {
+                "translation": "", "status": "open", "model": "", "provider": "",
+                "attempt_model": "", "attempt_provider": "", "backfilled": False,
+                "previous": {}, "suggestion": "", "last_output": "", "refused_by": [],
+                "revalidated": False, "reused_from": "",
+                "similar": sim, "similar_source": sim_src,
+                "suggestion_source": "similar" if sim else "",
+                "suggestion_text": sim if sim else "",
+            }
+        status = entry.get("status", "open")
+        done = status in DONE
+        if done:
+            sim = sim_src = ""
+        # "model"/"provider": maker of the current translation (none without one);
+        # "attempt_model": the last model that tried without a result (refused/failed)
+        fields = {
+            "translation": entry.get("dst", ""),
+            "status": status,
+            "model": entry.get("model", "") if done else "",
+            "provider": entry.get("provider", "") if done else "",
+            "attempt_model": "" if done else (entry.get("attempt_model") or entry.get("model", "")),
+            "attempt_provider": "" if done else (entry.get("attempt_provider") or entry.get("provider", "")),
+            "backfilled": bool(entry.get("backfilled")),
+            "previous": dict(entry.get("previous") or {}),
+            "suggestion": entry.get("suggestion", ""),
+            "last_output": entry.get("last_output", ""),
+            "refused_by": list(entry.get("refused_by", [])),
+            "revalidated": bool(entry.get("revalidated")),
+            "reused_from": entry.get("reused_from", ""),
+            "similar": sim,
+            "similar_source": sim_src,
+        }
+        fields["suggestion_source"], fields["suggestion_text"] = _suggestion(fields, source)
+        return fields
+
     def strings(self, packages=None, similar: bool = True) -> list[dict]:
         """Unique strings of the selection with their memory entry, for the review view.
         ``similar=False`` skips the (slow for 100k strings) lookup of very similar translated
@@ -617,10 +666,7 @@ class Workspace:
         index = None
         out, seen = [], {}
         entries = self.memory.entries
-        # a string without memory entry: these values (most rows of a fresh 100k-string scan)
-        blank = {"translation": "", "status": "open", "model": "", "provider": "", "attempt_model": "",
-                 "attempt_provider": "", "backfilled": False, "previous": {}, "suggestion": "",
-                 "last_output": "", "refused_by": [], "revalidated": False, "reused_from": ""}
+        entry_fields = self.entry_fields
         for mid, us in units.items():
             name = mods[mid].name
             for u in us:
@@ -629,41 +675,19 @@ class Workspace:
                 if u.source in seen:
                     seen[u.source]["packages"].add(name)
                     continue
-                e = entries.get(text_hash(u.source))
-                if not e:
-                    dk = u.def_key
-                    row = {"source": u.source, **blank, "previous": {}, "refused_by": [],
-                           "context": u.context, "rule_keyword": u.rule_keyword,
-                           "def": "{} {}".format(*dk) if dk else "", "packages": {name},
-                           "similar": "", "similar_source": "", "suggestion_source": "", "suggestion_text": ""}
-                    if similar:
-                        if index is None:
-                            index = self.reuse_index()
-                        m = self._similar_in(index, u.source)   # a very similar translated string
-                        if m is not None:
-                            row["similar"], row["similar_source"] = m.translation, m.source
-                            row["suggestion_source"], row["suggestion_text"] = _suggestion(row)
-                    seen[u.source] = row
-                    out.append(row)
-                    continue
-                status = e.get("status", "open")
-                done = status in DONE
-                # "model"/"provider": maker of the current translation (none without one);
-                # "attempt_model": the last model that tried without a result (refused/failed)
-                attempt = "" if done else (e.get("attempt_model") or e.get("model", ""))
-                row = {"source": u.source, "translation": e.get("dst", ""), "status": status,
-                       "model": e.get("model", "") if done else "", "provider": e.get("provider", "") if done else "",
-                       "attempt_model": attempt,
-                       "attempt_provider": "" if done else (e.get("attempt_provider") or e.get("provider", "")),
-                       "backfilled": bool(e.get("backfilled")), "previous": dict(e.get("previous") or {}),
-                       "suggestion": e.get("suggestion", ""),
-                       "last_output": e.get("last_output", ""), "refused_by": list(e.get("refused_by", [])),
-                       "revalidated": bool(e.get("revalidated")), "reused_from": e.get("reused_from", ""),
-                       "context": u.context, "rule_keyword": u.rule_keyword,
-                       "def": "{} {}".format(*u.def_key) if u.def_key else "", "packages": {name}}
-                row["similar"], row["similar_source"] = "", ""
-                row["suggestion_source"], row["suggestion_text"] = _suggestion(row)
-                if similar and not done and not row["suggestion_source"]:
+                h = text_hash(u.source)
+                e = entries.get(h)
+                dk = u.def_key
+                row = {
+                    "source": u.source,
+                    "hash": h,
+                    **entry_fields(u.source, e),
+                    "context": u.context,
+                    "rule_keyword": u.rule_keyword,
+                    "def": "{} {}".format(*dk) if dk else "",
+                    "packages": {name},
+                }
+                if similar and row["status"] not in DONE and not row["suggestion_source"]:
                     if index is None:
                         index = self.reuse_index()
                     m = self._similar_in(index, u.source)   # nothing better: a very similar translated string

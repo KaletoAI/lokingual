@@ -74,7 +74,8 @@ def test_translate_review_build(qtbot, workspace, fake_llm, no_boxes):
     win.open_review()
     review = win._review
     assert isinstance(review, ReviewWindow) and review.isVisible()
-    assert not win.build_action.isEnabled()                      # blocked while reviewing
+    assert win.central_stack.currentWidget() is win.review_page
+    assert win.build_action.isEnabled()                          # actions stay enabled on the review page
     for i in range(review.proxy.rowCount()):
         if "happy alpha" in review.proxy.index(i, COL_SOURCE).data(Qt.ItemDataRole.ToolTipRole):
             review.select_proxy_row(i)
@@ -84,9 +85,9 @@ def test_translate_review_build(qtbot, workspace, fake_llm, no_boxes):
     review.translation_edit.setPlainText("fröhlich alpha")
     with qtbot.waitSignal(review.changed, timeout=2000):
         review.save_btn.click()
+    win.packages_nav_btn.click()
+    assert win.central_stack.currentWidget() is win.stack
     assert row_of(win, "Alpha Mod")["Reviewed"] == "1"
-    review.close()
-    qtbot.waitUntil(lambda: win._review is None, timeout=2000)
     assert win.build_action.isEnabled()
 
     # --- build via Job

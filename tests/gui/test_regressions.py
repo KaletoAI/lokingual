@@ -146,13 +146,16 @@ def test_close_refused_by_review_keeps_window_open(qtbot, workspace, monkeypatch
     win = mw.MainWindow(workspace.cfg)
     qtbot.addWidget(win)
     qtbot.waitUntil(lambda: not win.is_busy(), timeout=10000)
+    win.show()
     win.open_review()
     review = win._review
     _select_source(review, "happy alpha")
     review.translation_edit.setPlainText("unsaved")
     monkeypatch.setattr(review, "_ask_unsaved", lambda: "cancel")
     assert not win.close()
-    assert win._review is review and review.isVisible()
+    assert win.isVisible() and win._review is review and review.isVisible()
+    assert win.central_stack.currentWidget() is win.review_page
+    assert review.translation_edit.toPlainText() == "unsaved"
     monkeypatch.setattr(review, "_ask_unsaved", lambda: "discard")
     assert win.close()
 

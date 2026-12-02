@@ -428,3 +428,84 @@ def test_debounced_search_flushed_and_empty_search_immediate(qtbot, workspace, m
     w._context_menu(w.table.viewport().rect().center())
     assert not w._search_timer.isActive() and w.proxy.rowCount() == 2
     assert any("Re-translate all shown (2)" in t for t in menu_actions)
+
+
+def test_standalone_is_top_level_window_and_embedded_is_widget(qtbot, workspace):
+    standalone = ReviewWindow(workspace, None)
+    qtbot.addWidget(standalone)
+    assert standalone.isWindow()
+    assert bool(standalone.windowFlags() & Qt.WindowType.Window)
+
+    parent = QMessageBox()
+    qtbot.addWidget(parent)
+    embedded = ReviewWindow(workspace, None, parent, embedded=True)
+    assert not embedded.isWindow()
+    assert not bool(embedded.windowFlags() & Qt.WindowType.Window)
+
+
+def test_memory_save_return_value_and_conditional_sync(qtbot, workspace, monkeypatch):
+    mem = workspace.memory
+    assert mem.save() is False
+    mem.review("happy alpha", "eins")
+    assert mem.save() is False
+
+    other = TranslationMemory(mem.path, mem.lang)
+    other.review("happy beta", "zwei")
+    assert other.save() is False
+    st = os.stat(other.path)
+    os.utime(other.path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+
+    assert mem.save() is True
+    assert mem.save() is False
+
+    # ReviewWindow._sync_rows_from_memory runs only when save() merged external changes
+    monkeypatch.setattr(ReviewWindow, "_ask_unsaved", lambda self: "discard")
+    w = ReviewWindow(workspace, None)
+    qtbot.addWidget(w)
+    sync_calls = []
+    real_sync = w._sync_rows_from_memory
+    monkeypatch.setattr(w, "_sync_rows_from_memory", lambda: (sync_calls.append(1), real_sync()))
+
+    _select_source(w, "happy alpha")
+    w.translation_edit.setPlainText("eins neu")
+    assert w.save_current()
+    assert sync_calls == []
+
+    other2 = TranslationMemory(mem.path, mem.lang)
+    other2.review("I feel good about beta.", "extern")
+    other2.save()
+    st2 = os.stat(other2.path)
+    os.utime(other2.path, ns=(st2.st_atime_ns, st2.st_mtime_ns + 1_000_000_000))
+
+    w.translation_edit.setPlainText("eins nochmal")
+    assert w.save_current()
+    assert sync_calls == [1]
+
+
+def test_workspace_entry_fields_hash_and_lazy_haystack(workspace):
+    import lokingual.gui.review_window as rw
+    from lokingual.core.units import text_hash
+    from lokingual.core.workspace import Workspace
+
+    assert not hasattr(rw, "_suggestion")
+    rows = workspace.strings(similar=False)
+    assert rows and all(r.get("hash") == text_hash(r["source"]) for r in rows)
+
+    f_empty = Workspace.entry_fields("hello", None, {"similar": "hallo", "similar_source": "hello!"})
+    assert f_empty["status"] == "open"
+    assert (f_empty["suggestion_source"], f_empty["suggestion_text"]) == ("similar", "hallo")
+    assert Workspace.suggestion_for({"source": "x", "status": "stale", "suggestion": "alt"}) == ("stale", "alt")
+
+    # Haystack is built lazily on the first non-empty search
+    model = ReviewModel(rows)
+    proxy = ReviewFilter()
+    proxy.setSourceModel(model)
+    assert model._haystack is None
+    proxy.set_status("open")
+    proxy.set_text("   ")
+    model.update_row(0, translation="probe")
+    assert model._haystack is None
+
+    proxy.set_text("probe")
+    assert model._haystack is not None
+    assert proxy.rowCount() == 1

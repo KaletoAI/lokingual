@@ -4,18 +4,24 @@ from __future__ import annotations
 import os
 from typing import Any, Callable
 
-from PySide6.QtCore import (QAbstractTableModel, QByteArray, QCoreApplication, QEvent, QModelIndex,
-                            QPersistentModelIndex, QSettings, QSize, QSortFilterProxyModel, Qt, Signal)
-from PySide6.QtGui import QAction, QCloseEvent, QIcon, QKeySequence, QResizeEvent
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDockWidget, QHBoxLayout, QHeaderView,
-                               QLabel, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
-                               QSizePolicy, QStackedWidget, QTableView, QToolBar, QVBoxLayout, QWidget)
+import shiboken6
+from PySide6.QtCore import (QAbstractTableModel, QByteArray, QCoreApplication, QEvent, QItemSelection,
+                            QItemSelectionModel, QModelIndex, QPersistentModelIndex, QSettings, QSignalBlocker,
+                            QSize, QSortFilterProxyModel, Qt, Signal)
+from PySide6.QtGui import QAction, QCloseEvent, QIcon, QKeyEvent, QKeySequence, QResizeEvent
+from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QDockWidget, QFrame,
+                               QHBoxLayout, QHeaderView, QLabel, QMainWindow, QMessageBox, QPlainTextEdit,
+                               QProgressBar, QPushButton, QSizePolicy, QStackedWidget, QTableView, QToolBar,
+                               QToolButton, QVBoxLayout, QWidget)
 
 from ..core.config import Config
+from ..core.memory import DONE, TODO
+from ..core.translator import estimate_tokens
 from ..core.workspace import LANG_NAMES, PackageStatus, Workspace, WorkspaceError
 from ..plugins import load_plugins
 from . import model_picker
 from .icons import icon
+from .theme import SPACE_SM, SPACE_XS
 from .util import OUTPUT_FACTOR, ElidedCombo, approx_cost, clean_price, estimate_cost, format_cost
 from .widgets import ElidedLabel, EmptyState, WaitDialog
 from .workers import Job
@@ -49,6 +55,11 @@ class PackageModel(QAbstractTableModel):
         self.beginResetModel()
         self._rows, self._price = list(rows), price
         self.endResetModel()
+
+    def update_row_status(self, row: int, status: PackageStatus) -> None:
+        self._rows[row] = status
+        if self.columnCount() > 0:
+            self.dataChanged.emit(self.index(row, 0), self.index(row, self.columnCount() - 1))
 
     def row_status(self, row: int) -> PackageStatus:
         return self._rows[row]
@@ -125,6 +136,24 @@ def _preferences_shortcut() -> QKeySequence:
     return seq if not seq.isEmpty() else QKeySequence("Ctrl+,")
 
 
+class _NavButton(QToolButton):
+    """Navigation rail button whose shortcut survives ``setText`` and fires synchronously."""
+
+    def setText(self, text: str) -> None:                   # noqa: N802 (Qt name)
+        seq = self.shortcut()
+        super().setText(text)
+        if not seq.isEmpty():
+            self.setShortcut(seq)
+
+    def event(self, e: QEvent) -> bool:
+        if e.type() == QEvent.Type.Shortcut:
+            if self.isEnabled():
+                self.click()
+            e.accept()
+            return True
+        return super().event(e)
+
+
 # ---------------------------------------------------------------------------- main window
 class MainWindow(QMainWindow):
     workspace_changed = Signal()
@@ -143,6 +172,9 @@ class MainWindow(QMainWindow):
         self._closing = False
         self._wait_dialog: WaitDialog | None = None
         self._scanned = False               # a usable scan is loaded (rows shown)
+        self._status_dirty = False          # recount ws.status() when returning to Packages
+        self._totals_dirty = False          # recompute footer totals when returning to Packages
+        self._build_mem_state: tuple[int, tuple[int, int] | None] | None = None
         self._dialogs: list[QWidget] = []          # keep open dialogs alive
         self._review: QWidget | None = None
         self._message_box: QMessageBox | None = None
@@ -187,7 +219,19 @@ class MainWindow(QMainWindow):
         self.loading_page = EmptyState("scan", headline="Reading the scan…")
         for page in (self.error_page, self.empty_page, self.table_page, self.loading_page):
             self.stack.addWidget(page)
-        self.setCentralWidget(self.stack)
+        self.review_page = QWidget()
+        self._review_page_layout = QVBoxLayout(self.review_page)
+        self._review_page_layout.setContentsMargins(0, 0, 0, 0)
+        self.central_stack = QStackedWidget()
+        self.central_stack.addWidget(self.stack)
+        self.central_stack.addWidget(self.review_page)
+        central = QWidget(self)
+        central_lay = QHBoxLayout(central)
+        central_lay.setContentsMargins(0, 0, 0, 0)
+        central_lay.setSpacing(0)
+        central_lay.addWidget(self._build_nav_rail())
+        central_lay.addWidget(self.central_stack, 1)
+        self.setCentralWidget(central)
         self._build_log_dock()
         self._build_menu()
         # paths are elided in the middle; "Target: …" is a permanent widget at the right and never overlapped
@@ -195,6 +239,59 @@ class MainWindow(QMainWindow):
         self.status_label.setContentsMargins(6, 0, 0, 0)         # not glued to the window edge
         self.statusBar().addWidget(self.status_label, 1)
         self.resize(1000, 650)
+
+    def _build_nav_rail(self) -> QFrame:
+        rail = QFrame(self)
+        rail.setObjectName("nav_rail")
+        rail.setFixedWidth(150)
+        lay = QVBoxLayout(rail)
+        lay.setContentsMargins(SPACE_SM, SPACE_SM, SPACE_SM, SPACE_SM)
+        lay.setSpacing(SPACE_XS)
+        self.packages_nav_btn = self._nav_button(
+            rail, "Packages", "package", "Alt+1", "Show packages (Alt+1)", self.show_packages
+        )
+        self.review_nav_btn = self._nav_button(
+            rail, "Review", "review", "Alt+2", "Review translations (Alt+2)", self.open_review
+        )
+        self.nav_group = QButtonGroup(self)
+        self.nav_group.setExclusive(True)
+        self.nav_group.addButton(self.packages_nav_btn)
+        self.nav_group.addButton(self.review_nav_btn)
+        self.packages_nav_btn.setChecked(True)
+        lay.addWidget(self.packages_nav_btn)
+        lay.addWidget(self.review_nav_btn)
+        lay.addStretch(1)
+        self.settings_nav_btn = QToolButton(rail)
+        self.settings_nav_btn.setObjectName("nav_settings_btn")
+        self.settings_nav_btn.setDefaultAction(self.settings_action)
+        self.settings_nav_btn.setIconSize(QSize(16, 16))
+        self.settings_nav_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.settings_nav_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        lay.addWidget(self.settings_nav_btn)
+        self.nav_rail = rail
+        return rail
+
+    def _nav_button(
+        self,
+        parent: QWidget,
+        text: str,
+        icon_name: str,
+        shortcut: str,
+        tip: str,
+        slot: Callable[[], Any],
+    ) -> QToolButton:
+        btn = _NavButton(parent)
+        btn.setObjectName(f"nav_{icon_name}_btn")
+        btn.setText(text)
+        btn.setIcon(icon(icon_name, "nav"))
+        btn.setIconSize(QSize(16, 16))
+        btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        btn.setCheckable(True)
+        btn.setShortcut(QKeySequence(shortcut))
+        btn.setToolTip(tip)
+        btn.clicked.connect(lambda _checked=False: slot())
+        return btn
 
     def _build_toolbar(self) -> None:
         bar = QToolBar("Main")
@@ -293,6 +390,24 @@ class MainWindow(QMainWindow):
         if obj is getattr(self, "toolbar", None) and event.type() == QEvent.Type.Resize:
             self._fit_game_combo()
         return super().eventFilter(obj, event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:        # noqa: N802 (Qt name)
+        mods = event.modifiers() & (
+            Qt.KeyboardModifier.ControlModifier
+            | Qt.KeyboardModifier.AltModifier
+            | Qt.KeyboardModifier.ShiftModifier
+            | Qt.KeyboardModifier.MetaModifier
+        )
+        if mods == Qt.KeyboardModifier.AltModifier:
+            if event.key() == Qt.Key.Key_1 and self.packages_nav_btn.isEnabled():
+                self.packages_nav_btn.click()
+                event.accept()
+                return
+            if event.key() == Qt.Key.Key_2 and self.review_nav_btn.isEnabled():
+                self.review_nav_btn.click()
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
     def resizeEvent(self, event: QResizeEvent) -> None:      # noqa: N802 (Qt name)
         super().resizeEvent(event)
@@ -452,21 +567,27 @@ class MainWindow(QMainWindow):
         return self.game_combo.currentData() or ""
 
     def _on_game_changed(self, _index: int) -> None:
-        qsettings().setValue("last_game", self.current_game())
-        self._open_workspace(self.current_game())
+        if self._open_workspace(self.current_game()):
+            qsettings().setValue("last_game", self.current_game())
 
     # ------------------------------------------------------------------ workspace
-    def _open_workspace(self, game: str) -> None:
+    def _open_workspace(self, game: str) -> bool:
         if not self._close_review():                 # user kept unsaved review edits: stay on the old game
             old = getattr(self, "_workspace_game", "")
             if old and old != game:
                 self.game_combo.blockSignals(True)
                 self._select_game(old)
                 self.game_combo.blockSignals(False)
-            return
+                self.game_combo.setToolTip(self.game_combo.currentText())
+            return False
         self.workspace = None
         self._scanned = False
+        self._status_dirty = False
+        self._totals_dirty = False
         self._workspace_game = game
+        self.model.set_rows([], None)
+        self.central_stack.setCurrentWidget(self.stack)
+        self._sync_nav_buttons()
         try:
             self.workspace = Workspace(self.cfg, game)
         except WorkspaceError as e:
@@ -475,6 +596,7 @@ class MainWindow(QMainWindow):
             self.error_label.setText(f"Could not open the workspace for '{game}':\n{e}")
         self.workspace_changed.emit()
         self.refresh()
+        return True
 
     def refresh(self) -> None:
         """Re-read status from the workspace and update all views.
@@ -482,6 +604,8 @@ class MainWindow(QMainWindow):
         Reading an uncached scan is slow, so that runs in a background Job ("Loading") with a busy
         indicator; once the scan is cached, the status is recomputed directly.
         """
+        self._status_dirty = False
+        self._totals_dirty = False
         self._refresh_chrome()
         ws = self.workspace
         if ws is None:
@@ -522,6 +646,7 @@ class MainWindow(QMainWindow):
         if kind == "rows":
             self._show_rows(payload)
         elif kind == "empty":
+            self.model.set_rows([], None)
             name = ws.plugin.name if ws is not None else "this game"
             if payload is None:
                 self.empty_label.setText(f"No scan yet for {name}.\n"
@@ -531,26 +656,34 @@ class MainWindow(QMainWindow):
                                          "scan the current installation to continue.")
             self.stack.setCurrentWidget(self.empty_page)
         else:
+            self.model.set_rows([], None)
             self.error_label.setText(payload)
             self.stack.setCurrentWidget(self.error_page)
         self._update_actions()
 
     def _show_rows(self, rows: list[PackageStatus]) -> None:
         selected = set(self.selected_packages() or [])
-        self.model.set_rows(rows, self.default_price())
+        with QSignalBlocker(self.table.selectionModel()):
+            self.model.set_rows(rows, self.default_price())
         self.table.resizeColumnsToContents()
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self._restore_selection(selected)
-        self._selection_changed()
         self.stack.setCurrentWidget(self.table_page)
 
     def _restore_selection(self, names: set[str]) -> None:
         sel = self.table.selectionModel()
-        sel.clearSelection()
-        for row in range(self.proxy.rowCount()):
-            index = self.proxy.index(row, 0)
-            if index.data() in names:
-                sel.select(index, sel.SelectionFlag.Select | sel.SelectionFlag.Rows)
+        selection = QItemSelection()
+        if names:
+            for row in range(self.proxy.rowCount()):
+                index = self.proxy.index(row, 0)
+                if index.data() in names:
+                    selection.select(index, index)
+        with QSignalBlocker(sel):
+            sel.select(
+                selection,
+                QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows,
+            )
+        self._selection_changed()
 
     def default_price(self) -> dict | None:
         """Price of the default provider (= its model), USD per 1M tokens; None if unknown."""
@@ -615,27 +748,34 @@ class MainWindow(QMainWindow):
             [(ws.install.path, True), (f"{version}  ·  Memory: ", False), (mem.path, True), (f"  ·  {count}", False)],
             tooltip=f"Game: {ws.install.path}{version}\nMemory file: {mem.path}\n{count}")
 
+    def _update_review_badge(self) -> None:
+        if not hasattr(self, "review_nav_btn"):
+            return
+        n = sum(r.failed + r.refused for r in self.model.rows()) if (self.workspace is not None and self._scanned) else 0
+        self.review_nav_btn.setText(f"Review ({n})" if n > 0 else "Review")
+
     def _update_actions(self) -> None:
         busy = self.is_busy()
         has_ws = self.workspace is not None
         scanned = has_ws and self._scanned
-        reviewing = self._review is not None and self._review.isVisible()
-        self.scan_action.setEnabled(has_ws and not busy and not reviewing)
+        self.scan_action.setEnabled(has_ws and not busy)
         self.only_active.setEnabled(has_ws and not busy)
-        self.translate_action.setEnabled(scanned and not busy and not reviewing)
+        self.translate_action.setEnabled(scanned and not busy)
         self.review_action.setEnabled(scanned and not busy)
-        self.build_action.setEnabled(scanned and not busy and not reviewing)
+        self.build_action.setEnabled(scanned and not busy)
         self.export_action.setEnabled(scanned and not busy)
-        self.backfill_action.setEnabled(has_ws and not busy and not reviewing)
-        self.settings_action.setEnabled(not busy and not reviewing)
-        self.game_combo.setEnabled(not busy and not reviewing)
+        self.backfill_action.setEnabled(has_ws and not busy)
+        self.settings_action.setEnabled(not busy)
+        self.game_combo.setEnabled(not busy)
+        if hasattr(self, "packages_nav_btn"):
+            self.packages_nav_btn.setEnabled(not busy)
+            self.review_nav_btn.setEnabled(scanned and not busy)
+        if self._review is not None and shiboken6.isValid(self._review):
+            self._review.setEnabled(not busy)
         for page in (self.error_page, self.empty_page):
             page.property("button").setEnabled(not busy)
         self.cancel_button.setEnabled(busy and self._job_cancellable)
-        tip = "Close the review window first." if reviewing else ""
-        for action in (self.scan_action, self.translate_action, self.build_action, self.deploy_menu_action,
-                       self.retranslate_action, self.backfill_action):
-            action.setStatusTip(tip)
+        self._update_review_badge()
 
     # ------------------------------------------------------------------ jobs
     def is_busy(self) -> bool:
@@ -693,7 +833,9 @@ class MainWindow(QMainWindow):
 
     def start_scan(self) -> None:
         ws, only_active = self.workspace, self.only_active.isChecked()
-        if ws is None:
+        if ws is None or self.is_busy():
+            return
+        if not self._resolve_review_unsaved():
             return
 
         def scan(log: Callable[[str], None], should_stop: Callable[[], bool]) -> tuple[int, tuple[str, Any]]:
@@ -706,11 +848,15 @@ class MainWindow(QMainWindow):
         self._job_handled = True
         self.log_view.appendPlainText(f"Scan finished. {changed} changed string(s) since the last scan.")
         self._apply_status(status)
+        self._refresh_review_after_workspace_change()
 
     def start_build(self) -> None:
         ws = self.workspace
-        if ws is None:
+        if ws is None or self.is_busy():
             return
+        if not self._resolve_review_unsaved():
+            return
+        self._build_mem_state = (ws.memory.rev, ws.memory._mtime)
         # Deploy cannot be interrupted (it swaps the output in atomically at the end): no Cancel, close waits.
         self._run("Deploy", lambda log, should_stop: ws.build(), self._build_done, cancellable=False)
 
@@ -735,6 +881,11 @@ class MainWindow(QMainWindow):
         box = self._show_message(icon, "Deploy finished", "\n".join(lines))
         if result.mods:
             box.setDetailedText("\n".join(f"{name}: {n}" for name, n in result.mods))
+        ws = self.workspace
+        before = self._build_mem_state
+        self._build_mem_state = None
+        if ws is not None and before is not None and (ws.memory.rev, ws.memory._mtime) != before:
+            self._refresh_review_after_workspace_change()
 
     def _show_message(self, icon: QMessageBox.Icon, title: str, text: str) -> QMessageBox:
         """Non-blocking message box (kept as attribute so tests can inspect it)."""
@@ -757,15 +908,17 @@ class MainWindow(QMainWindow):
         """Translate dialog for the selected packages; `texts` limits it to these strings (review window)."""
         if self.workspace is None or self.is_busy():
             return None
+        if not self._resolve_review_unsaved():
+            return None
         from .translate_dialog import TranslateDialog
         packages = self.selected_packages() if packages is None else packages
         if texts is None:
             dialog = TranslateDialog(self.workspace, packages, self)
         else:
             dialog = TranslateDialog(self.workspace, packages, self, texts=texts)
-        dialog.translated.connect(self.refresh)
+        dialog.translated.connect(lambda: self.refresh())
         dialog.translated.connect(self._sync_review)
-        dialog.finished.connect(lambda _result: (self._forget(dialog), dialog.deleteLater(), self.refresh()))
+        dialog.finished.connect(lambda _result: (self._forget(dialog), dialog.deleteLater()))
         self._keep(dialog)
         if texts is None:
             dialog.open()
@@ -781,12 +934,14 @@ class MainWindow(QMainWindow):
 
     def _sync_review(self) -> None:
         review = self._review
-        if review is not None and hasattr(review, "reload_from_memory"):
+        if review is not None and shiboken6.isValid(review) and hasattr(review, "reload_from_memory"):
             review.reload_from_memory()
 
     def open_export(self) -> QWidget | None:
         """Translation > Export…: the selected packages are preselected in the export dialog."""
         if self.workspace is None or self.is_busy() or not self._scanned:
+            return None
+        if not self._resolve_review_unsaved():
             return None
         from .export_dialog import ExportDialog
         dialog = ExportDialog(self.workspace, self.selected_packages(), self)
@@ -799,6 +954,8 @@ class MainWindow(QMainWindow):
         """Tools > Assign model to translations without model…: count first, then the user confirms."""
         ws = self.workspace
         if ws is None or self.is_busy():
+            return
+        if not self._resolve_review_unsaved():
             return
         try:
             count = ws.backfill_count()
@@ -822,49 +979,193 @@ class MainWindow(QMainWindow):
         self.log_view.appendPlainText(text)
         self.statusBar().showMessage(text, 10000)
         self.refresh()
+        self._sync_review()
 
-    def open_review(self) -> None:
-        if self.workspace is None or self.is_busy() or not self._scanned:
+    def _sync_nav_buttons(self) -> None:
+        if not hasattr(self, "nav_group"):
             return
-        if self._review is not None and self._review.isVisible():
-            self._review.raise_()
-            self._review.activateWindow()
-            return
+        on_review = self.central_stack.currentWidget() is self.review_page
+        self.nav_group.setExclusive(False)
+        with QSignalBlocker(self.packages_nav_btn), QSignalBlocker(self.review_nav_btn):
+            self.packages_nav_btn.setChecked(not on_review)
+            self.review_nav_btn.setChecked(on_review)
+        self.nav_group.setExclusive(True)
+
+    def _show_review_page(self) -> None:
+        self.central_stack.setCurrentWidget(self.review_page)
+        self._sync_nav_buttons()
+
+    def show_packages(self) -> bool:
+        """Switch to the Packages page (asks about unsaved review edits first)."""
+        if self.central_stack.currentWidget() is self.review_page:
+            if not self._resolve_review_unsaved():
+                return False
+        self.central_stack.setCurrentWidget(self.stack)
+        self._sync_nav_buttons()
+        if self._status_dirty:
+            self._status_dirty = False
+            self._totals_dirty = False
+            self.refresh()
+        elif self._totals_dirty:
+            self._totals_dirty = False
+            self._update_totals()
+        return True
+
+    def _create_review(self, packages: list[str] | None) -> QWidget:
         from .review_window import ReviewWindow
-        window = ReviewWindow(self.workspace, self.selected_packages(), self)
-        window.setWindowFlag(Qt.WindowType.Window, True)
-        window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        window.changed.connect(self.refresh)
+        try:
+            window = ReviewWindow(self.workspace, packages, self.review_page, embedded=True)  # type: ignore[arg-type]
+        except TypeError:
+            window = ReviewWindow(self.workspace, packages, self.review_page)  # type: ignore[arg-type]
+        window.changed.connect(self._on_review_changed)
         if hasattr(window, "retranslate_requested"):
             window.retranslate_requested.connect(self._retranslate_from_review)
         window.destroyed.connect(self._review_closed)
+        self._review_page_layout.addWidget(window)
         self._review = window
-        window.show()
+        return window
+
+    def open_review(self) -> None:
+        if self.workspace is None or self.is_busy() or not self._scanned:
+            self._sync_nav_buttons()
+            return
+        wanted = self.selected_packages()
+        if self._review is not None and shiboken6.isValid(self._review):
+            if getattr(self._review, "packages", None) != wanted:
+                if not self._resolve_review_unsaved():
+                    return
+                self._drop_review()
+                self._create_review(wanted)
+        else:
+            self._create_review(wanted)
+        self._show_review_page()
+        self._update_actions()
+
+    def _on_review_changed(self) -> None:
+        self._update_status_bar()
+        review = self._review
+        change = getattr(review, "_last_row_change", None) if review is not None else None
+        if change is not None and self._scanned and self._apply_single_row_change(*change):
+            return
+        if self.central_stack.currentWidget() is self.stack:
+            self.refresh()
+        else:
+            self._status_dirty = True
+
+    def _apply_single_row_change(
+        self, source: str, old_status: str, new_status: str, packages: list[str]
+    ) -> bool:
+        rows = self.model.rows()
+        if not rows:
+            return False
+        by_name = {r.name: i for i, r in enumerate(rows)}
+        if len(by_name) != len(rows) or not set(packages).issubset(by_name):
+            return False
+        if old_status != new_status:
+            d_todo = int(new_status in TODO) - int(old_status in TODO)
+            d_done = int(new_status in DONE) - int(old_status in DONE)
+            d_reviewed = int(new_status == "reviewed") - int(old_status == "reviewed")
+            d_refused = int(new_status == "refused") - int(old_status == "refused")
+            d_failed = int(new_status == "failed") - int(old_status == "failed")
+            d_stale = int(new_status == "stale") - int(old_status == "stale")
+            d_tokens = d_todo * estimate_tokens(source) if d_todo else 0
+            for pkg in packages:
+                idx = by_name[pkg]
+                st = rows[idx]
+                updated = PackageStatus(
+                    mod_id=st.mod_id,
+                    name=st.name,
+                    total=st.total,
+                    todo=st.todo + d_todo,
+                    done=st.done + d_done,
+                    reviewed=st.reviewed + d_reviewed,
+                    refused=st.refused + d_refused,
+                    failed=st.failed + d_failed,
+                    stale=st.stale + d_stale,
+                    tokens=max(0, st.tokens + d_tokens),
+                )
+                self.model.update_row_status(idx, updated)
+            self._update_review_badge()
+            if self.central_stack.currentWidget() is self.stack:
+                self._update_totals()
+            else:
+                self._totals_dirty = True
+        return True
+
+    def _resolve_review_unsaved(self) -> bool:
+        review = self._review
+        if review is None or not shiboken6.isValid(review):
+            return True
+        resolve = getattr(review, "_resolve_unsaved", None)
+        if callable(resolve) and not resolve():
+            self._show_review_page()
+            return False
+        return True
+
+    def _drop_review(self) -> None:
+        review = self._review
+        self._review = None
+        if review is None or not shiboken6.isValid(review):
+            return
+        for sig_name, slot in (
+            ("changed", self._on_review_changed),
+            ("retranslate_requested", self._retranslate_from_review),
+            ("destroyed", self._review_closed),
+        ):
+            sig = getattr(review, sig_name, None)
+            if sig is not None:
+                try:
+                    sig.disconnect(slot)
+                except (RuntimeError, TypeError):
+                    pass
+        if hasattr(review, "stop_jobs"):
+            review.stop_jobs()
+        review.hide()
+        self._review_page_layout.removeWidget(review)
+        review.deleteLater()
+
+    def _refresh_review_after_workspace_change(self) -> None:
+        if self._review is None:
+            return
+        on_review = self.central_stack.currentWidget() is self.review_page
+        self._drop_review()
+        if on_review and self._scanned and self.workspace is not None:
+            self._create_review(self.selected_packages())
+            self._show_review_page()
+        else:
+            self.central_stack.setCurrentWidget(self.stack)
+            self._sync_nav_buttons()
         self._update_actions()
 
     def _review_closed(self, *_args: Any) -> None:
         self._review = None
-        self.refresh()
+        if not shiboken6.isValid(self) or not shiboken6.isValid(self.central_stack):
+            return
+        if self.central_stack.currentWidget() is self.review_page:
+            self.central_stack.setCurrentWidget(self.stack)
+        if shiboken6.isValid(self.packages_nav_btn):
+            self._sync_nav_buttons()
+        if shiboken6.isValid(self.scan_action):
+            self._update_actions()
+        if self._status_dirty:
+            self._status_dirty = False
+            self._totals_dirty = False
+            self.refresh()
+        elif self._totals_dirty:
+            self._totals_dirty = False
+            self._update_totals()
 
     def _close_review(self) -> bool:
-        """Close the review window. Returns False if the user refused (unsaved edits → Cancel)."""
-        review = self._review
-        if review is None:
-            return True
-        try:
-            review.destroyed.disconnect(self._review_closed)
-        except (RuntimeError, TypeError):
-            pass
-        if not review.close():
-            review.destroyed.connect(self._review_closed)
-            review.raise_()
-            review.activateWindow()
+        """Resolve unsaved review edits and drop the review widget. Returns False if cancelled."""
+        if not self._resolve_review_unsaved():
             return False
-        self._review = None
+        self._drop_review()
         return True
 
     def open_settings(self) -> None:
         if self.is_busy():
+            return
+        if not self._resolve_review_unsaved():
             return
         from .settings_dialog import SettingsDialog
         dialog = SettingsDialog(self.cfg, self)
@@ -904,6 +1205,9 @@ class MainWindow(QMainWindow):
         if self._closing:                            # already waiting for a task to finish
             event.ignore()
             return
+        if not self._resolve_review_unsaved():
+            event.ignore()
+            return
         job = self._job
         translating = self._running_dialog_jobs()
         # background checks (reuse) are stopped without asking, but must be waited for too
@@ -917,9 +1221,7 @@ class MainWindow(QMainWindow):
                 self.shutdown()
             finally:
                 self._closing = False
-        if not self._close_review():
-            event.ignore()
-            return
+        self._drop_review()
         self._save_state()
         event.accept()
 

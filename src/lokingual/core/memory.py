@@ -104,14 +104,15 @@ class TranslationMemory:
         st = os.stat(self.path)
         return st.st_mtime_ns, st.st_size
 
-    def _merge_from_disk(self) -> None:
+    def _merge_from_disk(self) -> bool:
         """Another process (CLI, second GUI) may have saved meanwhile: take its
         newer entries instead of overwriting them. The newest change wins, except that
         - a human-reviewed entry (mine or theirs) is never replaced by a non-reviewed one, unless
           this process deliberately replaced exactly that review (overwrite_reviewed, reset);
-        - a model backfill only annotates: it never wins over a different translation."""
+        - a model backfill only annotates: it never wins over a different translation.
+        Returns True only when entries written by another process were merged."""
         if not os.path.exists(self.path) or self._stamp() == self._mtime:
-            return
+            return False
         disk_entries, disk_units = self._read()
         changed = False
 
@@ -156,14 +157,16 @@ class TranslationMemory:
         else:
             for uid, h in disk_units.items():
                 self.units.setdefault(uid, h)
+        return changed
 
     # ------------------------------------------------------------ storage
-    def save(self) -> None:
-        self._merge_from_disk()
+    def save(self) -> bool:
+        merged = self._merge_from_disk()
         atomic_write_json(self.path, {"version": 1, "lang": self.lang, "entries": self.entries, "units": self.units},
                           indent=0)
         self._mtime = self._stamp()
         self._units_changed = False
+        return merged
 
     # ------------------------------------------------------------- access
     def get(self, source: str) -> dict | None:

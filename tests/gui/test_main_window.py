@@ -35,9 +35,9 @@ class StubReview(QWidget):
     changed = Signal()
     instances = []
 
-    def __init__(self, workspace, packages, parent=None):
+    def __init__(self, workspace, packages, parent=None, embedded=False):
         super().__init__(parent)
-        self.workspace, self.packages = workspace, packages
+        self.workspace, self.packages, self.embedded = workspace, packages, embedded
         StubReview.instances.append(self)
 
 
@@ -180,7 +180,7 @@ def test_translate_opens_dialog_with_selection(qtbot, workspace, stubs):
     win.refresh = lambda: (called.append(1), monkey_refresh())
     dlg.translated.emit()
     dlg.reject()
-    assert len(called) == 2
+    assert len(called) == 1
 
 
 def test_review_opens_window_and_blocks_conflicting_actions(qtbot, workspace, stubs):
@@ -188,14 +188,18 @@ def test_review_opens_window_and_blocks_conflicting_actions(qtbot, workspace, st
     win.review_action.trigger()
     assert len(stubs.review.instances) == 1
     rev = stubs.review.instances[0]
-    assert rev.packages is None and rev.workspace is win.workspace
-    assert not win.scan_action.isEnabled() and not win.build_action.isEnabled()
-    win.review_action.trigger()                      # second click raises the existing window
+    assert rev.packages is None and rev.workspace is win.workspace and rev.embedded is True
+    assert win.central_stack.currentWidget() is win.review_page
+    assert win.review_nav_btn.isChecked() and not win.packages_nav_btn.isChecked()
+    assert win.scan_action.isEnabled() and win.build_action.isEnabled()
+    assert win.scan_action.statusTip() == ""
+    win.review_action.trigger()                      # second click reuses the embedded review
     assert len(stubs.review.instances) == 1
     rev.changed.emit()
-    rev.close()
-    qtbot.waitUntil(lambda: win._review is None, timeout=5000)
-    assert win.scan_action.isEnabled()
+    win.packages_nav_btn.click()
+    assert win.central_stack.currentWidget() is win.stack
+    assert win.packages_nav_btn.isChecked() and not win.review_nav_btn.isChecked()
+    assert win._review is rev and win.scan_action.isEnabled()
 
 
 def test_settings_accept_recreates_workspace(qtbot, workspace, stubs):
@@ -561,3 +565,216 @@ def test_workers_wants_progress_details_and_redaction(qtbot, workspace, monkeypa
     for leak in ("super-secret-token", "SECRETKEY123456"):
         assert leak not in main_text
         assert leak not in detailed
+
+
+# ------------------------------------------------------------------ step 4: nav rail & embedded review
+def test_nav_rail_buttons_exclusivity_shortcuts_and_badge(qtbot, workspace, monkeypatch):
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QKeySequence
+    from PySide6.QtWidgets import QFrame, QToolButton
+
+    workspace.memory.set("happy alpha", "kaputt", "failed", "m")
+    workspace.memory.set("happy beta", "I'm sorry, I can't help with that.", "refused", "m")
+    workspace.memory.save()
+
+    win = make_window(qtbot, workspace.cfg)
+    win.show()
+    qtbot.waitExposed(win)
+
+    rail = win.findChild(QFrame, "nav_rail")
+    assert rail is win.nav_rail and rail.width() == 150
+    for btn in (win.packages_nav_btn, win.review_nav_btn, win.settings_nav_btn):
+        assert isinstance(btn, QToolButton)
+        assert btn.toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+    assert win.settings_nav_btn.defaultAction() is win.settings_action
+    assert win.packages_nav_btn.shortcut() == QKeySequence("Alt+1")
+    assert win.review_nav_btn.shortcut() == QKeySequence("Alt+2")
+    assert win.nav_group.exclusive()
+
+    # Initial state: Packages checked, Review shows failed+refused badge without extra status() recount
+    assert win.packages_nav_btn.isChecked() and not win.review_nav_btn.isChecked()
+    assert win.central_stack.currentWidget() is win.stack
+    assert win.review_nav_btn.text() == "Review (2)"
+
+    # Clicking already-checked Packages stays checked (exclusive)
+    win.packages_nav_btn.click()
+    assert win.packages_nav_btn.isChecked() and not win.review_nav_btn.isChecked()
+
+    # Alt+2 switches to embedded Review page
+    qtbot.keyClick(win, Qt.Key.Key_2, Qt.KeyboardModifier.AltModifier)
+    assert win.central_stack.currentWidget() is win.review_page
+    assert win.review_nav_btn.isChecked() and not win.packages_nav_btn.isChecked()
+    assert win._review is not None and not win._review.isWindow()
+
+    # Actions remain enabled while Review page is shown (no lockout)
+    for action in (
+        win.scan_action, win.translate_action, win.build_action,
+        win.export_action, win.settings_action, win.backfill_action,
+    ):
+        assert action.isEnabled(), action.text()
+        assert "Close the review window" not in action.statusTip()
+    assert win.game_combo.isEnabled()
+
+    # Saving a failed row updates the Review badge and package model without calling ws.status()
+    status_calls = []
+    real_status = win.workspace.status
+    monkeypatch.setattr(win.workspace, "status", lambda: status_calls.append(1) or real_status())
+    rev = win._review
+    for i in range(rev.model.rowCount()):
+        if rev.model.row_dict(i)["source"] == "happy alpha":
+            rev.select_source_row(i)
+            break
+    rev.translation_edit.setPlainText("fröhlich alpha")
+    assert rev.save_current()
+    assert status_calls == []
+    assert win.review_nav_btn.text() == "Review (1)"
+
+    # Alt+1 switches back to Packages page, keeping the review instance alive
+    qtbot.keyClick(win, Qt.Key.Key_1, Qt.KeyboardModifier.AltModifier)
+    assert win.central_stack.currentWidget() is win.stack
+    assert win.packages_nav_btn.isChecked() and not win.review_nav_btn.isChecked()
+    assert win._review is rev
+    assert status_calls == []
+    assert table_rows(win)["Alpha Mod"]["Reviewed"] == "1"
+    assert table_rows(win)["Alpha Mod"]["Failed"] == "0"
+
+
+def test_unsaved_review_edits_protected_on_navigation_and_actions(qtbot, workspace, monkeypatch):
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QMessageBox
+    from lokingual.gui.review_window import ReviewWindow
+
+    StubTranslate.instances = []
+    StubSettings.instances = []
+    monkeypatch.setitem(__import__("sys").modules, "lokingual.gui.translate_dialog",
+                        types.SimpleNamespace(TranslateDialog=StubTranslate))
+    monkeypatch.setitem(__import__("sys").modules, "lokingual.gui.settings_dialog",
+                        types.SimpleNamespace(SettingsDialog=StubSettings))
+
+    win = make_window(qtbot, workspace.cfg)
+    win.show()
+    win.open_review()
+    rev = win._review
+    assert isinstance(rev, ReviewWindow)
+    rev.select_proxy_row(0)
+    rev.translation_edit.setPlainText("unsaved draft text")
+
+    prompts = []
+    monkeypatch.setattr(
+        QMessageBox, "question",
+        lambda *a, **k: prompts.append(a) or QMessageBox.StandardButton.Cancel,
+    )
+
+    # Every exit or conflicting action asks and aborts when cancelled, staying on Review
+    win.packages_nav_btn.click()
+    assert len(prompts) == 1
+    assert win.central_stack.currentWidget() is win.review_page
+    assert win.review_nav_btn.isChecked() and not win.packages_nav_btn.isChecked()
+
+    qtbot.keyClick(win, Qt.Key.Key_1, Qt.KeyboardModifier.AltModifier)
+    assert len(prompts) == 2 and win.central_stack.currentWidget() is win.review_page
+
+    win.scan_action.trigger()
+    assert len(prompts) == 3 and not win.is_busy()
+
+    win.translate_action.trigger()
+    assert len(prompts) == 4 and len(StubTranslate.instances) == 0
+
+    win.build_action.trigger()
+    assert len(prompts) == 5 and not win.is_busy()
+
+    win.export_action.trigger()
+    assert len(prompts) == 6 and len(win._dialogs) == 0
+
+    win.settings_action.trigger()
+    assert len(prompts) == 7 and len(StubSettings.instances) == 0
+
+    # Game change cancelled reverts combo and keeps workspace/review
+    win.game_combo.blockSignals(True)
+    win.game_combo.addItem("Other Game", "other_game")
+    win.game_combo.blockSignals(False)
+    win.game_combo.setCurrentIndex(win.game_combo.findData("other_game"))
+    assert len(prompts) == 8
+    assert win.current_game() == "rimworld" and win._review is rev
+
+    # Selection change + open_review cancelled keeps old review
+    select_row(win, "Alpha Mod")
+    win.open_review()
+    assert len(prompts) == 9 and win._review is rev and rev.packages is None
+
+    # App close cancelled keeps window open
+    assert not win.close()
+    assert len(prompts) == 10
+    assert rev.translation_edit.toPlainText() == "unsaved draft text"
+
+    # Answering Discard allows leaving to Packages
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Discard)
+    win.packages_nav_btn.click()
+    assert win.central_stack.currentWidget() is win.stack
+    assert win.packages_nav_btn.isChecked() and not win.review_nav_btn.isChecked()
+    assert not rev.is_dirty()
+
+
+def test_review_rebuilds_on_selection_change_scan_and_memory_changing_deploy(qtbot, workspace, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Discard)
+    win = make_window(qtbot, workspace.cfg)
+    select_row(win, "Alpha Mod")
+    win.open_review()
+    first = win._review
+    assert first.packages == ["Alpha Mod"] and first.model.rowCount() == 4
+
+    # Double-clicking / opening review with a different selection rebuilds it
+    win.show_packages()
+    win._restore_selection({"Beta Mod"})
+    idx = next(win.proxy.index(r, 0) for r in range(win.proxy.rowCount()) if win.proxy.index(r, 0).data() == "Beta Mod")
+    win.table.doubleClicked.emit(idx)
+    second = win._review
+    assert second is not first and second.packages == ["Beta Mod"] and second.model.rowCount() == 4
+    assert win.central_stack.currentWidget() is win.review_page
+
+    # Scan while on the Review page rebuilds the review widget with fresh rows
+    win.start_scan()
+    qtbot.waitUntil(lambda: not win.is_busy(), timeout=10000)
+    third = win._review
+    assert third is not second and win.central_stack.currentWidget() is win.review_page
+
+    # Deploy that mutates memory drops a background review so it never shows stale rows
+    win.show_packages()
+    real_build = win.workspace.build
+
+    def mutating_build():
+        res = real_build()
+        win.workspace.memory.review("happy beta", "deployed review")
+        return res
+
+    monkeypatch.setattr(win.workspace, "build", mutating_build)
+    win.start_build()
+    qtbot.waitUntil(lambda: not win.is_busy(), timeout=10000)
+    assert win._review is None
+
+
+def test_restore_selection_updates_totals_once_and_review_closed_guards_teardown(qtbot, workspace, monkeypatch):
+    import shiboken6
+
+    win = make_window(qtbot, workspace.cfg)
+    totals_calls = []
+    real_totals = win._update_totals
+    monkeypatch.setattr(win, "_update_totals", lambda: (totals_calls.append(1), real_totals()))
+
+    win._restore_selection({"Alpha Mod", "Beta Mod"})
+    assert totals_calls == [1]
+    assert win.selected_packages() == ["Alpha Mod", "Beta Mod"]
+
+    # G-S9: _review_closed does not call refresh() when clean, and exits safely if self is invalid in C++
+    refresh_calls = []
+    real_refresh = win.refresh
+    monkeypatch.setattr(win, "refresh", lambda: (refresh_calls.append(1), real_refresh()))
+    win._review_closed()
+    assert refresh_calls == []
+
+    monkeypatch.setattr(shiboken6, "isValid", lambda obj: False)
+    win._status_dirty = True
+    win._review_closed()
+    assert refresh_calls == []

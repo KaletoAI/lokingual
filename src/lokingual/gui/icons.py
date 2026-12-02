@@ -99,10 +99,12 @@ def _svg_renderer_cls():
     return QSvgRenderer
 
 
-def _resolve_color(role: str | None, mode: QIcon.Mode) -> str:
+def _resolve_color(role: str | None, mode: QIcon.Mode, state: QIcon.State = QIcon.State.Off) -> str:
     t = current_tokens()
     if mode == QIcon.Mode.Disabled:
         return t.muted
+    if role == "nav":
+        return t.accent if state == QIcon.State.On else t.text
     if role == "primary":
         return t.accent_fg
     if role == "warning":
@@ -140,14 +142,16 @@ class _SvgIconEngine(QIconEngine):
     ) -> list[QSize]:
         return [QSize(16, 16), QSize(24, 24), QSize(32, 32), QSize(40, 40)]
 
-    def _render(self, size: QSize, mode: QIcon.Mode, dpr: float) -> QPixmap:
+    def _render(
+        self, size: QSize, mode: QIcon.Mode, dpr: float, state: QIcon.State = QIcon.State.Off
+    ) -> QPixmap:
         renderer_cls = _svg_renderer_cls()
         if renderer_cls is None or not size.isValid() or size.width() <= 0 or size.height() <= 0:
             return QPixmap()
         scale = float(dpr) if dpr and dpr > 0 else 1.0
         pw = max(1, round(size.width() * scale))
         ph = max(1, round(size.height() * scale))
-        color = _resolve_color(self._role, mode)
+        color = _resolve_color(self._role, mode, state)
         svg_bytes = QByteArray(self._template.format(color=color).encode("utf-8"))
         renderer = renderer_cls(svg_bytes)
         if not renderer.isValid():
@@ -163,15 +167,15 @@ class _SvgIconEngine(QIconEngine):
         return pm
 
     def pixmap(self, size: QSize, mode: QIcon.Mode, state: QIcon.State) -> QPixmap:
-        return self._render(size, mode, 1.0)
+        return self._render(size, mode, 1.0, state)
 
     def scaledPixmap(self, size: QSize, mode: QIcon.Mode, state: QIcon.State, scale: float) -> QPixmap:  # noqa: N802
-        return self._render(size, mode, scale)
+        return self._render(size, mode, scale, state)
 
     def paint(self, painter: QPainter, rect: QRect, mode: QIcon.Mode, state: QIcon.State) -> None:
         device = painter.device()
         dpr = device.devicePixelRatioF() if device is not None else 1.0
-        pm = self._render(rect.size(), mode, dpr)
+        pm = self._render(rect.size(), mode, dpr, state)
         if not pm.isNull():
             painter.drawPixmap(rect, pm)
 

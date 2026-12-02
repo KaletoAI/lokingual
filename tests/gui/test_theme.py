@@ -256,3 +256,86 @@ def test_size_sensitive_layouts_hold_with_theme_applied(qtbot, qapp, providers, 
     bar = win.findChild(QToolBar, "main_toolbar")
     qtbot.waitUntil(lambda: bar.widgetForAction(win.settings_action).isVisible())
 
+
+@pytest.mark.parametrize("mode, tokens", [("light", LIGHT), ("dark", DARK)])
+def test_checkbox_and_radio_indicator_contrast_and_checked_checkmark(qtbot, qapp, mode, tokens):
+    from PySide6.QtWidgets import QCheckBox, QRadioButton
+    from lokingual.gui.theme import indicator_border
+
+    apply_theme(qapp, mode)
+    border_hex = indicator_border(tokens)
+    for bg in (tokens.window, tokens.surface, tokens.surface_alt):
+        ratio = contrast_ratio(border_hex, bg)
+        assert ratio >= 3.0, f"{mode} indicator border {border_hex} vs {bg}: {ratio:.2f} < 3.0"
+
+    # Render unchecked and checked QCheckBox and QRadioButton and verify pixel colours
+    cb = QCheckBox("Active mods only")
+    rb = QRadioButton("Option")
+    for w in (cb, rb):
+        qtbot.addWidget(w)
+        w.resize(180, 28)
+        w.show()
+
+    unchecked_img = cb.grab().toImage()
+    target_border = QColor(border_hex)
+    has_border_pixel = any(
+        abs(unchecked_img.pixelColor(x, y).red() - target_border.red()) <= 8
+        and abs(unchecked_img.pixelColor(x, y).green() - target_border.green()) <= 8
+        and abs(unchecked_img.pixelColor(x, y).blue() - target_border.blue()) <= 8
+        for y in range(unchecked_img.height())
+        for x in range(24)
+    )
+    assert has_border_pixel, f"{mode} unchecked indicator border pixel not rendered"
+
+    cb.setChecked(True)
+    rb.setChecked(True)
+    checked_img = cb.grab().toImage()
+    accent_c = QColor(tokens.accent)
+    has_accent = False
+    has_white_mark = False
+    for y in range(checked_img.height()):
+        for x in range(24):
+            c = checked_img.pixelColor(x, y)
+            if (
+                abs(c.red() - accent_c.red()) <= 10
+                and abs(c.green() - accent_c.green()) <= 10
+                and abs(c.blue() - accent_c.blue()) <= 10
+            ):
+                has_accent = True
+            if c.red() >= 235 and c.green() >= 235 and c.blue() >= 235:
+                has_white_mark = True
+    assert has_accent, f"{mode} checked checkbox missing accent fill"
+    assert has_white_mark, f"{mode} checked checkbox missing white check mark"
+
+    rb_img = rb.grab().toImage()
+    assert any(
+        rb_img.pixelColor(x, y).red() >= 235
+        and rb_img.pixelColor(x, y).green() >= 235
+        and rb_img.pixelColor(x, y).blue() >= 235
+        for y in range(rb_img.height())
+        for x in range(24)
+    ), f"{mode} checked radio missing white centre dot"
+
+
+@pytest.mark.parametrize("mode, tokens", [("light", LIGHT), ("dark", DARK)])
+def test_nav_rail_qss_styles_for_light_and_dark(qtbot, qapp, providers, mode, tokens):  # noqa: F811
+    from tests.gui.test_reasoning_batches_gui import make_window
+
+    apply_theme(qapp, mode)
+    win = make_window(qtbot, providers.cfg)
+    win.show()
+    qtbot.waitExposed(win)
+
+    qss = qapp.styleSheet()
+    assert "QFrame#nav_rail" in qss
+    assert tokens.surface_alt in qss
+    rail_img = win.nav_rail.grab().toImage()
+    surf_alt = QColor(tokens.surface_alt)
+    # Sample bottom-middle stretch area of the rail where background is pure surface_alt
+    sample = rail_img.pixelColor(win.nav_rail.width() // 2, win.nav_rail.height() // 2)
+    assert (
+        abs(sample.red() - surf_alt.red()) <= 5
+        and abs(sample.green() - surf_alt.green()) <= 5
+        and abs(sample.blue() - surf_alt.blue()) <= 5
+    )
+

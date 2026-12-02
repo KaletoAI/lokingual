@@ -17,7 +17,7 @@ from ..core.config import short_model
 from ..core.masking import placeholders, placeholders_ok
 from ..core.memory import DONE, LEGACY, REUSE, STATUSES
 from ..core.units import text_hash
-from ..core.workspace import Workspace, WorkspaceError, _suggestion
+from ..core.workspace import Workspace, WorkspaceError
 from .icons import icon
 from .theme import set_role, status_colors
 from .util import NO_MODEL, FitScrollBody, model_label
@@ -67,29 +67,37 @@ class ReviewModel(QAbstractTableModel):
     def __init__(self, rows: list[dict], parent=None):
         super().__init__(parent)
         self._rows: list[dict] = []
-        self._haystack: list[str] = []
+        self._haystack: list[str] | None = None
         self.set_rows(rows)
 
     # ---------------------------------------------------------------- data
     def set_rows(self, rows: list[dict]) -> None:
         self.beginResetModel()
         self._rows = rows
-        self._haystack = [self._hay(r) for r in rows]
+        self._haystack = None
         self.endResetModel()
 
     @staticmethod
     def _hay(row: dict) -> str:
         return (row["source"] + "\n" + (row.get("translation") or "")).lower()
 
+    def _ensure_haystack(self) -> list[str]:
+        hay = self._haystack
+        if hay is None:
+            hay = [self._hay(r) for r in self._rows]
+            self._haystack = hay
+        return hay
+
     def row_dict(self, row: int) -> dict:
         return self._rows[row]
 
     def haystack(self, row: int) -> str:
-        return self._haystack[row]
+        return self._ensure_haystack()[row]
 
     def update_row(self, row: int, **changes: Any) -> None:
         self._rows[row].update(changes)
-        self._haystack[row] = self._hay(self._rows[row])
+        if self._haystack is not None:
+            self._haystack[row] = self._hay(self._rows[row])
         self.dataChanged.emit(self.index(row, 0), self.index(row, len(COLUMNS) - 1))
 
     def packages(self) -> list[str]:
@@ -192,24 +200,10 @@ def attempt_info(r: dict) -> str:
     return f"{text} ({r.get('status')})"
 
 
-def row_fields(e: dict, source: str = "", row: dict | None = None) -> dict:
+def row_fields(e: dict | None, source: str = "", row: dict | None = None) -> dict:
     """Row values (as in Workspace.strings) of a memory entry for ``source``. ``row``: the current
     row, whose similar-string suggestion (computed by the workspace) is kept."""
-    status = e.get("status", "open")
-    done = status in DONE
-    fields = {"translation": e.get("dst", ""), "status": status,
-            "model": e.get("model", "") if done else "", "provider": e.get("provider", "") if done else "",
-            "attempt_model": "" if done else (e.get("attempt_model") or e.get("model", "")),
-            "attempt_provider": "" if done else (e.get("attempt_provider") or e.get("provider", "")),
-            "backfilled": bool(e.get("backfilled")),
-            "previous": dict(e.get("previous") or {}), "suggestion": e.get("suggestion", ""),
-            "last_output": e.get("last_output", ""), "refused_by": list(e.get("refused_by", [])),
-            "revalidated": bool(e.get("revalidated")), "reused_from": e.get("reused_from", "")}
-    if not done:
-        fields["similar"] = (row or {}).get("similar", "")
-        fields["similar_source"] = (row or {}).get("similar_source", "")
-    fields["suggestion_source"], fields["suggestion_text"] = _suggestion({**fields, "source": source})
-    return fields
+    return Workspace.entry_fields(source, e, row)
 
 
 def rule_lines(values: list[tuple[str, str | None]], limit: int) -> list[str]:
@@ -249,8 +243,13 @@ class ReviewFilter(QSortFilterProxyModel):
         self.endFilterChange()
 
     def set_text(self, text: str) -> None:
+        needle = text.strip().lower()
+        if needle:
+            model = self.sourceModel()
+            if isinstance(model, ReviewModel):
+                model._ensure_haystack()
         self.beginFilterChange()
-        self._text = text.strip().lower()
+        self._text = needle
         self.endFilterChange()
 
     def set_package(self, package: str, *, literal: bool = False) -> None:
@@ -261,7 +260,10 @@ class ReviewFilter(QSortFilterProxyModel):
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex | QPersistentModelIndex) -> bool:
         model: ReviewModel = self.sourceModel()  # type: ignore[assignment]
         if self._status == ALL and not self._package and self._model is None:     # search only (fast path)
-            return not self._text or self._text in model._haystack[source_row]
+            if not self._text:
+                return True
+            hay = model._haystack
+            return self._text in (hay[source_row] if hay is not None else model.haystack(source_row))
         r = model.row_dict(source_row)
         if self._status == ATTENTION:
             if r["status"] not in ATTENTION_STATUSES:
@@ -281,21 +283,33 @@ class ReviewWindow(QWidget):
     changed = Signal()
     retranslate_requested = Signal(list)           # source texts to re-translate (opens the Translate dialog)
 
-    def __init__(self, workspace: Workspace, packages: list[str] | None, parent=None):
-        super().__init__(parent, Qt.WindowType.Window)
+    def __init__(
+        self,
+        workspace: Workspace,
+        packages: list[str] | None,
+        parent: QWidget | None = None,
+        embedded: bool = False,
+    ):
+        super().__init__(parent, Qt.WindowType.Widget if embedded else Qt.WindowType.Window)
+        self.embedded = embedded
         self.ws, self.packages = workspace, packages
         self.setWindowTitle(f"Review translations – {workspace.plugin.name}")
-        self.resize(1100, 750)
+        if not embedded:
+            self.resize(1100, 750)
         # similar translated strings are looked up per shown row (all 100k at once take long)
-        self.model = ReviewModel(workspace.strings(packages, similar=False), self)
+        rows = workspace.strings(packages, similar=False)
+        self.model = ReviewModel(rows, self)
         self._similar_lookup = None                # Workspace.similar_snapshot, made on first use
         self._similar_job: Job | None = None       # builds a large reuse index off the GUI thread
         self._similar_checked: set[int] = set()    # source rows looked up already
         # source rows built without memory entry (as no entry); _sync_rows_from_memory skips them
         # while they still have none
         entries = workspace.memory.entries
-        self._no_entry = {i for i in range(self.model.rowCount())
-                          if not entries.get(text_hash(self.model.row_dict(i)["source"]))}
+        self._no_entry = {
+            i for i, r in enumerate(rows)
+            if not entries.get(r.get("hash") or text_hash(r["source"]))
+        }
+        self._last_row_change: tuple[str, str, str, list[str]] | None = None
         self.proxy = ReviewFilter(self)
         self.proxy.setSourceModel(self.model)
         self._current: int | None = None          # source row shown in the editor
@@ -791,13 +805,7 @@ class ReviewWindow(QWidget):
     def active_jobs(self) -> list[Job]:
         return [self._similar_job] if self._similar_job is not None and self._similar_job.is_running() else []
 
-    def closeEvent(self, event) -> None:
-        if self._closing:
-            event.ignore()
-            return
-        if not self._resolve_unsaved():
-            event.ignore()
-            return
+    def stop_jobs(self) -> None:
         if self._similar_job is not None and not self._similar_job.wait(100):
             self._closing = True
             try:
@@ -806,6 +814,15 @@ class ReviewWindow(QWidget):
                     QApplication.processEvents()
             finally:
                 self._closing = False
+
+    def closeEvent(self, event) -> None:
+        if self._closing:
+            event.ignore()
+            return
+        if not self._resolve_unsaved():
+            event.ignore()
+            return
+        self.stop_jobs()
         super().closeEvent(event)
 
     def _show_row(self, source_row: int | None) -> None:
@@ -845,7 +862,7 @@ class ReviewWindow(QWidget):
         m = self._similar_lookup(r["source"])
         if m is not None:                          # not shown in the table: no dataChanged needed
             r["similar"], r["similar_source"] = m.translation, m.source
-            r["suggestion_source"], r["suggestion_text"] = _suggestion(r)
+            r["suggestion_source"], r["suggestion_text"] = Workspace.suggestion_for(r)
 
     def _start_similar_job(self) -> None:
         """Build the reuse index (seconds for 100k translated strings) in a worker."""
@@ -899,7 +916,7 @@ class ReviewWindow(QWidget):
         if not r:
             return "", ""
         if "suggestion_source" not in r:                    # rows built elsewhere: compute like the workspace
-            return _suggestion({"previous": {}, "suggestion": "", "last_output": "", **r})
+            return Workspace.suggestion_for(r)
         return r.get("suggestion_source") or "", r.get("suggestion_text") or ""
 
     def _update_suggestion_button(self, r: dict) -> None:
@@ -949,8 +966,8 @@ class ReviewWindow(QWidget):
         if text:
             self.translation_edit.setPlainText(text)
 
-    def _snapshot_entry(self, source: str) -> tuple[str, dict | None, bool, float | None]:
-        h = text_hash(source)
+    def _snapshot_entry(self, source: str, row_hash: str = "") -> tuple[str, dict | None, bool, float | None]:
+        h = row_hash or text_hash(source)
         entry = self.ws.memory.entries.get(h)
         overwrote = getattr(self.ws.memory, "_overwrote", {})
         return h, copy.deepcopy(entry) if entry is not None else None, h in overwrote, overwrote.get(h)
@@ -977,21 +994,30 @@ class ReviewWindow(QWidget):
         if not text.strip():
             QMessageBox.warning(self, "Empty translation", "The translation is empty – nothing saved.")
             return False
-        if not placeholders_ok(r["source"], text) and not self._confirm_placeholders(r["source"], text):
+        source = r["source"]
+        if not placeholders_ok(source, text) and not self._confirm_placeholders(source, text):
             return False
         nxt = self._next_source()
-        snap = self._snapshot_entry(r["source"])
-        self.ws.memory.review(r["source"], text)
+        old_status = self.ws.memory.status(source)
+        packages = list(r.get("packages") or ())
+        snap = self._snapshot_entry(source, r.get("hash") or "")
+        self.ws.memory.review(source, text)
         try:
-            self.ws.memory.save()                  # merges changes other processes saved meanwhile
+            merged = bool(self.ws.memory.save())   # merges changes other processes saved meanwhile
         except (OSError, ValueError) as e:
             self._restore_entry(snap)
             QMessageBox.critical(
                 self, "Could not save",
                 f"The translation memory could not be saved: {e}\n\nYour change is kept in this window; try again.")
             return False
-        self._refresh_current(nxt)
-        self._sync_rows_from_memory()
+        new_status = self.ws.memory.status(source)
+        self._last_row_change = None if merged else (source, old_status, new_status, packages)
+        try:
+            self._refresh_current(nxt)
+        finally:
+            self._last_row_change = None
+        if merged:
+            self._sync_rows_from_memory()
         return True
 
     def _confirm_placeholders(self, source: str, text: str) -> bool:
@@ -1022,22 +1048,31 @@ class ReviewWindow(QWidget):
         r = self.current_row()
         if r is None:
             return False
+        source = r["source"]
         # live status: a save may have merged another process's review into memory
-        if self.ws.memory.status(r["source"]) == "reviewed" and not self._confirm_reset():
+        old_status = self.ws.memory.status(source)
+        if old_status == "reviewed" and not self._confirm_reset():
             return False
         nxt = self._next_source()
-        snap = self._snapshot_entry(r["source"])
-        self.ws.memory.reset(r["source"])
+        packages = list(r.get("packages") or ())
+        snap = self._snapshot_entry(source, r.get("hash") or "")
+        self.ws.memory.reset(source)
         try:
-            self.ws.memory.save()
+            merged = bool(self.ws.memory.save())
         except (OSError, ValueError) as e:
             self._restore_entry(snap)
             QMessageBox.critical(
                 self, "Could not save",
                 f"The translation memory could not be saved: {e}\n\nYour change is kept in this window; try again.")
             return False
-        self._refresh_current(nxt)
-        self._sync_rows_from_memory()
+        new_status = self.ws.memory.status(source)
+        self._last_row_change = None if merged else (source, old_status, new_status, packages)
+        try:
+            self._refresh_current(nxt)
+        finally:
+            self._last_row_change = None
+        if merged:
+            self._sync_rows_from_memory()
         return True
 
     def _sync_rows_from_memory(self) -> None:
@@ -1051,7 +1086,7 @@ class ReviewWindow(QWidget):
                 if i == current:
                     continue
                 row = self.model.row_dict(i)
-                h = text_hash(row["source"])
+                h = row.get("hash") or text_hash(row["source"])
                 e = entries.get(h)
                 if not e:
                     if i in no_entry:              # no entry then and now: nothing can have changed
@@ -1071,12 +1106,21 @@ class ReviewWindow(QWidget):
     def reload_from_memory(self) -> None:
         """After a translation run: show the new memory state in all rows (unsaved edits stay)."""
         self._rule_cache.clear()                   # translations of rule words may have changed
+        if self._similar_job is None or not self._similar_job.is_running():
+            self._similar_lookup = None
+            self._similar_checked.clear()
         self._sync_rows_from_memory()
         if self._current is not None and not self.is_dirty():
-            e = self.ws.memory.get(self.model.row_dict(self._current)["source"]) or {}
+            cur = self.model.row_dict(self._current)
+            h = cur.get("hash") or text_hash(cur["source"])
+            entry = self.ws.memory.entries.get(h)
+            if entry:
+                self._no_entry.discard(self._current)
+            else:
+                self._no_entry.add(self._current)
+            e = entry or {}
             self._syncing = True
             try:
-                cur = self.model.row_dict(self._current)
                 self.model.update_row(self._current, **row_fields(e, cur["source"], cur))
             finally:
                 self._syncing = False
@@ -1133,12 +1177,19 @@ class ReviewWindow(QWidget):
         if row is None:
             return
         old_proxy_row = self._proxy_of(row)
-        source = self.model.row_dict(row)["source"]
+        cur_row = self.model.row_dict(row)
+        source = cur_row["source"]
+        h = cur_row.get("hash") or text_hash(source)
         self._rule_cache.clear()                   # the saved text may be a value of a rule word
-        e = self.ws.memory.get(source) or {}
+        entry = self.ws.memory.entries.get(h)
+        if entry:
+            self._no_entry.discard(row)
+        else:
+            self._no_entry.add(row)
+        e = entry or {}
         self._syncing = True                       # the row may leave the filter; keep the editor on it
         try:
-            self.model.update_row(row, **row_fields(e, source, self.model.row_dict(row)))
+            self.model.update_row(row, **row_fields(e, source, cur_row))
         finally:
             self._syncing = False
         proxy_row = self._proxy_of(row)

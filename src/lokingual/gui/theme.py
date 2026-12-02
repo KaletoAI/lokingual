@@ -1,10 +1,11 @@
 """Central GUI theme: light and dark tokens, Fusion palette/QSS, roles and status colours."""
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Literal
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QDir, Qt
 from PySide6.QtGui import QColor, QGuiApplication, QPalette
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -168,7 +169,30 @@ def _build_palette(t: Tokens) -> QPalette:
     return pal
 
 
+_GUI_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _blend(bg: str, fg: str, alpha: float) -> str:
+    b, f = QColor(bg), QColor(fg)
+    return QColor(
+        round(b.red() * (1.0 - alpha) + f.red() * alpha),
+        round(b.green() * (1.0 - alpha) + f.green() * alpha),
+        round(b.blue() * (1.0 - alpha) + f.blue() * alpha),
+    ).name()
+
+
+def indicator_border(tokens: Tokens | None = None) -> str:
+    """Border colour of unchecked QCheckBox/QRadioButton indicators (>= 3:1 against window/surface)."""
+    return (tokens or _tokens).muted
+
+
 def _build_qss(t: Tokens) -> str:
+    if _GUI_DIR not in QDir.searchPaths("lokingual_gui"):
+        QDir.addSearchPath("lokingual_gui", _GUI_DIR)
+    ind_border = indicator_border(t)
+    nav_hover_bg = _blend(t.surface_alt, t.accent, 0.08 if t is LIGHT else 0.10)
+    nav_checked_bg = _blend(t.surface_alt, t.accent, 0.14 if t is LIGHT else 0.18)
+    nav_checked_hover_bg = _blend(t.surface_alt, t.accent, 0.20 if t is LIGHT else 0.25)
     return f"""
 QGroupBox {{
     border: 1px solid {t.border};
@@ -200,6 +224,90 @@ QLineEdit:focus, QPlainTextEdit:focus, QSpinBox:focus, QComboBox:focus {{
 }}
 QLineEdit:disabled, QPlainTextEdit:disabled, QSpinBox:disabled, QComboBox:disabled {{
     background-color: {t.surface_alt};
+    color: {t.muted};
+}}
+QCheckBox, QRadioButton {{
+    color: {t.text};
+    spacing: 6px;
+}}
+QCheckBox:disabled, QRadioButton:disabled {{
+    color: {t.muted};
+}}
+QCheckBox::indicator, QRadioButton::indicator {{
+    width: 14px;
+    height: 14px;
+    background-color: {t.surface};
+    border: 1px solid {ind_border};
+}}
+QCheckBox::indicator {{
+    border-radius: 3px;
+}}
+QRadioButton::indicator {{
+    border-radius: 8px;
+}}
+QCheckBox::indicator:unchecked:hover, QRadioButton::indicator:unchecked:hover {{
+    border-color: {t.accent};
+}}
+QCheckBox::indicator:checked {{
+    background-color: {t.accent};
+    border: 1px solid {t.accent};
+    image: url(lokingual_gui:check.svg);
+}}
+QCheckBox::indicator:checked:hover {{
+    background-color: {t.accent_hover};
+    border-color: {t.accent_hover};
+}}
+QRadioButton::indicator:checked {{
+    border: 1px solid {t.accent};
+    background-color: qradialgradient(
+        cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5,
+        stop:0 {t.accent_fg}, stop:0.4 {t.accent_fg},
+        stop:0.48 {t.accent}, stop:1 {t.accent}
+    );
+}}
+QRadioButton::indicator:checked:hover {{
+    border-color: {t.accent_hover};
+    background-color: qradialgradient(
+        cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5,
+        stop:0 {t.accent_fg}, stop:0.4 {t.accent_fg},
+        stop:0.48 {t.accent_hover}, stop:1 {t.accent_hover}
+    );
+}}
+QCheckBox::indicator:disabled, QRadioButton::indicator:disabled {{
+    background-color: {t.surface_alt};
+    border-color: {t.border};
+}}
+QCheckBox::indicator:checked:disabled {{
+    background-color: {t.muted};
+    border-color: {t.muted};
+    image: url(lokingual_gui:check.svg);
+}}
+QFrame#nav_rail {{
+    background-color: {t.surface_alt};
+    border: none;
+    border-right: 1px solid {t.border};
+}}
+QFrame#nav_rail QToolButton {{
+    background-color: transparent;
+    color: {t.text};
+    border: 1px solid transparent;
+    border-radius: {RADIUS}px;
+    padding: 6px {SPACE_SM}px;
+    text-align: left;
+}}
+QFrame#nav_rail QToolButton:hover {{
+    background-color: {nav_hover_bg};
+}}
+QFrame#nav_rail QToolButton:checked {{
+    background-color: {nav_checked_bg};
+    color: {t.accent};
+    font-weight: bold;
+}}
+QFrame#nav_rail QToolButton:checked:hover {{
+    background-color: {nav_checked_hover_bg};
+}}
+QFrame#nav_rail QToolButton:disabled {{
+    background-color: transparent;
     color: {t.muted};
 }}
 QPushButton {{
