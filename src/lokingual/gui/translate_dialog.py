@@ -18,9 +18,11 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFormLayout, QFram
 from ..core import secrets
 from ..core.memory import FAILED, LEGACY, OPEN, REFUSED, REVIEWED, STALE, TODO, TRANSLATED, Selection
 from ..core.workspace import ProviderInfo, Workspace, WorkspaceError
+from .icons import icon
 from .settings_dialog import BATCH_HINT, BATCH_MAX, BATCH_MIN
 from .theme import set_role
 from .util import NO_MODEL, OUTPUT_FACTOR, ElidedCombo, FitScrollBody, approx_cost, model_label, plural, provider_label
+from .widgets import BannerLabel
 from .workers import Job
 
 NO_PROVIDER_TEXT = "No LLM provider configured – open Settings to add one."
@@ -97,10 +99,9 @@ class TranslateDialog(QDialog):
         body = FitScrollBody()
         lay = QVBoxLayout(body)
         lay.setContentsMargins(0, 0, 0, 0)
-        self.notice = QLabel()
+        self.notice = BannerLabel(role="banner-error")
         self.notice.setWordWrap(True)
         self.notice.setTextFormat(Qt.TextFormat.PlainText)
-        set_role(self.notice, "banner-error")
         self.notice.hide()
         lay.addWidget(self.notice)
         lay.addWidget(self._provider_box())
@@ -290,9 +291,8 @@ class TranslateDialog(QDialog):
         self.counters.setWordWrap(True)
         self.counters.setTextFormat(Qt.TextFormat.PlainText)
         lay.addWidget(self.counters)
-        self.reasoning_warning = QLabel(REASONING_WARNING)
+        self.reasoning_warning = BannerLabel(REASONING_WARNING, role="banner-warning")
         self.reasoning_warning.setWordWrap(True)
-        set_role(self.reasoning_warning, "banner-warning")
         self.reasoning_warning.hide()
         lay.addWidget(self.reasoning_warning)
         self._show_counters(Progress(0, 0, 0, 0, 0, 0, 0, ""))
@@ -328,9 +328,9 @@ class TranslateDialog(QDialog):
     def _button_row(self) -> QHBoxLayout:
         row = QHBoxLayout()
         row.addStretch(1)
-        self.start_btn = QPushButton("Start", clicked=self.start)
+        self.start_btn = QPushButton(icon("translate", "primary"), "Start", clicked=self.start)
         set_role(self.start_btn, "primary")
-        self.stop_btn = QPushButton("Stop", clicked=self.stop)
+        self.stop_btn = QPushButton(icon("stop"), "Stop", clicked=self.stop)
         self.close_btn = QPushButton("Close", clicked=self.close)
         for b in (self.start_btn, self.stop_btn, self.close_btn):
             row.addWidget(b)

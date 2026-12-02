@@ -18,12 +18,11 @@ import copy
 import ipaddress
 import json
 import math
-import os
 from decimal import Decimal
 from urllib.parse import urlsplit
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QBrush, QColor, QKeyEvent
+from PySide6.QtGui import QBrush, QColor, QIcon, QKeyEvent
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
     QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
@@ -37,6 +36,7 @@ from ..core.config import Config, clean_context, clean_price, duplicate_name, is
 from ..plugins import load_plugins
 from ..core.llm import ModelInfo, OpenAICompatible
 from ..core.workspace import LANG_NAMES
+from .icons import icon
 from .model_picker import INFO_ROLE, InfoDelegate, SearchableCombo, chat_models, fetch_models, info_price
 from .theme import apply_theme, current_mode, current_tokens, is_applied, set_role
 from .util import approx_cost, format_price, short_price
@@ -971,6 +971,7 @@ class ProvidersTab(QWidget):
         job.finished.connect(self._on_probe_finished)
         self._probe_job = job
         self.test_reasoning_btn.setText("Stop test")
+        self.test_reasoning_btn.setIcon(icon("stop"))
         self._update_reasoning()
         self.setCursor(Qt.CursorShape.BusyCursor)
         job.start()
@@ -1015,6 +1016,7 @@ class ProvidersTab(QWidget):
             job.deleteLater()
         self.unsetCursor()
         self.test_reasoning_btn.setText("Test reasoning…")
+        self.test_reasoning_btn.setIcon(QIcon())
         self._update_reasoning()
 
     # ------------------------------------------------------------ actions
@@ -1112,7 +1114,7 @@ class ProvidersTab(QWidget):
 
     def _offer_key_move(self, old: str, new: str) -> None:
         """After a rename: offer to move the API key stored under the old name."""
-        if os.environ.get(keystore._env_name(old)):  # key comes from the environment, not the keyring
+        if keystore.has_env_key(old):               # key comes from the environment, not the keyring
             return
         key = keystore.get_key(old)
         if not key:
@@ -1439,6 +1441,11 @@ def _migrate_draft(draft: dict) -> dict[str, str]:
             try:
                 has_key = bool(keystore.get_key(name))
             except Exception:
+                has_key = False
+                keyring_failed = True
+            else:
+                keyring_failed = not has_key and bool(keystore.last_error)
+            if keyring_failed:
                 lst = draft.get("keys_to_reenter")
                 if not isinstance(lst, list):
                     lst = []
@@ -1478,6 +1485,8 @@ class SettingsDialog(QDialog):
         ok_btn = self.buttons.button(QDialogButtonBox.StandardButton.Ok)
         ok_btn.setToolTip("Save the settings (Ctrl+Enter)")
         set_role(ok_btn, "primary")
+        cancel_btn = self.buttons.button(QDialogButtonBox.StandardButton.Cancel)
+        cancel_btn.setIcon(icon("cancel"))
         lay = QVBoxLayout(self)
         lay.addWidget(self.tabs)
         lay.addWidget(self.buttons)

@@ -6,9 +6,9 @@ import html
 import re
 from typing import Any
 
-from PySide6.QtCore import (QAbstractTableModel, QEvent, QItemSelectionModel, QModelIndex, QObject, QSize,
+from PySide6.QtCore import (QAbstractTableModel, QEvent, QItemSelectionModel, QModelIndex, QObject,
                             QPersistentModelIndex, QSortFilterProxyModel, Qt, QTimer, Signal)
-from PySide6.QtGui import QBrush, QHelpEvent, QKeyEvent, QKeySequence, QShortcut
+from PySide6.QtGui import QAction, QBrush, QHelpEvent, QKeyEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFormLayout, QHBoxLayout, QHeaderView,
                                QFrame, QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea,
                                QSplitter, QTableView, QToolTip, QVBoxLayout, QWidget)
@@ -18,8 +18,10 @@ from ..core.masking import placeholders, placeholders_ok
 from ..core.memory import DONE, LEGACY, REUSE, STATUSES
 from ..core.units import text_hash
 from ..core.workspace import Workspace, WorkspaceError, _suggestion
+from .icons import icon
 from .theme import set_role, status_colors
 from .util import NO_MODEL, FitScrollBody, model_label
+from .widgets import CompactEdit
 from .workers import Job
 
 COLUMNS = ("Status", "Source", "Translation", "Model", "Packages")
@@ -56,24 +58,6 @@ def row_model(r: dict) -> str:
 
 
 SYNC_INDEX_MAX = 20_000       # build a reuse index for up to this many translated strings on the GUI thread (~0.4 s)
-
-class CompactEdit(QPlainTextEdit):
-    """A text editor that asks for about ``lines`` lines (QPlainTextEdit's default hint is ~12 lines);
-    it still grows with the available space."""
-
-    def __init__(self, lines: int, parent=None):
-        super().__init__(parent)
-        self._lines = lines
-
-    def _height(self, lines: int) -> int:
-        margins = self.contentsMargins().top() + self.contentsMargins().bottom()
-        return self.fontMetrics().lineSpacing() * lines + 2 * int(self.document().documentMargin()) + margins
-
-    def sizeHint(self) -> QSize:
-        return QSize(super().sizeHint().width(), self._height(self._lines))
-
-    def minimumSizeHint(self) -> QSize:
-        return QSize(super().minimumSizeHint().width(), self._height(2))
 
 
 class ReviewModel(QAbstractTableModel):
@@ -358,8 +342,50 @@ class ReviewWindow(QWidget):
         self.splitter = splitter
         layout.addWidget(splitter, 1)
         layout.addLayout(self._build_buttons(self))     # outside the scrolling editor: always visible
+        self._build_shortcuts()
+
+    def _build_shortcuts(self) -> None:
         for seq in ("Ctrl+Return", "Ctrl+Enter"):
-            QShortcut(QKeySequence(seq), self, self.save_and_next)
+            QShortcut(QKeySequence(seq), self, self._save_and_next_if_enabled)
+        self.focus_search_action = self._shortcut_action("Focus search", "Ctrl+F", self.focus_search)
+        self.save_action = self._shortcut_action("Save as reviewed", "Ctrl+S", self._save_if_enabled)
+        self.next_action = self._shortcut_action("Next row", "Alt+Down", self._next_if_enabled)
+        self.prev_action = self._shortcut_action("Previous row", "Alt+Up", self._prev_if_enabled)
+        self.use_suggestion_action = self._shortcut_action(
+            "Use suggestion", "Ctrl+U", self._use_suggestion_if_enabled
+        )
+
+    def _shortcut_action(self, text: str, shortcut: str, slot) -> QAction:
+        action = QAction(text, self)
+        action.setShortcut(QKeySequence(shortcut))
+        action.triggered.connect(lambda _checked=False: slot())
+        self.addAction(action)
+        return action
+
+    def focus_search(self) -> None:
+        if self.search_edit.isEnabled():
+            self.search_edit.setFocus()
+            self.search_edit.selectAll()
+
+    def _save_if_enabled(self) -> None:
+        if self.save_btn.isEnabled():
+            self.save_current()
+
+    def _save_and_next_if_enabled(self) -> None:
+        if self.save_btn.isEnabled():
+            self.save_and_next()
+
+    def _use_suggestion_if_enabled(self) -> None:
+        if self.use_suggestion_btn.isEnabled():
+            self.use_suggestion()
+
+    def _next_if_enabled(self) -> None:
+        if self.next_btn.isEnabled():
+            self.next_row()
+
+    def _prev_if_enabled(self) -> None:
+        if self.next_btn.isEnabled():
+            self.prev_row()
 
     def _build_filters(self) -> QVBoxLayout:
         """Search (+ count) on top, the Status/Model/Package filters below – fits narrow windows."""
@@ -375,6 +401,8 @@ class ReviewWindow(QWidget):
             lambda _i: self._on_filter_status(self.status_combo.currentData() or ALL))
         self.search_edit = QLineEdit(self)
         self.search_edit.setPlaceholderText("Search source and translation…")
+        self.search_edit.setToolTip("Search source and translation (Ctrl+F)")
+        self.search_edit.addAction(icon("search", "muted"), QLineEdit.ActionPosition.LeadingPosition)
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.setMinimumWidth(160)
         self.search_edit.textChanged.connect(self._on_filter_text)
@@ -476,11 +504,46 @@ class ReviewWindow(QWidget):
                         QToolTip.hideText()
                     return True
         if (obj is self.translation_edit and event.type() == QEvent.Type.KeyPress
-                and isinstance(event, QKeyEvent) and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
-                and event.modifiers() & Qt.KeyboardModifier.ControlModifier):
-            self.save_and_next()
+                and isinstance(event, QKeyEvent) and self._handle_key_shortcut(event)):
             return True
         return super().eventFilter(obj, event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:         # noqa: N802 (Qt name)
+        if self._handle_key_shortcut(event):
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def _handle_key_shortcut(self, event: QKeyEvent) -> bool:
+        """Fallback for window shortcuts when the window is not active (e.g. headless tests)."""
+        mods = event.modifiers() & (
+            Qt.KeyboardModifier.ControlModifier
+            | Qt.KeyboardModifier.AltModifier
+            | Qt.KeyboardModifier.ShiftModifier
+            | Qt.KeyboardModifier.MetaModifier
+        )
+        key = event.key()
+        if mods == Qt.KeyboardModifier.ControlModifier:
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                self._save_and_next_if_enabled()
+                return True
+            if key == Qt.Key.Key_S:
+                self._save_if_enabled()
+                return True
+            if key == Qt.Key.Key_F:
+                self.focus_search()
+                return True
+            if key == Qt.Key.Key_U:
+                self._use_suggestion_if_enabled()
+                return True
+        elif mods == Qt.KeyboardModifier.AltModifier:
+            if key == Qt.Key.Key_Down:
+                self._next_if_enabled()
+                return True
+            if key == Qt.Key.Key_Up:
+                self._prev_if_enabled()
+                return True
+        return False
 
     # ---------------------------------------------------------- rule words
     def rule_values(self, source: str | None = None) -> dict[str, list[tuple[str, str | None]]]:
@@ -535,11 +598,12 @@ class ReviewWindow(QWidget):
         self.use_suggestion_btn.clicked.connect(self.use_suggestion)
         self.reset_btn = QPushButton("Reset to open", parent)
         self.reset_btn.clicked.connect(self.reset_current)
-        self.save_btn = QPushButton("Save as reviewed", parent)
+        self.save_btn = QPushButton(icon("success", "primary"), "Save as reviewed", parent)
         set_role(self.save_btn, "primary")
-        self.save_btn.setToolTip("Ctrl+Enter: save as reviewed and go to the next row")
+        self.save_btn.setToolTip("Save as reviewed (Ctrl+S) · Ctrl+Enter: save as reviewed and go to the next row")
         self.save_btn.clicked.connect(self.save_current)
         self.next_btn = QPushButton("Next", parent)
+        self.next_btn.setToolTip("Next row (Alt+Down; previous row: Alt+Up)")
         self.next_btn.clicked.connect(self.next_row)
         self.retranslate_btn = QPushButton("Re-translate selected…", parent)
         self.retranslate_btn.setToolTip("Open the Translate dialog for the selected rows (choose a provider there)")
@@ -754,7 +818,8 @@ class ReviewWindow(QWidget):
         self.translation_edit.setPlainText((r.get("translation") or "") if r else "")
         self._baseline = self.translation_edit.toPlainText()
         self._show_info(r)
-        for b in (self.save_btn, self.reset_btn, self.next_btn, self.translation_edit, self.retranslate_btn):
+        for b in (self.save_btn, self.reset_btn, self.next_btn, self.translation_edit, self.retranslate_btn,
+                  self.save_action, self.next_action, self.prev_action):
             b.setEnabled(r is not None)
 
     def _fill_similar(self, source_row: int | None) -> None:
@@ -841,8 +906,13 @@ class ReviewWindow(QWidget):
         kind, text = self.suggestion(r) if r else ("", "")
         label, what = SUGGESTION_BUTTONS.get(kind, ("Use suggestion", ""))
         self.use_suggestion_btn.setText(label)
-        self.use_suggestion_btn.setEnabled(bool(text))
-        self.use_suggestion_btn.setToolTip(f"{what}:\n{text}" if text else "No suggestion for this string")
+        enabled = bool(text)
+        self.use_suggestion_btn.setEnabled(enabled)
+        if hasattr(self, "use_suggestion_action"):
+            self.use_suggestion_action.setEnabled(enabled)
+        self.use_suggestion_btn.setToolTip(
+            f"{what} (Ctrl+U):\n{text}" if text else "No suggestion for this string (Ctrl+U)"
+        )
 
     def _next_source(self) -> int | None:
         """Source row "Next" goes to, determined before any action that may re-sort or filter."""
@@ -853,10 +923,24 @@ class ReviewWindow(QWidget):
             return self._next_target
         return self._source_of(self._next_hint)
 
+    def _prev_source(self) -> int | None:
+        """Source row "Previous" goes to."""
+        idx = self.table.currentIndex()
+        if idx.isValid():
+            return self._source_of(idx.row() - 1) if idx.row() > 0 else None
+        if self._next_hint > 0 and self.proxy.rowCount() > 0:
+            return self._source_of(min(self._next_hint - 1, self.proxy.rowCount() - 1))
+        return None
+
     def next_row(self) -> None:
         nxt = self._next_source()
         if nxt is not None:
             self.select_source_row(nxt)
+
+    def prev_row(self) -> None:
+        prv = self._prev_source()
+        if prv is not None:
+            self.select_source_row(prv)
 
     # --------------------------------------------------------------- actions
     def use_suggestion(self) -> None:

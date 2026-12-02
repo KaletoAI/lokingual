@@ -4,10 +4,10 @@ from __future__ import annotations
 import os
 from typing import Any, Callable
 
-from PySide6.QtCore import (QAbstractTableModel, QByteArray, QCoreApplication, QModelIndex, QPersistentModelIndex, QSettings,
-                            QSortFilterProxyModel, Qt, Signal)
-from PySide6.QtGui import QAction, QCloseEvent, QKeySequence, QResizeEvent
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QDockWidget, QHBoxLayout, QHeaderView,
+from PySide6.QtCore import (QAbstractTableModel, QByteArray, QCoreApplication, QEvent, QModelIndex,
+                            QPersistentModelIndex, QSettings, QSize, QSortFilterProxyModel, Qt, Signal)
+from PySide6.QtGui import QAction, QCloseEvent, QIcon, QKeySequence, QResizeEvent
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDockWidget, QHBoxLayout, QHeaderView,
                                QLabel, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
                                QSizePolicy, QStackedWidget, QTableView, QToolBar, QVBoxLayout, QWidget)
 
@@ -15,7 +15,9 @@ from ..core.config import Config
 from ..core.workspace import LANG_NAMES, PackageStatus, Workspace, WorkspaceError
 from ..plugins import load_plugins
 from . import model_picker
+from .icons import icon
 from .util import OUTPUT_FACTOR, ElidedCombo, approx_cost, clean_price, estimate_cost, format_cost
+from .widgets import ElidedLabel, EmptyState, WaitDialog
 from .workers import Job
 
 SETTINGS_ORG = "Lokingual"
@@ -117,99 +119,10 @@ def load_status(ws: Workspace) -> tuple[str, Any]:
         return "error", f"Could not read the scan of {ws.plugin.name}:\n{e}"
 
 
-class WaitDialog(QDialog):
-    """Modal "please wait" dialog the user cannot close; used while a task finishes before quitting."""
-
-    def __init__(self, text: str, parent: QWidget | None = None):
-        super().__init__(parent)
-        self.setWindowTitle("Please wait")
-        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.CustomizeWindowHint | Qt.WindowType.WindowTitleHint)
-        self.setWindowModality(Qt.WindowModality.ApplicationModal)
-        self._may_close = False
-        lay = QVBoxLayout(self)
-        label = QLabel(text)
-        label.setWordWrap(True)
-        label.setTextFormat(Qt.TextFormat.PlainText)
-        lay.addWidget(label)
-        bar = QProgressBar()
-        bar.setRange(0, 0)
-        lay.addWidget(bar)
-        self.label = label
-
-    def finish(self) -> None:
-        self._may_close = True
-        self.accept()
-
-    def reject(self) -> None:                       # Escape
-        if self._may_close:
-            super().reject()
-
-    def closeEvent(self, event: QCloseEvent) -> None:
-        if self._may_close:
-            event.accept()
-        else:
-            event.ignore()
-
-
-# ---------------------------------------------------------------------------- status bar
-class ElidedLabel(QLabel):
-    """One line of segments; segments marked elidable (paths) are shortened in the middle to fit, the
-    others stay whole. ``text()`` and the tooltip give the full text."""
-
-    def __init__(self, parent: QWidget | None = None):
-        super().__init__(parent)
-        self._segments: list[tuple[str, bool]] = []
-        self.setTextFormat(Qt.TextFormat.PlainText)
-        self.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.setMinimumWidth(40)
-
-    def set_segments(self, segments: list[tuple[str, bool]], tooltip: str | None = None) -> None:
-        self._segments = [(str(t), bool(e)) for t, e in segments]
-        self.setToolTip(tooltip if tooltip is not None else self.text())
-        self._relayout()
-
-    def setText(self, text: str) -> None:       # noqa: N802 (Qt name)
-        self.set_segments([(text, True)])
-
-    def text(self) -> str:                         # noqa: D401 – the full, unelided text
-        return "".join(t for t, _ in self._segments)
-
-    def shown_text(self) -> str:
-        """What is actually displayed (possibly elided)."""
-        return super().text()
-
-    def minimumSizeHint(self):
-        hint = super().minimumSizeHint()
-        hint.setWidth(40)
-        return hint
-
-    def resizeEvent(self, event: QResizeEvent) -> None:
-        super().resizeEvent(event)
-        self._relayout()
-
-    def _relayout(self) -> None:
-        fm = self.fontMetrics()
-        width = max(0, self.contentsRect().width() - 4)
-        full = self.text()
-        if fm.horizontalAdvance(full) <= width:
-            QLabel.setText(self, full)
-            return
-        fixed = sum(fm.horizontalAdvance(t) for t, e in self._segments if not e)
-        elidable = [t for t, e in self._segments if e]
-        total = sum(fm.horizontalAdvance(t) for t in elidable) or 1
-        room = max(0, width - fixed)
-        parts = []
-        for t, e in self._segments:
-            if e:
-                share = int(room * fm.horizontalAdvance(t) / total)
-                parts.append(fm.elidedText(t, Qt.TextElideMode.ElideMiddle, max(share, fm.horizontalAdvance("…"))))
-            else:
-                parts.append(t)
-        text = "".join(parts)
-        if fm.horizontalAdvance(text) > width:          # even the fixed parts do not fit: cut at the end
-            text = fm.elidedText(text, Qt.TextElideMode.ElideRight, width)
-        QLabel.setText(self, text)
+def _preferences_shortcut() -> QKeySequence:
+    std = getattr(QKeySequence.StandardKey, "Preferences", None)
+    seq = QKeySequence(std) if std is not None else QKeySequence()
+    return seq if not seq.isEmpty() else QKeySequence("Ctrl+,")
 
 
 # ---------------------------------------------------------------------------- main window
@@ -266,15 +179,17 @@ class MainWindow(QMainWindow):
     def _build_ui(self) -> None:
         self._build_toolbar()
         self.stack = QStackedWidget()
-        self.error_page, self.error_label = self._message_page("Open Settings…", self.open_settings)
-        self.empty_page, self.empty_label = self._message_page("Scan now", self.start_scan)
+        self.error_page = EmptyState("error", button_text="Open Settings…", on_click=self.open_settings)
+        self.error_label = self.error_page.headline_label
+        self.empty_page = EmptyState("empty", button_text="Scan now", on_click=self.start_scan)
+        self.empty_label = self.empty_page.headline_label
         self.table_page = self._build_table_page()
-        self.loading_page = QLabel("Reading the scan…")
-        self.loading_page.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.loading_page = EmptyState("scan", headline="Reading the scan…")
         for page in (self.error_page, self.empty_page, self.table_page, self.loading_page):
             self.stack.addWidget(page)
         self.setCentralWidget(self.stack)
         self._build_log_dock()
+        self._build_menu()
         # paths are elided in the middle; "Target: …" is a permanent widget at the right and never overlapped
         self.status_label = ElidedLabel()
         self.status_label.setContentsMargins(6, 0, 0, 0)         # not glued to the window edge
@@ -285,53 +200,74 @@ class MainWindow(QMainWindow):
         bar = QToolBar("Main")
         bar.setObjectName("main_toolbar")
         bar.setMovable(False)
+        bar.setIconSize(QSize(16, 16))
+        bar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        bar.installEventFilter(self)
         self.addToolBar(bar)
         bar.addWidget(QLabel(" Game: "))
         # "RimWorld (1.6.4871 rev600)" is shortened in the middle when the window is narrow, so the
         # actions (Settings… last) stay in the toolbar instead of moving into the "»" overflow
         self.game_combo = ElidedCombo()
+        self.game_combo.setIconSize(QSize(0, 0))
         self.game_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.game_combo.setMinimumContentsLength(11)
+        self.game_combo.setMinimumContentsLength(2)
         self.toolbar = bar
         self.game_combo.currentTextChanged.connect(self.game_combo.setToolTip)
+        self._game_combo_action = bar.addWidget(self.game_combo)
         self._fill_games()
         self.game_combo.currentIndexChanged.connect(self._on_game_changed)
-        bar.addWidget(self.game_combo)
         bar.addSeparator()
-        self.scan_action = self._action(bar, "Scan", self.start_scan, "Read all texts from the game and its mods")
+        self.scan_action = self._action(
+            bar, "Scan", self.start_scan, "Read all texts from the game and its mods",
+            icon_name="scan", shortcut="F5",
+        )
         self.only_active = QCheckBox("Active mods only")
         bar.addWidget(self.only_active)
-        self.translate_action = self._action(bar, "Translate…", self.open_translate,
-                                             "Translate or re-translate with an LLM – choose what by status "
-                                             "and by model")
-        self.review_action = self._action(bar, "Review…", self.open_review, "Check and edit translations")
-        self.build_action = self._action(bar, "Deploy", self.start_build,
-                                         "Deploy: write the translation mod into the game")
+        self.translate_action = self._action(
+            bar, "Translate…", self.open_translate,
+            "Translate or re-translate with an LLM – choose what by status and by model",
+            icon_name="translate", shortcut="Ctrl+T",
+        )
+        self.review_action = self._action(
+            bar, "Review…", self.open_review, "Check and edit translations",
+            icon_name="review", shortcut="Ctrl+R",
+        )
+        self.build_action = self._action(
+            bar, "Deploy", self.start_build, "Deploy: write the translation mod into the game",
+            icon_name="deploy", shortcut="Ctrl+D",
+        )
         self.deploy_action = self.build_action
-        self.export_action = self._action(bar, "Export…", self.open_export,
-                                          "Export translations of the selected packages to share them "
-                                          "(folder for the mod author, standalone mod or Lokingual file)")
+        self.export_action = self._action(
+            bar, "Export…", self.open_export,
+            "Export translations of the selected packages to share them "
+            "(folder for the mod author, standalone mod or Lokingual file)",
+            icon_name="export", shortcut="Ctrl+E",
+        )
         bar.addSeparator()
-        self.settings_action = self._action(bar, "Settings…", self.open_settings, "Paths, language, providers")
-        spacer = QWidget()
-        spacer.setSizePolicy(spacer.sizePolicy().Policy.Expanding, spacer.sizePolicy().Policy.Preferred)
-        bar.addWidget(spacer)
+        self.settings_action = self._action(
+            bar, "Settings…", self.open_settings, "Paths, language, providers",
+            icon_name="settings", shortcut=_preferences_shortcut(),
+        )
         # the target language lives in the status bar, so a narrow window never hides it in the toolbar overflow
         self.language_label = QLabel()
         self.language_label.setTextFormat(Qt.TextFormat.PlainText)
         self.language_label.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
         self.statusBar().addPermanentWidget(self.language_label)
-        self._build_menu()
 
     def _build_menu(self) -> None:
         """Menus reuse the toolbar actions (same names, same enabled state)."""
         file_menu = self.menuBar().addMenu("&File")
+        file_menu.setToolTipsVisible(True)
         self.file_menu = file_menu
         file_menu.addAction(self.settings_action)
         file_menu.addSeparator()
         self.quit_action = file_menu.addAction("Quit")
         self.quit_action.setShortcut(QKeySequence(QKeySequence.StandardKey.Quit))
         self.quit_action.triggered.connect(lambda _checked=False: self.close())
+        view_menu = self.menuBar().addMenu("&View")
+        view_menu.setToolTipsVisible(True)
+        view_menu.addAction(self.log_action)
+        self.view_menu = view_menu
         menu = self.menuBar().addMenu("&Translation")
         menu.addAction(self.scan_action)
         menu.addAction(self.translate_action)
@@ -353,6 +289,11 @@ class MainWindow(QMainWindow):
         self.about_action = help_menu.addAction("About Lokingual")
         self.about_action.triggered.connect(lambda _checked=False: self.show_about())
 
+    def eventFilter(self, obj, event) -> bool:                # noqa: N802 (Qt name)
+        if obj is getattr(self, "toolbar", None) and event.type() == QEvent.Type.Resize:
+            self._fit_game_combo()
+        return super().eventFilter(obj, event)
+
     def resizeEvent(self, event: QResizeEvent) -> None:      # noqa: N802 (Qt name)
         super().resizeEvent(event)
         self._fit_game_combo()
@@ -361,19 +302,33 @@ class MainWindow(QMainWindow):
         """The game combo takes what the toolbar has left (its full text if possible, else it is
         elided), so the actions never move into the "»" overflow menu."""
         combo = getattr(self, "game_combo", None)
-        if combo is None:
+        bar = getattr(self, "toolbar", None)
+        if combo is None or bar is None:
             return
         texts = [combo.itemText(i) for i in range(combo.count())] or [""]
-        full = combo.minimumSizeHint().width() + max(combo.fontMetrics().horizontalAdvance(t) for t in texts) \
+        min_w = combo.minimumSizeHint().width()
+        full = min_w + max(combo.fontMetrics().horizontalAdvance(t) for t in texts) \
             - combo.fontMetrics().horizontalAdvance("x" * combo.minimumContentsLength())
-        bar = self.toolbar
-        items = [bar.widgetForAction(a) for a in bar.actions() if a.isVisible()]     # hidden in "»" too
-        items = [w for w in items if w is not None and w is not combo
-                 and w.sizePolicy().horizontalPolicy() != QSizePolicy.Policy.Expanding]
-        spacing = bar.layout().spacing() if bar.layout() else 4
-        others = sum(w.sizeHint().width() + spacing for w in items)
-        room = bar.width() - others - 2 * bar.contentsMargins().left() - 24
-        combo.setFixedWidth(max(combo.minimumSizeHint().width(), min(full, room)))
+        combo_action = getattr(self, "_game_combo_action", None)
+        lay = bar.layout()
+        spacing = max(0, lay.spacing()) if lay is not None and lay.spacing() >= 0 else 4
+        bm = bar.contentsMargins()
+        lm = lay.contentsMargins() if lay is not None else bm
+        margins = bm.left() + bm.right() + (lm.left() + lm.right() if lay is not None else 0)
+        other_widths: list[int] = []
+        for a in bar.actions():
+            if not a.isVisible() or a is combo_action:
+                continue
+            w = bar.widgetForAction(a)
+            if w is combo or (w is not None and w.sizePolicy().horizontalPolicy() == QSizePolicy.Policy.Expanding):
+                continue
+            geo_w = bar.actionGeometry(a).width()
+            if geo_w <= 0:
+                geo_w = w.sizeHint().width() if w is not None else 6
+            other_widths.append(geo_w)
+        others = sum(other_widths) + spacing * len(other_widths)
+        room = bar.width() - others - margins
+        combo.setFixedWidth(max(min_w, min(full, room)))
 
     def show_about(self) -> None:
         QMessageBox.about(self, "About Lokingual",
@@ -381,33 +336,27 @@ class MainWindow(QMainWindow):
                           "Scan → Translate… → Review… → Deploy writes the translation mod into the game. "
                           "Translate… also re-translates: choose what by status and by model.")
 
-    def _action(self, bar: QToolBar, text: str, slot: Callable[[], None], tip: str) -> QAction:
-        action = QAction(text, self)
+    def _action(
+        self,
+        bar: QToolBar,
+        text: str,
+        slot: Callable[[], None],
+        tip: str,
+        *,
+        icon_name: str | None = None,
+        shortcut: QKeySequence | str | None = None,
+    ) -> QAction:
+        action = QAction(icon(icon_name) if icon_name else QIcon(), text, self)
+        if shortcut is not None:
+            seq = shortcut if isinstance(shortcut, QKeySequence) else QKeySequence(shortcut)
+            action.setShortcut(seq)
+            label = seq.toString(QKeySequence.SequenceFormat.NativeText) or seq.toString()
+            if label:
+                tip = f"{tip} ({label})"
         action.setToolTip(tip)
         action.triggered.connect(lambda _checked=False: slot())
         bar.addAction(action)
         return action
-
-    def _message_page(self, button_text: str, slot: Callable[[], None]) -> tuple[QWidget, QLabel]:
-        page = QWidget()
-        lay = QVBoxLayout(page)
-        lay.addStretch(1)
-        label = QLabel()
-        label.setWordWrap(True)
-        label.setTextFormat(Qt.TextFormat.PlainText)
-        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lay.addWidget(label)
-        button = QPushButton(button_text)
-        button.setMinimumHeight(40)
-        button.clicked.connect(lambda _checked=False: slot())
-        row = QHBoxLayout()
-        row.addStretch(1)
-        row.addWidget(button)
-        row.addStretch(1)
-        lay.addLayout(row)
-        lay.addStretch(2)
-        page.setProperty("button", button)
-        return page, label
 
     def _build_table_page(self) -> QWidget:
         page = QWidget()
@@ -453,7 +402,7 @@ class MainWindow(QMainWindow):
         self.progress.setRange(0, 1)
         self.progress.setValue(0)
         self.progress.setTextVisible(False)
-        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button = QPushButton(icon("cancel"), "Cancel")
         self.cancel_button.setEnabled(False)
         self.cancel_button.clicked.connect(self.cancel_job)
         row.addWidget(self.progress, 1)
@@ -466,6 +415,12 @@ class MainWindow(QMainWindow):
         self.log_dock.setWidget(box)
         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.log_dock)
         self.log_dock.hide()
+        self.log_action = self.log_dock.toggleViewAction()
+        self.log_action.setText("Show log")
+        self.log_action.setShortcut(QKeySequence("Ctrl+L"))
+        log_seq = self.log_action.shortcut().toString(QKeySequence.SequenceFormat.NativeText) or "Ctrl+L"
+        self.log_action.setToolTip(f"Show or hide the log panel ({log_seq})")
+        self.show_log_action = self.log_action
 
     # ------------------------------------------------------------------ games
     def _fill_games(self) -> None:

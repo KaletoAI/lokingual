@@ -20,7 +20,9 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog,
 from ..core.exchange import animal_sex_hits, done_entries
 from ..core.workspace import LANG_NAMES, Workspace, WorkspaceError
 from ..plugins.base import AUTHOR_FOLDER, LOKINGUAL_FILE, STANDALONE_MOD, dest_problem
+from .icons import icon
 from .theme import current_tokens, set_role
+from .widgets import BannerLabel
 from .workers import Job
 
 FORMAT_LABELS = {
@@ -169,10 +171,9 @@ class ExportDialog(QDialog):
         opts.addRow("", self.dest_label)
         lay.addLayout(opts)
 
-        self.warning_label = QLabel()
+        self.warning_label = BannerLabel(role="banner-warning")
         self.warning_label.setWordWrap(True)
         self.warning_label.setTextFormat(Qt.TextFormat.RichText)
-        set_role(self.warning_label, "banner-warning")
         self.warning_label.hide()
         lay.addWidget(self.warning_label)
 
@@ -189,16 +190,16 @@ class ExportDialog(QDialog):
         lay.addWidget(self.result_view)
 
         buttons = QHBoxLayout()
-        self.open_btn = QPushButton("Open folder")
+        self.open_btn = QPushButton(icon("folder"), "Open folder")
         self.open_btn.setEnabled(False)
         self.cancel_label = QLabel()
         self.cancel_label.setTextFormat(Qt.TextFormat.PlainText)
         set_role(self.cancel_label, "muted")
         self.cancel_label.hide()
-        self.export_btn = QPushButton("Export")
+        self.export_btn = QPushButton(icon("export", "primary"), "Export")
         set_role(self.export_btn, "primary")
         self.export_btn.setDefault(True)
-        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn = QPushButton(icon("cancel"), "Cancel")
         self.cancel_btn.hide()
         self.close_btn = QPushButton("Close")
         for b in (self.open_btn, self.cancel_btn, self.close_btn):

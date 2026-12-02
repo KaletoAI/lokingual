@@ -6,6 +6,9 @@ from lokingual.core import secrets as keystore
 from lokingual.core.config import Config
 from lokingual.gui.settings_dialog import ProviderError, SettingsDialog, parse_provider, price_text, validate_url
 
+_REAL_GET_KEY = keystore.get_key
+_REAL_KEYRING_KEY = keystore._keyring_key
+
 
 @pytest.fixture
 def warnings(monkeypatch):
@@ -819,6 +822,25 @@ def test_old_config_with_locked_keyring_marks_reenter_in_draft(qtbot, cfg, monke
     monkeypatch.setattr(keystore, "get_key", lambda _p: (_ for _ in ()).throw(keystore.SecretsError("locked")))
     dlg = SettingsDialog(cfg)
     qtbot.addWidget(dlg)
+    assert sorted(dlg.draft["providers"]) == ["fake", "fake · fake-fallback", "fake · third-model"]
+    assert dlg.draft["keys_to_reenter"] == ["fake · fake-fallback", "fake · third-model"]
+    assert dict(cfg) == before
+
+
+def test_old_config_with_keyring_get_password_raising_marks_reenter_in_draft(qtbot, cfg, monkeypatch):
+    import copy
+    import keyring
+
+    cfg["providers"]["fake"]["models"] = ["fake-model", "fake-fallback", "third-model"]
+    before = copy.deepcopy(dict(cfg))
+    monkeypatch.delenv("LOKINGUAL_KEY_FAKE", raising=False)
+    monkeypatch.setattr(keystore, "get_key", _REAL_GET_KEY)
+    monkeypatch.setattr(keystore, "_keyring_key", _REAL_KEYRING_KEY)
+    monkeypatch.setattr(keyring, "get_password",
+                        lambda *_a: (_ for _ in ()).throw(RuntimeError("keyring daemon locked")))
+    dlg = SettingsDialog(cfg)
+    qtbot.addWidget(dlg)
+    assert keystore.last_error and "keyring daemon locked" in keystore.last_error
     assert sorted(dlg.draft["providers"]) == ["fake", "fake · fake-fallback", "fake · third-model"]
     assert dlg.draft["keys_to_reenter"] == ["fake · fake-fallback", "fake · third-model"]
     assert dict(cfg) == before

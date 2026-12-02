@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFormLayout
                                QVBoxLayout, QWidget)
 
 from ..core.workspace import Workspace, WorkspaceError
+from .icons import icon
 from .util import provider_label
 
 
@@ -54,6 +55,7 @@ class BackfillDialog(QDialog):
         self.assign_btn.setAutoDefault(False)
         self.buttons.addButton(self.assign_btn, QDialogButtonBox.ButtonRole.AcceptRole)
         cancel = self.buttons.addButton(QDialogButtonBox.StandardButton.Cancel)
+        cancel.setIcon(icon("cancel"))
         cancel.setAutoDefault(False)
         self.buttons.accepted.connect(self.accept)
         self.buttons.rejected.connect(self.reject)

@@ -154,7 +154,7 @@ def test_deploy_wording_everywhere(qtbot, providers):
     menu = [a.text() for a in win.translation_menu.actions() if not a.isSeparator()]
     assert menu == ["Scan", "Translate…", "Review…", "Deploy", "Export…"]
     assert [a.text() for a in win.tools_menu.actions()] == ["Assign model to translations without model…"]
-    assert [a.text() for a in win.menuBar().actions()] == ["&File", "&Translation", "&Tools", "&Help"]
+    assert [a.text() for a in win.menuBar().actions()] == ["&File", "&View", "&Translation", "&Tools", "&Help"]
     assert win.settings_action in win.file_menu.actions()
     # one dialog, one name: the menu entry is the toolbar's Translate… action
     assert win.retranslate_action is win.translate_action and win.deploy_menu_action is win.build_action
