@@ -35,6 +35,11 @@ TEXT_TAGS = {
     "letterTitle", "approachOrderString", "approachingReportString", "confirmationDialogText", "useLabel",
     "beginReportString"}
 RULE_LISTS = ("rulesStrings", "rulesRaw")
+# Sentence lists: a list of plain <li> strings that are shown to the player one at a time (e.g. Nudity
+# Matters More <opinionTexts>, <texts>, loading <tips>). Only these known tags are taken: a guess from
+# the items ("mostly text with spaces") also takes texture paths, sound/def references and pawn names,
+# and translating those breaks the mod in the game.
+TEXT_LISTS = {"opinionTexts", "texts", "tips", "extraPredictedOutcomeDescriptions", "customEffectDescriptions"}
 # Grammar rule: keyword, optional conditions "(INITIATOR_opinion<0)" / "(p=0.5)" (several allowed), "->", text.
 RULE = re.compile(r"^(\s*[\w.]+\s*(?:\([^()]*\)\s*)*->\s*)(.*)$", re.S)
 LANGUAGES = {
@@ -336,6 +341,15 @@ class RimWorldPlugin(GamePlugin):
         return ["", "Common"] + ([vs[-1]] if vs else [])
 
     @staticmethod
+    def _sentence_list(el) -> bool:
+        """``el`` is a known list of plain text items (see TEXT_LISTS) with only leaf ``<li>``
+        children."""
+        if el.tag not in TEXT_LISTS:
+            return False
+        kids = [c for c in el if isinstance(c.tag, str)]
+        return bool(kids) and not any(c.tag != "li" or any(isinstance(g.tag, str) for g in c) for c in kids)
+
+    @staticmethod
     def _walk(el, path, out, meta):
         i = 0
         for ch in el:
@@ -347,7 +361,12 @@ class RimWorldPlugin(GamePlugin):
             else:
                 p = path + [ch.tag]
             if len(ch):
-                RimWorldPlugin._walk(ch, p, out, meta)
+                if RimWorldPlugin._sentence_list(ch):
+                    # every item is kept: the injected list replaces the whole original list
+                    lis = [c for c in ch if isinstance(c.tag, str)]
+                    out.extend((".".join(p + [str(j)]), (li.text or "").strip(), "list") for j, li in enumerate(lis))
+                else:
+                    RimWorldPlugin._walk(ch, p, out, meta)
                 continue
             t = (ch.text or "").strip()
             is_rule = ch.tag == "li" and bool(path) and path[-1] in RULE_LISTS
@@ -450,11 +469,15 @@ class RimWorldPlugin(GamePlugin):
             found: list = []
             self._walk(resolve_inheritance(d, find, memo), [], found, None)
             extra = {"type": typ, "defName": dn}
+            sizes = collections.Counter(k.rpartition(".")[0] for k, _, c in found if c == "list")
             for key, text, ctx in found:
                 if ctx == "rule":
                     prefix, src = split_rule(text)
                     units.append(TextUnit(mod.mod_id, "def", f"{dn}.{key}", src, prefix, ctx, dict(extra),
                                           translatable=bool(prefix) and is_translatable(src, rule=True)))
+                elif ctx == "list":
+                    units.append(TextUnit(mod.mod_id, "def", f"{dn}.{key}", text, "", ctx, dict(extra, list=True, list_len=sizes[key.rpartition(".")[0]]),
+                                          translatable=is_translatable(text)))
                 elif is_translatable(text):
                     units.append(TextUnit(mod.mod_id, "def", f"{dn}.{key}", text, "", ctx, dict(extra)))
         return units
@@ -524,6 +547,7 @@ class RimWorldPlugin(GamePlugin):
         ``keyed_name(mod_id, key)`` may give the Keyed file (relative to Keyed/) of a key;
         default: one <ModName>.xml per package."""
         files: dict[str, str] = {}
+        # Rule lists and sentence lists are written as complete lists in their resolved order.
         # A def defined by several packages: RimWorld keeps the LAST loaded one, so only that
         # package's entries are written (lists as a whole, never spliced from several mods;
         # its untranslated items keep their source). Keyed: the first key wins.
@@ -544,7 +568,10 @@ class RimWorldPlugin(GamePlugin):
                     continue
                 if owner.get((u.extra.get("type"), u.extra.get("defName")), mod_id) != mod_id:
                     continue                         # a later loaded mod replaces this def
-                lm = re.match(r"(.*\.(?:%s))\.(\d+)$" % "|".join(RULE_LISTS), u.key)
+                if u.extra.get("list"):              # sentence list item
+                    lm = re.match(r"(.*)\.(\d+)$", u.key)
+                else:
+                    lm = re.match(r"(.*\.(?:%s))\.(\d+)$" % "|".join(RULE_LISTS), u.key)
                 if lm:
                     lists.setdefault((u.extra["type"], lm.group(1)), []).append((int(lm.group(2)), u, dst))
                     continue
@@ -558,8 +585,9 @@ class RimWorldPlugin(GamePlugin):
             for (typ, base), items in lists.items():
                 if (typ, base) in list_seen or all(dst is None for *_, dst in items):
                     continue
-                if sorted(i for i, *_ in items) != list(range(len(items))):
-                    continue                         # incomplete (scan from an older version): would drop rules
+                if (sorted(i for i, *_ in items) != list(range(len(items)))
+                        or items[0][1].extra.get("list_len", len(items)) != len(items)):
+                    continue                         # incomplete (scan from an older version): would drop items
                 list_seen.add((typ, base))
                 s = f"\t<{base}>\n"
                 for _, u, dst in sorted(items, key=lambda x: x[0]):

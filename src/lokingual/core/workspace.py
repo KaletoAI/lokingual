@@ -10,6 +10,8 @@ import dataclasses
 
 import json
 import os
+import threading
+import time
 from collections import Counter
 from dataclasses import dataclass
 from typing import Callable
@@ -18,11 +20,44 @@ from . import masking, reasoning, refusal, secrets
 from .config import Config, clean_context, data_dir
 from .llm import OpenAICompatible
 from .memory import DONE, REFUSED, REVIEWED, STALE, Selection, TranslationMemory
+from .reuse import Match, ReuseIndex
 from .rules import RuleIndex
-from .translator import RunStats, check_line, estimate_tokens, plan_batches, translate
-from .units import ModInfo, TextUnit
+from .translator import RunStats, check_line, count_batches, estimate_tokens, text_cost, translate
+from .units import ModInfo, TextUnit, text_hash
 from ..plugins import load_plugins
 from ..plugins.base import BuildResult
+
+# A long CPU-bound loop in a worker thread holds the GIL; the GUI thread then waits for it on every
+# call into Python (table data, filters) and gets 10-25 times slower. Such loops (``_Breather``)
+# check every WORKER_SLICE seconds whether the foreground is busy (``foreground_busy``, set by the
+# GUI: its heartbeat timer is late) and then pause until it is idle again. A foreground that stays
+# "busy" longer than WORKER_MAX_PAUSE is taken as blocked (not running Python) and no longer waited for.
+WORKER_SLICE = 0.01
+WORKER_PAUSE = 0.01
+WORKER_MAX_PAUSE = 2.0
+foreground_busy: Callable[[], bool] = lambda: False
+
+
+class _Breather:
+    """Call ``tick()`` per item of a long loop that may run in a worker thread (no-op on the main
+    thread and while the foreground is idle)."""
+
+    def __init__(self, should_stop: Callable[[], bool] = lambda: False):
+        self.active = threading.current_thread() is not threading.main_thread()
+        self.should_stop = should_stop
+        self.next = time.perf_counter() + WORKER_SLICE
+        self.waited = 0.0            # paused since the foreground was last seen idle
+
+    def tick(self) -> None:
+        if not self.active or time.perf_counter() < self.next:
+            return
+        if not foreground_busy():
+            self.waited = 0.0
+        while self.waited < WORKER_MAX_PAUSE and foreground_busy() and not self.should_stop():
+            time.sleep(WORKER_PAUSE)
+            self.waited += WORKER_PAUSE
+        self.next = time.perf_counter() + WORKER_SLICE
+
 
 LANG_NAMES = {"de": "German", "fr": "French", "es": "Spanish", "it": "Italian", "pl": "Polish", "ru": "Russian",
               "pt-br": "Brazilian Portuguese", "ja": "Japanese", "ko": "Korean", "zh": "Simplified Chinese",
@@ -72,10 +107,27 @@ def _line_ok(source: str, output: str) -> bool:
     return bool(added) and check_line(source, output) is None
 
 
+def _refusal_ok(source: str, output: str) -> bool:
+    """Revalidation of refused entries: the output passes today's checks (false refusal)."""
+    return check_line(source, output) is None
+
+
+@dataclass
+class ReuseReport:
+    """What reusing existing translations would do for a run's untranslated strings."""
+    exact: int = 0             # equal after normalising: can take over a translation (apply_reuse)
+    fuzzy: int = 0             # a similar (>= 90 %) translated string exists: sent as context
+    remaining: int = 0         # strings the run still sends after applying the exact reuse
+    saved_tokens: int = 0      # estimated input tokens the exact reuse saves
+    examples: list = dataclasses.field(default_factory=list)   # [(source, reused source, translation)]
+
+
 def _suggestion(row: dict) -> tuple[str, str]:
-    """Best text to offer as a starting point in the review: ("stale"|"last_output"|"previous"|"", text).
+    """Best text to offer as a starting point in the review:
+    ("stale"|"last_output"|"previous"|"similar"|"", text).
     stale = translation of the old source text; last_output = what the last failed/attempted run
-    returned (not a refusal); previous = the replaced translation (or the one before a reset)."""
+    returned (not a refusal); previous = the replaced translation (or the one before a reset);
+    similar = translation of a very similar translated string (row["similar"])."""
     status = row["status"]
     if status == STALE and row.get("suggestion"):
         return "stale", row["suggestion"]
@@ -89,6 +141,8 @@ def _suggestion(row: dict) -> tuple[str, str]:
         return "previous", row["suggestion"]
     if prev:
         return "previous", prev
+    if row.get("similar"):
+        return "similar", row["similar"]
     return "", ""
 
 
@@ -114,6 +168,10 @@ class Workspace:
                                  f"Restore it from a backup or move it away.") from None
         self._scan: tuple[dict[str, ModInfo], dict[str, list[TextUnit]]] | None = None
         self._rules: RuleIndex | None = None
+        self._costs: dict[str, int] = {}                        # text -> batch tokens (batch_plan)
+        # (memory state, index, its similar lookups, its exact lookups): caches belong to one index,
+        # so a worker that still uses an older index never fills the caches of a newer one
+        self._reuse: tuple[tuple, ReuseIndex, dict, dict] | None = None
         # failed entries whose last output passes the current checks (e.g. after a rule change)
         self.revalidated = self.revalidate()
 
@@ -152,15 +210,16 @@ class Workspace:
                        "units": {k: [x.to_dict() for x in v] for k, v in units.items()}}, f, ensure_ascii=False)
         os.replace(tmp, self.scan_path)
         stale = self.memory.sync(u for v in units.values() for u in v)
-        self.revalidated = self.memory.revalidate(_line_ok)
+        self.revalidated = self.memory.revalidate(_line_ok, _refusal_ok)
         self.memory.save()
         self._scan, self._rules = None, None
         return stale
 
     def revalidate(self) -> int:
-        """Promote failed entries whose last output now passes the checks; saves if any.
+        """Promote failed entries whose last output now passes the checks, and refused entries
+        that were false refusals (not content-policy blocks); saves if any.
         Returns the number of promoted entries (also done on open and after a scan)."""
-        n = self.memory.revalidate(_line_ok)
+        n = self.memory.revalidate(_line_ok, _refusal_ok)
         if n:
             self.memory.save()
         return n
@@ -221,9 +280,11 @@ class Workspace:
         model = self.provider_info(provider).model if provider is not None else ""
         return self.memory.select(self._units(sel), sel, model)
 
-    def estimate(self, selection: Selection | None = None, provider: str | None = None) -> tuple[int, int]:
-        """(unique strings, estimated input tokens) a run with ``selection``/``provider`` would send."""
-        todo = self.strings_for(selection, provider)
+    def estimate(self, selection: Selection | None = None, provider: str | None = None,
+                 texts: list[str] | None = None) -> tuple[int, int]:
+        """(unique strings, estimated input tokens) a run with ``selection``/``provider`` would send.
+        ``texts``: strings_for(selection, provider) when the caller has it already."""
+        todo = self.strings_for(selection, provider) if texts is None else texts
         return len(todo), sum(estimate_tokens(t) for t in todo)
 
     def total_todo(self, wanted=None, selection: Selection | None = None,
@@ -340,15 +401,23 @@ class Workspace:
             self.cfg.save()
 
     def batch_plan(self, selection: Selection | None = None, provider: str | None = None,
-                   batch_tokens: int | None = None) -> tuple[int, int, float, int]:
+                   batch_tokens: int | None = None, texts: list[str] | None = None) -> tuple[int, int, float, int]:
         """(texts, batches, average texts per batch, estimated input tokens) of a run, for
-        "N texts -> ~M batches of ~K texts"."""
-        texts = self.strings_for(selection, provider)
+        "N texts -> ~M batches of ~K texts". ``texts``: strings_for(selection, provider) if known."""
+        if texts is None:
+            texts = self.strings_for(selection, provider)
         if not texts:
             return 0, 0, 0.0, 0
-        batches = plan_batches(texts, self.batch_tokens_for(provider, batch_tokens), self.rule_index(),
-                               self.memory)
-        return len(texts), len(batches), round(len(texts) / len(batches), 1), \
+        costs = self._costs
+
+        def cost(text: str) -> int:
+            c = costs.get(text)
+            if c is None:
+                c = costs[text] = text_cost(text)
+            return c
+        batches = count_batches(texts, self.batch_tokens_for(provider, batch_tokens), self.rule_index(),
+                                self.memory, cost)
+        return len(texts), batches, round(len(texts) / batches, 1), \
             sum(estimate_tokens(t) for t in texts)
 
     # ---------------------------------------------------------------- rules
@@ -366,6 +435,97 @@ class Workspace:
             return self.rule_index().values(source, self.memory)
         except WorkspaceError:
             return {}
+
+    # ---------------------------------------------------------------- reuse
+    def reuse_index(self) -> ReuseIndex:
+        """Index of the translated/reviewed strings (rebuilt when the memory changed)."""
+        key = self._reuse_key()
+        if self._reuse is None or self._reuse[0] != key:
+            self._reuse = (key, ReuseIndex.from_memory(self.memory, _Breather().tick), {}, {})
+        return self._reuse[1]
+
+    def _reuse_key(self) -> tuple:
+        mem = self.memory
+        entries = list(mem.entries.values())             # snapshot: a run may add entries meanwhile
+        return len(entries), mem._mtime, sum(1 for e in entries if e.get("status") in DONE)
+
+    def reuse_index_pending(self) -> int:
+        """0 if reuse_index() is built and current, else the number of translated strings it would
+        index (building takes ~0.2 s per 10k: the review builds a large one in a worker)."""
+        key = self._reuse_key()
+        return 0 if self._reuse is not None and self._reuse[0] == key else max(key[2], 1)
+
+    def _caches(self, index: ReuseIndex) -> tuple[dict, dict]:
+        """(similar, exact) lookup caches of ``index`` (throwaway ones for an outdated index)."""
+        cur = self._reuse
+        return (cur[2], cur[3]) if cur is not None and cur[1] is index else ({}, {})
+
+    def similar(self, source: str) -> Match | None:
+        """Best very similar (>= 90 %) translated string for ``source`` (cached)."""
+        return self._similar_in(self.reuse_index(), source)
+
+    def _similar_in(self, index: ReuseIndex, source: str) -> Match | None:
+        """similar() with an index the caller already has (no memory check per string)."""
+        cache = self._caches(index)[0]
+        if source not in cache:
+            cache[source] = index.similar(source)
+        return cache[source]
+
+    def _exact_in(self, index: ReuseIndex, source: str) -> Match | None:
+        """index.exact_match(source), cached; also caches the similar match when there is no exact
+        one (both need the normalised text)."""
+        similar_cache, cache = self._caches(index)
+        if source not in cache:
+            exact, similar = index.lookup(source)
+            cache[source] = exact
+            if exact is None:
+                similar_cache.setdefault(source, similar)
+        return cache[source]
+
+    def _reuse_candidates(self, selection, provider: str | None = None) -> list[str]:
+        """Strings of the run that have no translation yet (open/failed/stale/refused)."""
+        return [t for t in self.strings_for(selection, provider) if self.memory.status(t) not in DONE]
+
+    def reuse_report(self, selection: Selection | None = None, provider: str | None = None,
+                     examples: int = 5, should_stop: Callable[[], bool] = lambda: False,
+                     texts: list[str] | None = None) -> ReuseReport:
+        """How many untranslated strings of a run can take over a translation of an equal string
+        (``exact``) and how many have a similar translated one (``fuzzy``, used as context).
+        Takes seconds for ~100k strings the first time (results are cached until the memory
+        changes): the GUI runs it in a worker. ``should_stop`` cancels (WorkspaceError).
+        ``texts``: strings_for(selection, provider) when the caller has it already."""
+        index = self.reuse_index()
+        todo = self.strings_for(selection, provider) if texts is None else texts
+        rep = ReuseReport()
+        breather = _Breather(should_stop)
+        for n, t in enumerate(todo):
+            if not n % 500 and should_stop():
+                raise WorkspaceError("Reuse check cancelled.")
+            breather.tick()
+            m = self._exact_in(index, t) if self.memory.status(t) not in DONE else None
+            if m is not None:
+                rep.exact += 1
+                rep.saved_tokens += estimate_tokens(t)
+                if len(rep.examples) < examples:
+                    rep.examples.append((t, m.source, m.translation))
+            elif self._similar_in(index, t) is not None:
+                rep.fuzzy += 1
+        rep.remaining = len(todo) - rep.exact
+        return rep
+
+    def apply_reuse(self, selection: Selection | None = None) -> int:
+        """Give every untranslated string of ``selection`` that equals a translated one (after
+        normalising) that translation (model "reuse", "reused_from"); saves. Confirm first
+        (show reuse_report). Returns the number of reused strings."""
+        index = self.reuse_index()
+        n = 0
+        for t in self._reuse_candidates(self._selection(selection)):
+            m = self._exact_in(index, t)
+            if m is not None and self.memory.reuse(t, m.translation, m.source):
+                n += 1
+        if n:
+            self.memory.save()
+        return n
 
     # ------------------------------------------------------------ translate
     def translate(self, provider: str | None = None, selection: Selection | None = None, *, packages=None,
@@ -407,7 +567,23 @@ class Workspace:
                          language=LANG_NAMES.get(self.lang, self.lang),
                          token_budget=self.batch_tokens_for(info.name, batch_tokens), max_batches=max_batches,
                          log=log, should_stop=should_stop, max_tokens=max_tokens, on_batch=on_batch,
-                         selection=sel, provider_name=info.name, rules=self.rule_index())
+                         selection=sel, provider_name=info.name, rules=self.rule_index(),
+                         similar=self._run_similar(), target=self.lang.upper())
+
+    def _run_similar(self):
+        return self.similar_snapshot()
+
+    def similar_snapshot(self):
+        """similar() over a snapshot of the index taken now (no rebuild when the memory changes
+        later): for a translation run, or the review (looks up the shown rows only)."""
+        index = self.reuse_index()
+        cache = dict(self._caches(index)[0])
+
+        def lookup(source: str) -> Match | None:
+            if source not in cache:
+                cache[source] = index.similar(source)
+            return cache[source]
+        return lookup
 
     # --------------------------------------------------------- model backfill
     def backfill_count(self) -> int:
@@ -432,19 +608,44 @@ class Workspace:
                                  os.path.join(self.dir, "backups"))
 
     # --------------------------------------------------------------- review
-    def strings(self, packages=None) -> list[dict]:
-        """Unique strings of the selection with their memory entry, for the review view."""
+    def strings(self, packages=None, similar: bool = True) -> list[dict]:
+        """Unique strings of the selection with their memory entry, for the review view.
+        ``similar=False`` skips the (slow for 100k strings) lookup of very similar translated
+        strings: "similar"/"similar_source" stay empty (the review looks them up per shown row)."""
         units = self.select(packages)
         mods, _ = self.load_scan()
+        index = None
         out, seen = [], {}
+        entries = self.memory.entries
+        # a string without memory entry: these values (most rows of a fresh 100k-string scan)
+        blank = {"translation": "", "status": "open", "model": "", "provider": "", "attempt_model": "",
+                 "attempt_provider": "", "backfilled": False, "previous": {}, "suggestion": "",
+                 "last_output": "", "refused_by": [], "revalidated": False, "reused_from": ""}
         for mid, us in units.items():
+            name = mods[mid].name
             for u in us:
                 if not u.translatable:
                     continue
                 if u.source in seen:
-                    seen[u.source]["packages"].add(mods[mid].name)
+                    seen[u.source]["packages"].add(name)
                     continue
-                e = self.memory.get(u.source) or {}
+                e = entries.get(text_hash(u.source))
+                if not e:
+                    dk = u.def_key
+                    row = {"source": u.source, **blank, "previous": {}, "refused_by": [],
+                           "context": u.context, "rule_keyword": u.rule_keyword,
+                           "def": "{} {}".format(*dk) if dk else "", "packages": {name},
+                           "similar": "", "similar_source": "", "suggestion_source": "", "suggestion_text": ""}
+                    if similar:
+                        if index is None:
+                            index = self.reuse_index()
+                        m = self._similar_in(index, u.source)   # a very similar translated string
+                        if m is not None:
+                            row["similar"], row["similar_source"] = m.translation, m.source
+                            row["suggestion_source"], row["suggestion_text"] = _suggestion(row)
+                    seen[u.source] = row
+                    out.append(row)
+                    continue
                 status = e.get("status", "open")
                 done = status in DONE
                 # "model"/"provider": maker of the current translation (none without one);
@@ -457,10 +658,18 @@ class Workspace:
                        "backfilled": bool(e.get("backfilled")), "previous": dict(e.get("previous") or {}),
                        "suggestion": e.get("suggestion", ""),
                        "last_output": e.get("last_output", ""), "refused_by": list(e.get("refused_by", [])),
-                       "revalidated": bool(e.get("revalidated")),
+                       "revalidated": bool(e.get("revalidated")), "reused_from": e.get("reused_from", ""),
                        "context": u.context, "rule_keyword": u.rule_keyword,
-                       "def": "{} {}".format(*u.def_key) if u.def_key else "", "packages": {mods[mid].name}}
+                       "def": "{} {}".format(*u.def_key) if u.def_key else "", "packages": {name}}
+                row["similar"], row["similar_source"] = "", ""
                 row["suggestion_source"], row["suggestion_text"] = _suggestion(row)
+                if similar and not done and not row["suggestion_source"]:
+                    if index is None:
+                        index = self.reuse_index()
+                    m = self._similar_in(index, u.source)   # nothing better: a very similar translated string
+                    if m is not None:
+                        row["similar"], row["similar_source"] = m.translation, m.source
+                        row["suggestion_source"], row["suggestion_text"] = _suggestion(row)
                 seen[u.source] = row
                 out.append(row)
         for r in out:

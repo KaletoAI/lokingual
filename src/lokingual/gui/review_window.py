@@ -6,7 +6,7 @@ import re
 from typing import Any
 
 from PySide6.QtCore import (QAbstractTableModel, QEvent, QItemSelectionModel, QModelIndex, QObject, QSize,
-                            QPersistentModelIndex, QSortFilterProxyModel, Qt, Signal)
+                            QPersistentModelIndex, QSortFilterProxyModel, Qt, QTimer, Signal)
 from PySide6.QtGui import QBrush, QColor, QHelpEvent, QKeyEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFormLayout, QHBoxLayout, QHeaderView, QLabel,
                                QFrame, QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea,
@@ -14,9 +14,11 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFormLayout, QHBoxL
 
 from ..core.config import short_model
 from ..core.masking import placeholders, placeholders_ok
-from ..core.memory import DONE, LEGACY, STATUSES
-from ..core.workspace import Workspace, _suggestion
+from ..core.memory import DONE, LEGACY, REUSE, STATUSES
+from ..core.units import text_hash
+from ..core.workspace import Workspace, WorkspaceError, _suggestion
 from .util import NO_MODEL, FitScrollBody, model_label
+from .workers import Job
 
 COLUMNS = ("Status", "Source", "Translation", "Model", "Packages")
 COL_STATUS, COL_SOURCE, COL_TRANSLATION, COL_MODEL, COL_PACKAGES = range(len(COLUMNS))
@@ -32,11 +34,14 @@ RULE_REF = re.compile(r"\[([A-Za-z_][\w.]*)\]")      # [keyword] in grammar rule
 NOT_TRANSLATED = "not translated yet"
 RULE_TIP_VALUES = 12                               # values shown per keyword in a tooltip
 RULE_INFO_VALUES = 4                               # ... and in the info panel
+SEARCH_DELAY_ROWS = 20000                          # from this many rows the search waits for a typing pause
+SEARCH_DELAY_MS = 250
 SUGGESTION_BUTTONS = {                             # suggestion_source -> (button text, what it is)
     "previous": ("Use previous translation", "The translation before it was replaced or reset"),
     "stale": ("Use stale suggestion", "The translation of the old source text (the source changed since)"),
     "last_output": ("Use last model output", "What the model returned in the last failed attempt "
                                              "(rejected by the checks – review it carefully)"),
+    "similar": ("Use similar translation", "The translation of a very similar string (check the differences)"),
 }
 
 
@@ -49,6 +54,8 @@ def row_model(r: dict) -> str:
     m = r.get("model") or ""
     return NO_MODEL if m == LEGACY else m
 
+
+SYNC_INDEX_MAX = 20_000       # build a reuse index for up to this many translated strings on the GUI thread (~0.4 s)
 
 class CompactEdit(QPlainTextEdit):
     """A text editor that asks for about ``lines`` lines (QPlainTextEdit's default hint is ~12 lines);
@@ -170,11 +177,14 @@ def model_info(r: dict) -> str:
         text += " (assigned afterwards – the real model is unknown)"
     if r.get("revalidated"):
         text += " (accepted later: the output passes the current checks)"
+    if model == REUSE and r.get("reused_from"):
+        text += f" · reused from: {r['reused_from']}"
     return text
 
 
 def context_text(r: dict) -> str:
-    """The "Context:" value; grammar rule lines are explained (the raw value is just "rule")."""
+    """The "Context:" value; grammar rule lines and list items are explained (the raw values are
+    just "rule" / "list")."""
     ctx = r.get("context") or ""
     if ctx == "rule":
         kw, where = r.get("rule_keyword") or "", r.get("def") or ""
@@ -182,6 +192,9 @@ def context_text(r: dict) -> str:
         if kw:
             text += f" – defines [{kw}]"
         return text + (f" ({where})" if where else "")
+    if ctx == "list":
+        where = r.get("def") or ""
+        return "list item – one text of a list (e.g. opinions, tips)" + (f" ({where})" if where else "")
     return ctx or "–"
 
 
@@ -196,8 +209,9 @@ def attempt_info(r: dict) -> str:
     return f"{text} ({r.get('status')})"
 
 
-def row_fields(e: dict, source: str = "") -> dict:
-    """Row values (as in Workspace.strings) of a memory entry for ``source``."""
+def row_fields(e: dict, source: str = "", row: dict | None = None) -> dict:
+    """Row values (as in Workspace.strings) of a memory entry for ``source``. ``row``: the current
+    row, whose similar-string suggestion (computed by the workspace) is kept."""
     status = e.get("status", "open")
     done = status in DONE
     fields = {"translation": e.get("dst", ""), "status": status,
@@ -207,7 +221,10 @@ def row_fields(e: dict, source: str = "") -> dict:
             "backfilled": bool(e.get("backfilled")),
             "previous": dict(e.get("previous") or {}), "suggestion": e.get("suggestion", ""),
             "last_output": e.get("last_output", ""), "refused_by": list(e.get("refused_by", [])),
-            "revalidated": bool(e.get("revalidated"))}
+            "revalidated": bool(e.get("revalidated")), "reused_from": e.get("reused_from", "")}
+    if not done:
+        fields["similar"] = (row or {}).get("similar", "")
+        fields["similar_source"] = (row or {}).get("similar_source", "")
     fields["suggestion_source"], fields["suggestion_text"] = _suggestion({**fields, "source": source})
     return fields
 
@@ -260,6 +277,8 @@ class ReviewFilter(QSortFilterProxyModel):
 
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex | QPersistentModelIndex) -> bool:
         model: ReviewModel = self.sourceModel()  # type: ignore[assignment]
+        if self._status == ALL and not self._package and self._model is None:     # search only (fast path)
+            return not self._text or self._text in model._haystack[source_row]
         r = model.row_dict(source_row)
         if self._status == ATTENTION:
             if r["status"] not in ATTENTION_STATUSES:
@@ -284,7 +303,16 @@ class ReviewWindow(QWidget):
         self.ws, self.packages = workspace, packages
         self.setWindowTitle(f"Review translations – {workspace.plugin.name}")
         self.resize(1100, 750)
-        self.model = ReviewModel(workspace.strings(packages), self)
+        # similar translated strings are looked up per shown row (all 100k at once take long)
+        self.model = ReviewModel(workspace.strings(packages, similar=False), self)
+        self._similar_lookup = None                # Workspace.similar_snapshot, made on first use
+        self._similar_job: Job | None = None       # builds a large reuse index off the GUI thread
+        self._similar_checked: set[int] = set()    # source rows looked up already
+        # source rows built without memory entry (as no entry); _sync_rows_from_memory skips them
+        # while they still have none
+        entries = workspace.memory.entries
+        self._no_entry = {i for i in range(self.model.rowCount())
+                          if not entries.get(text_hash(self.model.row_dict(i)["source"]))}
         self.proxy = ReviewFilter(self)
         self.proxy.setSourceModel(self.model)
         self._current: int | None = None          # source row shown in the editor
@@ -350,6 +378,7 @@ class ReviewWindow(QWidget):
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.setMinimumWidth(160)
         self.search_edit.textChanged.connect(self._on_filter_text)
+        self._search_timer = QTimer(self, singleShot=True, interval=SEARCH_DELAY_MS, timeout=self._apply_search)
         self.package_combo = QComboBox(self)
         self.package_combo.currentTextChanged.connect(self._on_filter_package)
         self.model_combo = QComboBox(self)
@@ -381,6 +410,8 @@ class ReviewWindow(QWidget):
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._context_menu)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        # no sort column before sorting is enabled: enabling would sort all rows by column 0 first
+        self.table.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
         self.table.setSortingEnabled(True)
         self.table.sortByColumn(-1, Qt.SortOrder.AscendingOrder)
         self.table.setWordWrap(False)
@@ -523,7 +554,8 @@ class ReviewWindow(QWidget):
         self.model_combo.clear()
         self.model_combo.addItem("All models", ALL_MODELS)
         for model, n in sorted(self.model.models().items(), key=lambda kv: (-kv[1], kv[0])):
-            self.model_combo.addItem(model_label(model, n), model)
+            label = f"reused translations ({n:,})" if model == REUSE else model_label(model, n)
+            self.model_combo.addItem(label, model)
         index = self.model_combo.findData(current) if current is not None else 0
         self.model_combo.setCurrentIndex(max(index, 0))
         self.model_combo.blockSignals(False)
@@ -547,7 +579,13 @@ class ReviewWindow(QWidget):
         self._apply_filter(self.proxy.set_status, status)
 
     def _on_filter_text(self, text: str) -> None:
+        if self.model.rowCount() >= SEARCH_DELAY_ROWS:      # filtering 100k rows per keystroke: wait for a pause
+            self._search_timer.start()
+            return
         self._apply_filter(self.proxy.set_text, text)
+
+    def _apply_search(self) -> None:
+        self._apply_filter(self.proxy.set_text, self.search_edit.text())
 
     def _on_filter_package(self, package: str) -> None:
         self._apply_filter(self.proxy.set_package, package)
@@ -676,12 +714,16 @@ class ReviewWindow(QWidget):
         if not self._resolve_unsaved():
             event.ignore()
             return
+        if self._similar_job is not None:
+            while not self._similar_job.wait(100):  # a running QThread must not be destroyed (~1-2 s)
+                pass
         super().closeEvent(event)
 
     def _show_row(self, source_row: int | None) -> None:
         if source_row is not None and source_row == self._current and self.current_row() is not None:
             return
         self._current = source_row
+        self._fill_similar(source_row)
         r = self.current_row()
         self.source_edit.setPlainText(r["source"] if r else "")
         self.translation_edit.setPlainText((r.get("translation") or "") if r else "")
@@ -689,6 +731,47 @@ class ReviewWindow(QWidget):
         self._show_info(r)
         for b in (self.save_btn, self.reset_btn, self.next_btn, self.translation_edit, self.retranslate_btn):
             b.setEnabled(r is not None)
+
+    def _fill_similar(self, source_row: int | None) -> None:
+        """Look up a very similar translated string for a row without translation or better
+        suggestion (as Workspace.strings does with similar=True), once per row."""
+        if source_row is None or source_row in self._similar_checked:
+            return
+        r = self.model.row_dict(source_row)
+        if r["status"] in DONE or r.get("suggestion_source"):
+            self._similar_checked.add(source_row)
+            return
+        if self._similar_lookup is None:
+            if self._similar_job is not None:
+                return                             # the index is being built: filled in when ready
+            try:
+                if self.ws.reuse_index_pending() > SYNC_INDEX_MAX:
+                    self._start_similar_job()
+                    return
+                self._similar_lookup = self.ws.similar_snapshot()
+            except WorkspaceError:
+                self._similar_lookup = lambda _source: None
+        self._similar_checked.add(source_row)
+        m = self._similar_lookup(r["source"])
+        if m is not None:                          # not shown in the table: no dataChanged needed
+            r["similar"], r["similar_source"] = m.translation, m.source
+            r["suggestion_source"], r["suggestion_text"] = _suggestion(r)
+
+    def _start_similar_job(self) -> None:
+        """Build the reuse index (seconds for 100k translated strings) in a worker."""
+        ws = self.ws
+        job = Job(lambda log, should_stop: ws.similar_snapshot())
+        job.done.connect(self._on_similar_ready)
+        job.failed.connect(lambda _message: self._on_similar_ready(lambda _source: None))
+        self._similar_job = job
+        job.start()
+
+    def _on_similar_ready(self, lookup) -> None:
+        self._similar_lookup = lookup
+        cur = self._current
+        if cur is not None and cur not in self._similar_checked:
+            self._fill_similar(cur)
+            self._show_info(self.current_row())
 
     def _show_info(self, r: dict | None) -> None:
         r = r or {}
@@ -704,7 +787,13 @@ class ReviewWindow(QWidget):
         else:
             self.previous_label.setText("–")
         self._editor_form.setRowVisible(self.previous_label, self.previous_label.text() != "–")
-        self.suggestion_label.setText(r.get("suggestion") or "–")
+        if r.get("suggestion"):
+            self.suggestion_label.setText(r["suggestion"])
+        elif r.get("similar") and r.get("status") not in DONE:
+            self.suggestion_label.setText(f"{r['similar']}  (translation of the similar string: "
+                                          f"{r.get('similar_source', '')})")
+        else:
+            self.suggestion_label.setText("–")
         self.last_output_label.setText(r.get("last_output") or "–")
         for label in (self.refused_label, self.suggestion_label, self.last_output_label):
             self._editor_form.setRowVisible(label, label.text() != "–")      # empty rows take no room
@@ -806,15 +895,25 @@ class ReviewWindow(QWidget):
     def _sync_rows_from_memory(self) -> None:
         """After a save merged entries from another process, show them in the other rows too."""
         current = self._current
+        entries = self.ws.memory.entries
+        no_entry = self._no_entry
         self._syncing = True
         try:
             for i in range(self.model.rowCount()):
                 if i == current:
                     continue
                 row = self.model.row_dict(i)
-                e = self.ws.memory.get(row["source"]) or {}
+                h = text_hash(row["source"])
+                e = entries.get(h)
+                if not e:
+                    if i in no_entry:              # no entry then and now: nothing can have changed
+                        continue
+                    no_entry.add(i)
+                    e = {}
+                else:
+                    no_entry.discard(i)
                 status, dst = e.get("status", "open"), e.get("dst", "")
-                fields = row_fields(e, row["source"])
+                fields = row_fields(e, row["source"], row)
                 if any(row.get(k) != v for k, v in fields.items()):
                     self.model.update_row(i, **fields)
         finally:
@@ -829,7 +928,8 @@ class ReviewWindow(QWidget):
             e = self.ws.memory.get(self.model.row_dict(self._current)["source"]) or {}
             self._syncing = True
             try:
-                self.model.update_row(self._current, **row_fields(e, self.model.row_dict(self._current)["source"]))
+                cur = self.model.row_dict(self._current)
+                self.model.update_row(self._current, **row_fields(e, cur["source"], cur))
             finally:
                 self._syncing = False
             row, self._current = self._current, None
@@ -887,7 +987,7 @@ class ReviewWindow(QWidget):
         e = self.ws.memory.get(source) or {}
         self._syncing = True                       # the row may leave the filter; keep the editor on it
         try:
-            self.model.update_row(row, **row_fields(e, source))
+            self.model.update_row(row, **row_fields(e, source, self.model.row_dict(row)))
         finally:
             self._syncing = False
         proxy_row = self._proxy_of(row)

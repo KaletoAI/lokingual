@@ -217,3 +217,30 @@ def test_review_opens_on_all_without_problems(qtbot, workspace):
     from lokingual.gui.review_window import ReviewWindow, ALL
     w = ReviewWindow(workspace, None); qtbot.addWidget(w)
     assert w.status_combo.currentData() == ALL
+
+
+def test_close_waits_for_reuse_check_only(qtbot, workspace, monkeypatch):
+    """Closing while only a reuse check runs (no translation) stops it and waits, without asking."""
+    real = Workspace.reuse_report
+
+    def slow(self, *a, should_stop=lambda: False, **kw):
+        t = time.monotonic()
+        while time.monotonic() - t < 1.0 and not should_stop():
+            time.sleep(0.01)
+        return real(self, *a, should_stop=should_stop, **kw)
+
+    monkeypatch.setattr(Workspace, "reuse_report", slow)
+    monkeypatch.setattr(mw.MainWindow, "_confirm_cancel", lambda self: pytest.fail("must not ask"))
+    win = mw.MainWindow(workspace.cfg)
+    qtbot.addWidget(win)
+    qtbot.waitUntil(lambda: not win.is_busy(), timeout=10000)
+    win.open_translate()
+    dialog = next(d for d in win._dialogs if hasattr(d, "_reuse_jobs"))
+    jobs = [j for j in dialog._reuse_jobs if j.is_running()]
+    assert jobs and not win._running_dialog_jobs()
+    waits = []
+    real_wait = win._wait_for
+    monkeypatch.setattr(win, "_wait_for", lambda job, text: waits.append(text) or real_wait(job, text))
+    assert win.close()
+    assert all(not j.is_running() for j in jobs)
+    assert waits and all(t == "Stopping the reuse check…" for t in waits)

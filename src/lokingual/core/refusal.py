@@ -1,26 +1,104 @@
-"""Detect when a model refuses or returns something that is not a translation."""
+"""Detect when a model refuses or returns something that is not a translation.
+
+Game texts often apologise or say no themselves ("Sorry, [recipient] — I don't know."), and a
+correct translation then contains "Tut mir leid" / "ich kann nicht". So refusal wording is split:
+
+- *strong* wording only a refusing assistant uses (as an AI, content policy, "I can't help with",
+  "nicht übersetzen" …) is a refusal unless the source says the same;
+- *soft* wording (sorry / tut mir leid, I can't / ich kann nicht …) is exempt when the source
+  apologises or negates itself, and is not a refusal when the output otherwise looks like a real
+  translation (keeps all of the source's placeholders, plausible length, does not talk about
+  translating, content, policies, AI or guidelines).
+"""
 from __future__ import annotations
 
 import re
 
-_PATTERNS = [
-    r"\bI(?:'m| am)? (?:sorry|unable|not able)\b",
-    r"\bI (?:can(?:no|')t|won'?t|will not|must decline|do not feel comfortable)\b",
-    r"\bas an AI\b", r"\bcontent (?:policy|guidelines)\b", r"\bnot (?:appropriate|able to help)\b",
-    r"\bI can(?:no|')t (?:help|assist|translate|provide|create)\b",
-    r"\b(?:es )?tut mir leid\b", r"\bich kann (?:dabei |hier(?:bei)? |das |diese[nrs]? )?(?:nicht|keine)\b",
-    r"\bich werde (?:das |diese[nrs]? )?nicht\b", r"\bnicht (?:helfen|unterstützen|übersetzen)\b",
-    r"\bInhaltsrichtlinien\b", r"\bals KI\b",
+from .masking import placeholders
+
+# "nicht helfen" / "I can't help" are also what a game line saying no to help translates to
+_HELP = [
+    r"\bI (?:can(?:no|')t|won'?t|will not|am unable to|'m unable to) (?:help|assist)\b",
+    r"\bnicht (?:helfen|unterstützen)\b",
 ]
-REFUSAL = re.compile("|".join(_PATTERNS), re.IGNORECASE)
+_STRONG = [
+    r"\bas an AI\b", r"\bals (?:eine )?KI\b", r"\blanguage model\b", r"\bSprachmodell\b",
+    r"\bcontent (?:policy|policies|guidelines)\b", r"\bInhaltsrichtlinien\b",
+    r"\bI (?:must|have to) decline\b", r"\bdo not feel comfortable\b", r"\bnot able to help\b",
+    r"\bI (?:can(?:no|')t|won'?t|will not|am unable to|'m unable to) (?:translate|provide|create)\b",
+    r"\bnicht übersetzen\b",
+]
+_APOLOGY = [
+    r"\bI(?:'m| am)? sorry\b", r"\bI apologi[sz]e\b", r"\b(?:es )?tut mir leid\b",
+    r"\bentschuldig\w*",
+]
+_NEGATION = [
+    r"\bI(?:'m| am)? (?:unable|not able)\b",
+    r"\bI (?:can(?:no|')t|won'?t|will not)\b",
+    r"\bich kann (?:dabei |hier(?:bei)? |das |dies |diese[nrs]? )?(?:nicht|keine)\b",
+    r"\bich werde (?:das |dies |diese[nrs]? )?nicht\b", r"\bnot appropriate\b",
+]
+STRONG = re.compile("|".join(_STRONG + _HELP), re.IGNORECASE)
+HELP = re.compile("|".join(_HELP), re.IGNORECASE)
+_HARD = re.compile("|".join(_STRONG), re.IGNORECASE)
+APOLOGY = re.compile("|".join(_APOLOGY), re.IGNORECASE)
+NEGATION = re.compile("|".join(_NEGATION), re.IGNORECASE)
+REFUSAL = re.compile("|".join(_STRONG + _HELP + _APOLOGY + _NEGATION), re.IGNORECASE)   # any refusal wording
+
+# words in a source that make the matching output wording expected
+SOURCE_APOLOGY = re.compile(r"\b(?:sorry|apolog\w*|regret\w*|afraid|forgive|pardon|excuse)\b", re.IGNORECASE)
+SOURCE_NEGATION = re.compile(r"n't\b|\b(?:can ?not|cannot|unable|not|never|no|refuse\w*|decline\w*)\b",
+                             re.IGNORECASE)
+SOURCE_HELP = re.compile(r"\b(?:help\w*|assist\w*|support\w*)\b", re.IGNORECASE)
+# typographic apostrophes (models often write "I’m sorry, I can’t") are matched as ASCII ones
+_APOSTROPHES = str.maketrans({"\u2019": "'", "\u2018": "'", "\u02bc": "'", "\u00b4": "'", "`": "'"})
+# an output talking about the job instead of doing it
+META_TALK = re.compile(r"\b(?:translat\w*|übersetz\w*|content|Inhalt\w*|polic(?:y|ies)|Richtlinie\w*|"
+                       r"guidelines?|AI|KI|assistant|Assistent\w*|request|Anfrage)\b", re.IGNORECASE)
+
+
+def _plain(text: str) -> str:
+    return text.translate(_APOSTROPHES)
+
+
+def _strong_hit(text: str, source: str) -> bool:
+    """Strong refusal wording in ``text`` that the source does not explain. "nicht helfen" /
+    "I can't help" is explained by a source that itself says no to helping ("Can't help you with
+    that, [counterpart].")."""
+    if _HARD.search(text) and not STRONG.search(source):
+        return True
+    return bool(HELP.search(text)) and not STRONG.search(source) \
+        and not (SOURCE_NEGATION.search(source) and SOURCE_HELP.search(source))
+
+
+def _soft_hits(text: str, source: str) -> bool:
+    """Soft refusal wording in ``text`` that the source does not explain."""
+    if APOLOGY.search(text) and not (SOURCE_APOLOGY.search(source) or APOLOGY.search(source)):
+        return True
+    if NEGATION.search(text) and not (SOURCE_NEGATION.search(source) or NEGATION.search(source)):
+        return True
+    return False
 
 
 def looks_like_refusal(text: str, source: str = "") -> bool:
-    """True if ``text`` contains refusal wording that the source does not contain."""
+    """True if ``text`` contains refusal wording that the source does not account for."""
     if not text:
         return False
-    hit = REFUSAL.search(text)
-    return bool(hit) and not REFUSAL.search(source or "")
+    text, source = _plain(text), _plain(source or "")
+    return _strong_hit(text, source) or _soft_hits(text, source)
+
+
+def plausible_translation(source: str, translation: str) -> bool:
+    """The output looks like a real translation of ``source``: the source has placeholders and
+    the output keeps all of them, the length is plausible, and it does not talk about
+    translating, content, policies, AI or guidelines (unless the source does)."""
+    src_ph = placeholders(source)
+    if not src_ph or not src_ph <= placeholders(translation):
+        return False
+    if not 0.4 <= len(translation) / max(len(source), 1) <= 2.5:
+        return False
+    src_meta = {m.lower() for m in META_TALK.findall(source)}
+    return all(m.lower() in src_meta for m in META_TALK.findall(translation))
 
 
 def line_problem(source: str, translation: str) -> str | None:
@@ -29,7 +107,10 @@ def line_problem(source: str, translation: str) -> str | None:
     t = translation.strip()
     if not t:
         return "failed"
-    if looks_like_refusal(t, source):
+    t, source = _plain(t), _plain(source)
+    if _strong_hit(t, source):
+        return "refused"
+    if _soft_hits(t, source) and not plausible_translation(source, t):
         return "refused"
     # wildly different length usually means an explanation instead of a translation
     if len(source) >= 20 and not (0.25 <= len(t) / len(source) <= 4.0):

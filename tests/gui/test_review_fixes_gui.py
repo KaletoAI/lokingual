@@ -110,3 +110,9 @@ def test_rule_context_text():
     assert context_text({"context": "rule", "rule_keyword": "saw", "def": "RulePackDef R1"}) == \
         "grammar rule line – defines [saw] (RulePackDef R1)"
     assert context_text({"context": "label"}) == "label" and context_text({}) == "–"
+
+
+def test_list_context_text():
+    assert context_text({"context": "list", "def": "OpinionDef Opinion_Test"}) == \
+        "list item – one text of a list (e.g. opinions, tips) (OpinionDef Opinion_Test)"
+    assert context_text({"context": "list"}).startswith("list item")

@@ -1,6 +1,7 @@
 """Translatable text units."""
 from __future__ import annotations
 
+import functools
 import hashlib
 import re
 from dataclasses import dataclass, field, fields, asdict
@@ -55,6 +56,7 @@ def rule_refs(text: str) -> list[str]:
     return list(dict.fromkeys(_RULE_REF.findall(text or "")))
 
 
+@functools.lru_cache(maxsize=1 << 18)          # memory lookups hash the same ~100k texts again and again
 def text_hash(text: str) -> str:
     return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
 
@@ -100,7 +102,9 @@ class TextUnit:
 
     @classmethod
     def from_dict(cls, d: dict) -> "TextUnit":
-        known = {f.name for f in fields(cls)}
+        known = _UNIT_FIELDS
+        if known.issuperset(d):
+            return cls(**d)
         return cls(**{k: v for k, v in d.items() if k in known})
 
 
@@ -112,3 +116,6 @@ class ModInfo:
     package_id: str = ""
     author: str = ""
     url: str = ""
+
+
+_UNIT_FIELDS = frozenset(f.name for f in fields(TextUnit))

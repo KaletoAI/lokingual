@@ -15,6 +15,8 @@ DONE = {TRANSLATED, REVIEWED}
 STATUSES = (OPEN, TRANSLATED, REVIEWED, REFUSED, FAILED, STALE)
 TODO = frozenset({OPEN, FAILED, STALE, REFUSED})     # default selection of a translation run
 HUMAN, LEGACY = "human", "legacy"                      # "model" of reviewed / imported entries
+REUSE = "reuse"                                        # "model" of translations taken over from an equal string
+BLOCKED_PREFIX = "[blocked by content policy]"         # last_output of a content-filter block
 
 
 @dataclass
@@ -185,8 +187,8 @@ class TranslationMemory:
                 e["previous"] = {"dst": e["dst"], "status": old_status, "model": e.get("model", ""),
                                  "provider": e.get("provider", "")}
             e["dst"] = dst
-            e.pop("backfilled", None)
-            e.pop("revalidated", None)
+            for k in ("backfilled", "revalidated", "reused_from"):
+                e.pop(k, None)
             e["model"], e["provider"] = model or e.get("model", ""), provider or ""
         e.update(status=status, ts=time.time())
 
@@ -198,8 +200,8 @@ class TranslationMemory:
             e["previous"] = {"dst": e["dst"], "status": e["status"], "model": e.get("model", ""),
                              "provider": e.get("provider", "")}
         e.update(dst=dst, status=REVIEWED, model=HUMAN, provider="", ts=time.time())
-        e.pop("backfilled", None)
-        e.pop("revalidated", None)
+        for k in ("backfilled", "revalidated", "reused_from"):
+            e.pop(k, None)
 
     def reset(self, source: str) -> None:
         """Back to open (e.g. a bad translation); keeps the old text as suggestion."""
@@ -211,7 +213,7 @@ class TranslationMemory:
             self._overwrote[h] = e.get("ts", 0)      # deliberate: the reset beats that review in a merge
         if e.get("dst"):
             e["suggestion"] = e.pop("dst")
-        for k in ("refused_by", "model", "provider", "backfilled", "revalidated"):
+        for k in ("refused_by", "model", "provider", "backfilled", "revalidated", "reused_from"):
             e.pop(k, None)
         e.update(status=OPEN, ts=time.time())
 
@@ -291,28 +293,62 @@ class TranslationMemory:
                 n += 1
         return n
 
-    def revalidate(self, checker) -> int:
-        """Re-check failed entries against the current rules: an entry whose ``last_output`` now
+    def revalidate(self, checker, refused_checker=None) -> int:
+        """Re-check entries against the current rules: a failed entry whose ``last_output`` now
         passes ``checker(source, output) -> bool`` becomes translated with it (model/provider =
-        the attempt that produced it, marked ``revalidated``). Outputs at the 500 character cut
-        may be truncated and are skipped. Returns the number of promoted entries (save() after)."""
+        the attempt that produced it, marked ``revalidated``). With ``refused_checker`` the same is
+        done for refused entries (a false refusal, e.g. a game text that apologises itself);
+        outputs of a content-policy block ("[blocked by content policy] …") are never promoted.
+        A promoted refusal drops ``refused_by`` (all of it: the refusal is known to be false), so
+        the string is no longer kept away from those models. Outputs at the 500 character cut may
+        be truncated and are skipped. Returns the number of changed entries (save() after)."""
         n = 0
         for e in self.entries.values():
-            out, src = e.get("last_output") or "", e.get("src")
-            if e.get("status") != FAILED or not out or not src or len(out) >= 500:
+            out, src, status = e.get("last_output") or "", e.get("src"), e.get("status")
+            if status == TRANSLATED and e.get("revalidated") and e.get("refused_by") \
+                    and refused_checker is not None and out and out == e.get("dst") and src \
+                    and refused_checker(src, out):
+                e.pop("refused_by")           # promoted before refused_by was cleared (see below)
+                n += 1
                 continue
-            if not checker(src, out):
+            if status == FAILED:
+                check = checker
+            elif status == REFUSED and refused_checker is not None:
+                if out.startswith(BLOCKED_PREFIX):
+                    continue
+                check = refused_checker
+            else:
+                continue
+            if not out or not src or len(out) >= 500 or not check(src, out):
                 continue
             if "last_output_model" in e:
                 model, provider = e["last_output_model"], e.get("last_output_provider", "")
             else:                                     # older memory: best guess
                 model, provider = e.get("attempt_model") or e.get("model", ""), \
                     e.get("attempt_provider") or e.get("provider", "")
+            if status == REFUSED:
+                # the refusals were judged by the old, wrong rule (only the last output is kept,
+                # so the other models' "refusals" cannot be re-checked): none of them stands
+                e.pop("refused_by", None)
             e.update(dst=out, status=TRANSLATED, model=model, provider=provider, revalidated=True,
                      ts=time.time())
             e.pop("backfilled", None)
+            e.pop("reused_from", None)
             n += 1
         return n
+
+    def reuse(self, source: str, dst: str, reused_from: str) -> bool:
+        """Take over the translation of the (equivalent) string ``reused_from`` for ``source``:
+        translated, model "reuse". Never touches translated/reviewed entries. True if applied."""
+        h = text_hash(source)
+        e = self.entries.get(h)
+        if e and e.get("status") in DONE:
+            return False
+        e = self.entries.setdefault(h, {"src": source})
+        e.update(dst=dst, status=TRANSLATED, model=REUSE, provider="", reused_from=reused_from, ts=time.time())
+        for k in ("backfilled", "revalidated"):
+            e.pop(k, None)
+        return True
 
     def counts(self, units: Iterable[TextUnit]) -> dict[str, int]:
         c = {s: 0 for s in STATUSES}

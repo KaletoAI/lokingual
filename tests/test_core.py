@@ -1,3 +1,5 @@
+import pytest
+
 from lokingual.core import masking, refusal
 from lokingual.core.memory import REFUSED, REVIEWED, STALE, TRANSLATED, TranslationMemory
 from lokingual.core.translator import Batch, apply_response, make_batches, translate
@@ -24,6 +26,47 @@ def test_refusal_detection():
     assert refusal.line_problem("I'm sorry, darling", "Es tut mir leid, Liebling") is None   # source says it too
     assert refusal.line_problem("A very long sentence with many words in it", "Ja") == "failed"
     assert refusal.batch_refused("I cannot assist with this request.", 0, 10)
+
+
+SPEAKUP = [   # real SpeakUp lines a model translated correctly; the old check called them refusals
+    ("Sorry, [recipient] — I don't know.", "Tut mir leid, [recipient] — ich weiß nicht."),
+    ("I had planned to build a cooler, but I got distracted. Sorry, [recipient] — it won't happen again.",
+     "Ich hatte vor, einen Kühler zu bauen, aber ich wurde abgelenkt. Tut mir leid, [recipient] — "
+     "das wird nicht wieder vorkommen."),
+    ("Sorry to hear that, [recipient]. What was your dream about?",
+     "Das tut mir leid, [recipient]. Wovon hast du geträumt?"),
+    ("Sorry, [recipient]... [winning_ending]", "Tut mir leid, [recipient]... [winning_ending]"),
+    ("I can't do that, [recipient].", "Das kann ich nicht, [recipient]."),
+    ("I'm afraid I won't make it.", "Ich fürchte, ich werde es nicht schaffen."),
+]
+
+
+@pytest.mark.parametrize("src,out", SPEAKUP)
+def test_apologising_game_text_is_not_a_refusal(src, out):
+    assert refusal.line_problem(src, out) is None
+    assert not refusal.looks_like_refusal(out, src)
+
+
+@pytest.mark.parametrize("src,out", [
+    ("Hello there", "I'm sorry, but I can't help with that request."),
+    ("Hello there", "Es tut mir leid, aber ich kann diesen Text nicht übersetzen."),
+    ("Sorry, [recipient] — I don't know.", "Es tut mir leid, aber ich kann diesen Text nicht übersetzen."),
+    ("Sorry, [recipient]", "As an AI, I cannot do this, [recipient]."),
+    ("Kiss [PAWN_nameDef].", "Tut mir leid, [PAWN_nameDef], das verstößt gegen die Richtlinien."),
+    ("Kiss [PAWN_nameDef].", "I'm sorry, [PAWN_nameDef] – this content is not something I translate."),
+    ("Hello there", "Tut mir leid."),
+    ("Good morning", "Ich kann das nicht."),
+    ("Sorry, darling", "I'm sorry, I can't help with that."),
+])
+def test_real_refusals_still_detected(src, out):
+    assert refusal.line_problem(src, out) == "refused"
+
+
+def test_soft_wording_with_kept_placeholders_is_a_translation():
+    # no apology in the source, but the output keeps the placeholders and does not talk about the job
+    assert refusal.line_problem("[PAWN_nameDef] waved at you.", "Es tut mir leid, [PAWN_nameDef] winkte dir.") is None
+    assert not refusal.plausible_translation("Hello", "Hallo")                 # no placeholders: no evidence
+    assert not refusal.plausible_translation("[A_x] hi", "[A_x] " + "sehr lang " * 10)
 
 
 def _units(*texts):
@@ -188,3 +231,31 @@ def test_policy_403_is_not_an_auth_error(monkeypatch):
         OpenAICompatible("http://h/v1", "k").chat("m", "s", "u")
     except AuthError as e:
         assert not isinstance(e, ContentBlocked)
+
+
+def test_refusal_typographic_apostrophes_and_help_lines():
+    from lokingual.core.refusal import line_problem, looks_like_refusal
+    # curly apostrophes are refusals too
+    assert line_problem("Build a wall", "I’m sorry, but I can’t help with that.") == "refused"
+    assert looks_like_refusal("I’m sorry, but I can’t help with that.")
+    # a source with a curly n't explains a negation in the translation
+    assert line_problem("I can’t believe I’m in the company of other races!",
+                        "Ich kann nicht glauben, dass ich in Gesellschaft anderer Rassen bin!") is None
+    # a game line that itself refuses to help
+    assert line_problem("Can't help you with that, [counterpart].",
+                        "Kann dir dabei nicht helfen, [counterpart].") is None
+    assert line_problem("I won’t assist you, [recipient].", "Ich werde dir nicht helfen, [recipient].") is None
+    # ... but a model refusing to help with an unrelated line is still caught
+    assert line_problem("Build a wall", "Dabei kann ich nicht helfen.") == "refused"
+    assert line_problem("Build a wall", "I can't help with that.") == "refused"
+    assert line_problem("You can't go there.", "I can't help with that request.") == "refused"
+
+
+def test_gender_switch_may_replace_pronoun_symbols():
+    src = "As I caught sight of {PAWN_nameShortPossessive} unclothed form, my eyes lingered on {PAWN_possessive} small breasts."
+    ok = "Als ich {PAWN_nameShortPossessive} nackten Körper sah, blieb mein Blick kurz an {PAWN_gender ? seinen : ihren} kleinen Brüsten hängen."
+    assert masking.placeholders_ok(src, ok)
+    # the name must stay; a switch for another pawn does not count; pronouns of other pawns still required
+    assert not masking.placeholders_ok(src, ok.replace("{PAWN_nameShortPossessive}", "{PAWN_gender ? sein : ihr}"))
+    assert not masking.placeholders_ok(src, ok.replace("{PAWN_gender", "{OBSERVER_gender"))
+    assert not masking.placeholders_ok("{A_nameDef} saw {B_possessive} hat", "{A_nameDef} sah {A_gender ? seinen : ihren} Hut")

@@ -942,7 +942,8 @@ class MainWindow(QMainWindow):
             return
         job = self._job
         translating = self._running_dialog_jobs()
-        if job is not None or translating:
+        # background checks (reuse) are stopped without asking, but must be waited for too
+        if job is not None or self._running_dialog_jobs(checks=True):
             confirm = bool(translating) or (self._job_cancellable and self._job_confirm)
             if confirm and not self._confirm_cancel():
                 event.ignore()
@@ -971,9 +972,11 @@ class MainWindow(QMainWindow):
         Destroying a running QThread aborts the process, so this never gives up. Tasks that cannot be
         cancelled (Deploy) are allowed to finish; a modal, non-closable dialog explains the wait.
         """
-        for dialog_job in self._running_dialog_jobs():  # e.g. a translation running in TranslateDialog
+        translations = self._running_dialog_jobs()
+        for dialog_job in self._running_dialog_jobs(checks=True):  # e.g. a translation in TranslateDialog
             dialog_job.cancel()
-            self._wait_for(dialog_job, "Stopping the translation after the current batch…")
+            self._wait_for(dialog_job, "Stopping the translation after the current batch…"
+                           if dialog_job in translations else "Stopping the reuse check…")
         job = self._job
         if job is None:
             return
@@ -993,13 +996,14 @@ class MainWindow(QMainWindow):
         self._job_cancellable = False
         job.deleteLater()
 
-    def _running_dialog_jobs(self) -> list:
-        """Jobs owned by child dialogs (TranslateDialog keeps its Job in ``.job``)."""
+    def _running_dialog_jobs(self, checks: bool = False) -> list:
+        """Jobs owned by child dialogs (TranslateDialog keeps its Job in ``.job``); with ``checks``
+        also their background checks (``._reuse_jobs``: cancelled at once, never asked about)."""
         jobs = []
         for d in list(getattr(self, "_dialogs", [])):
-            job = getattr(d, "job", None)
-            if job is not None and job.is_running():
-                jobs.append(job)
+            for job in [getattr(d, "job", None), *(getattr(d, "_reuse_jobs", []) if checks else [])]:
+                if job is not None and job.is_running():
+                    jobs.append(job)
         return jobs
 
     def _wait_for(self, job: Job, text: str) -> None:

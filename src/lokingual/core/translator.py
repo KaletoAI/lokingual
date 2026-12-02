@@ -10,15 +10,19 @@ from typing import Callable
 
 from . import masking, refusal
 from .llm import AuthError, BadRequest, ContentBlocked, OpenAICompatible, ProviderError, Usage
-from .memory import FAILED, REFUSED, TRANSLATED, Selection, TranslationMemory
+from .memory import BLOCKED_PREFIX, FAILED, REFUSED, TRANSLATED, Selection, TranslationMemory
 from .rules import RuleIndex
 
 PROMPT = ("Translate texts from game mods ({audience}) into {language}. "
           "Input: one line per text, ID<TAB>text. Reply ONLY with the same lines as ID<TAB>translation, "
           "no other words. Keep everything inside [] and {{}}, every \\n and every <br> exactly. "
-          "Keep lowercase starts lowercase. A first line starting with # is context only "
-          "(translations of [terms] used in the texts): use it for consistent wording, never output it.")
+          "Keep lowercase starts lowercase. Lines starting with # are context only "
+          "(translations of [terms] used in the texts, similar texts translated before): use them for "
+          "consistent wording, never output them.")
 CONTEXT_HEAD = "# Terms already translated (context only, do not output this line): "
+SIMILAR_HEAD = "# Similar translated (context only, do not output this line): "
+CONTEXT_CHARS = 600            # budget of all context lines of a batch (terms first, then similar texts)
+MAX_SIMILAR = 2                # similar translated texts per batch
 _LINE = re.compile(r"^\s*([0-9a-z]+)\s*(?:\t|\s\|\s|:\s|\s{2,})(.*)$")
 
 
@@ -26,8 +30,40 @@ def estimate_tokens(text: str) -> int:
     return int(len(text) / 3.5) + 1
 
 
+def similar_line(sources: list[str], similar, used: int = 0, target: str = "") -> str:
+    """'# Similar translated …: EN: x => DE: y; …' with up to MAX_SIMILAR of the best similar
+    translated texts of ``sources`` (``similar(source) -> Match | None``), within what is left of
+    CONTEXT_CHARS after ``used`` characters of other context ("" when nothing fits)."""
+    if similar is None:
+        return ""
+    found = {}
+    for src in sources:
+        m = similar(src)
+        if m is not None and m.source not in found and m.source != src:
+            found[m.source] = m
+    budget = CONTEXT_CHARS - used - len(SIMILAR_HEAD)
+    parts = []
+    for m in sorted(found.values(), key=lambda m: -m.score):
+        part = f"EN: {masking.to_line(m.source)} => {target or 'translation'}: {masking.to_line(m.translation)}"
+        if len(part) + 2 > budget:
+            continue
+        parts.append(part)
+        budget -= len(part) + 2
+        if len(parts) >= MAX_SIMILAR:
+            break
+    return SIMILAR_HEAD + "; ".join(parts) if parts else ""
+
+
+def batch_payload(batch: "Batch", rules, memory, similar=None, target: str = "") -> str:
+    """The user message of a batch with its context lines (terms, similar translated texts)."""
+    ctx = rules.context(batch.sources, memory) if rules is not None else ""
+    used = len(CONTEXT_HEAD) + len(ctx) if ctx else 0
+    return batch.payload(ctx, similar_line(batch.sources, similar, used, target))
+
+
 def _split_blocked(batch: "Batch", error: Exception, provider, model: str, system: str, rules, memory,
-                   provider_name: str, include_reviewed: bool, outcomes: dict, log) -> tuple[int, int, int, Usage]:
+                   provider_name: str, include_reviewed: bool, outcomes: dict, log,
+                   similar=None, target: str = "") -> tuple[int, int, int, Usage]:
     """A content filter blocked the whole batch, usually because of one or a few texts. Halve
     it until the blocked texts stand alone: those become REFUSED (a refusal by this model),
     the others are translated normally."""
@@ -38,7 +74,7 @@ def _split_blocked(batch: "Batch", error: Exception, provider, model: str, syste
         items = stack.pop()
         if len(items) == 1:
             src = items[0][1]
-            memory.set(src, f"[blocked by content policy] {error}", REFUSED, model, provider_name)
+            memory.set(src, f"{BLOCKED_PREFIX} {error}", REFUSED, model, provider_name)
             outcomes[src] = REFUSED
             ref += 1
             continue
@@ -46,7 +82,7 @@ def _split_blocked(batch: "Batch", error: Exception, provider, model: str, syste
         for part in (items[:half], items[half:]):
             sub = Batch(part)
             try:
-                answer, usage = provider.chat(model, system, sub.payload(rules.context(sub.sources, memory)))
+                answer, usage = provider.chat(model, system, batch_payload(sub, rules, memory, similar, target))
             except ContentBlocked as e:
                 error = e
                 stack.append(part)
@@ -64,10 +100,14 @@ def _split_blocked(batch: "Batch", error: Exception, provider, model: str, syste
 class Batch:
     items: list[tuple[str, str, str, dict]]          # (id, source, masked, inverse)
 
-    def payload(self, context: str = "") -> str:
-        """The user message: optional context header line (not an item), then ID<TAB>text lines."""
-        body = "\n".join(f"{i}\t{m}" for i, _, m, _ in self.items)
-        return f"{CONTEXT_HEAD}{masking.to_line(context)}\n{body}" if context else body
+    def payload(self, context: str = "", similar: str = "") -> str:
+        """The user message: optional context lines (terms, then similar translated texts; not
+        items), then ID<TAB>text lines."""
+        lines = [f"{CONTEXT_HEAD}{masking.to_line(context)}"] if context else []
+        if similar:
+            lines.append(masking.to_line(similar))
+        lines += [f"{i}\t{m}" for i, _, m, _ in self.items]
+        return "\n".join(lines)
 
     @property
     def sources(self) -> list[str]:
@@ -107,6 +147,30 @@ def plan_batches(texts: list[str], token_budget: int, rules: RuleIndex | None = 
     for level in rules.plan(texts, memory):
         out += make_batches(level, token_budget)
     return out
+
+
+def text_cost(text: str) -> int:
+    """Tokens a text takes in a batch (its masked line + ID); what make_batches packs by."""
+    return estimate_tokens(masking.to_line(masking.mask(text)[0])) + 3
+
+
+def count_batches(texts: list[str], token_budget: int, rules: RuleIndex | None = None,
+                  memory: TranslationMemory | None = None, cost=text_cost) -> int:
+    """len(plan_batches(texts, token_budget, rules, memory)) without building the batches;
+    ``cost(text)`` may be a cached text_cost."""
+    levels = rules.plan(texts, memory) if rules and memory is not None else [texts]
+    total = 0
+    for level in levels:
+        n, cur = 0, False
+        for text in level:
+            t = cost(text)
+            if cur and n + t > token_budget:
+                total += 1
+                n = 0
+            cur = True
+            n += t
+        total += cur
+    return total
 
 
 def make_batches(texts: list[str], token_budget: int) -> list[Batch]:
@@ -172,7 +236,7 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
               should_stop: Callable[[], bool] = lambda: False, max_tokens: int | None = None,
               on_batch: Callable[[RunStats, int, int, str], None] | None = None,
               selection: Selection | None = None, provider_name: str = "",
-              rules: RuleIndex | None = None) -> RunStats:
+              rules: RuleIndex | None = None, similar: Callable | None = None, target: str = "") -> RunStats:
     """Translate the texts ``selection`` picks (default: open/failed/stale/refused). With several
     ``models`` each one gets what the previous ones refused (fallback chain; GUI/CLI pass one).
     Results are recorded with ``model`` and ``provider_name``.
@@ -182,7 +246,9 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
     every batch for progress displays (``batch_count`` = batches this run will send).
 
     ``rules`` (default: built from ``units``) orders grammar building blocks before the
-    sentences that use them and adds their current translations as a context line."""
+    sentences that use them and adds their current translations as a context line.
+    ``similar(source) -> reuse.Match | None`` adds up to MAX_SIMILAR similar translated texts per
+    batch as a second context line ("EN: … => ``target``: …")."""
     system = PROMPT.format(language=language, audience=audience)
     stats = RunStats(provider=provider_name)
     selection = selection or Selection()
@@ -219,7 +285,7 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
                 memory.save()
                 return finish()
             try:
-                answer, usage = provider.chat(model, system, b.payload(rules.context(b.sources, memory)))
+                answer, usage = provider.chat(model, system, batch_payload(b, rules, memory, similar, target))
                 ok, ref, bad = apply_response(b, answer, memory, model, provider_name,
                                               selection.include_reviewed, outcomes)
             except (AuthError, BadRequest):
@@ -229,7 +295,8 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
                 log(f"  batch {n}/{len(plan)}: blocked by the provider's content policy – "
                     f"splitting it to find the blocked texts")
                 ok, ref, bad, usage = _split_blocked(b, e, provider, model, system, rules, memory,
-                                                     provider_name, selection.include_reviewed, outcomes, log)
+                                                     provider_name, selection.include_reviewed, outcomes, log,
+                                                     similar, target)
             except ProviderError as e:
                 log(f"  batch {n}/{len(plan)}: {e} – skipped, will be retried next run")
                 if on_batch:                          # progress still moves on (stats unchanged)

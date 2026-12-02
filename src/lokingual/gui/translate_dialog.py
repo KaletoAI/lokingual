@@ -9,7 +9,7 @@ from __future__ import annotations
 import html
 from dataclasses import dataclass, field
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QCoreApplication, Qt, Signal
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QLabel,
                                QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
@@ -26,6 +26,7 @@ NO_PROVIDER_TEXT = "No LLM provider configured – open Settings to add one."
 STATUS_CHOICES = ((OPEN, "Open"), (FAILED, "Failed"), (STALE, "Stale"), (REFUSED, "Refused"),
                   (TRANSLATED, "Translated"), (REVIEWED, "Reviewed"))
 MODEL_ROLE = Qt.ItemDataRole.UserRole + 2
+REUSE_GRACE_MS = 150               # wait this long for the reuse check before showing "checking…"
 REASONING_WARN_SHARE = 0.3          # warn when reasoning tokens exceed this share of the output tokens
 REASONING_WARNING = ("This model spends most output tokens on reasoning. Turn reasoning off: "
                      "Settings > Providers > Test reasoning…, then Mode: Off.")
@@ -74,9 +75,11 @@ class TranslateDialog(QDialog):
         self.last_result: RunResult | None = None
         self.setWindowTitle("Translate" if self.texts is None else "Re-translate selected strings")
         self.resize(700, 760)
+        self._constructing = True                  # filling the widgets: estimate once at the end
         self._build_ui()
         self._fill_providers()
         self._fill_models()
+        self._constructing = False
         self._update_estimate()
         self._set_running(False)
 
@@ -166,6 +169,22 @@ class TranslateDialog(QDialog):
         self.model_list.setMaximumHeight(100)
         self.model_list.itemChanged.connect(lambda _i: self._update_estimate())
         lay.addWidget(self.model_list)
+        reuse_row = QHBoxLayout()
+        self.reuse_label = QLabel()
+        self.reuse_label.setWordWrap(True)
+        self.reuse_label.setToolTip("Strings that equal an already translated one after normalising (case, spaces, "
+                                    "trailing punctuation, pawn placeholder names) can take over its translation. "
+                                    "Very similar translated strings are sent to the model as context.")
+        self.reuse_btn = QPushButton("Apply reuse", clicked=self.apply_reuse)
+        self.reuse_btn.setAutoDefault(False)
+        self.reuse_btn.setToolTip("Take over the existing translations for the equal strings (asks first). "
+                                  "They are marked with the model \"reuse\" in the review.")
+        reuse_row.addWidget(self.reuse_label, 1)
+        reuse_row.addWidget(self.reuse_btn)
+        lay.addLayout(reuse_row)
+        self._reuse = None                             # last ReuseReport
+        self.reuse_job: Job | None = None              # the running reuse check (latest selection)
+        self._reuse_jobs: list[Job] = []               # all reuse checks whose thread may still run
         self._status_row_widgets = [self.status_checks[s] for s in self.status_checks]
         self._setup_selected_mode()
         return box
@@ -432,12 +451,13 @@ class TranslateDialog(QDialog):
         """(texts, batches, texts per batch, input tokens) of the current selection, None if unknown."""
         return self._plan
 
-    def _update_plan(self) -> None:
-        if not hasattr(self, "plan_label"):
+    def _update_plan(self, texts: list[str] | None = None) -> None:
+        """``texts``: the strings of the selection when the caller has them already."""
+        if not hasattr(self, "plan_label") or self._constructing:
             return
         provider = self.provider() if self.provider_info() is not None else None
         try:
-            self._plan = self.ws.batch_plan(self.selection(), provider, self.batch_tokens())
+            self._plan = self.ws.batch_plan(self.selection(), provider, self.batch_tokens(), texts=texts)
         except WorkspaceError:
             self._plan = None
         if self._plan is None:
@@ -549,7 +569,7 @@ class TranslateDialog(QDialog):
         return text
 
     def _update_estimate(self) -> None:
-        if not hasattr(self, "model_list"):
+        if not hasattr(self, "model_list") or self._constructing:
             return
         what = ", ".join(self.packages) if self.packages else "all packages"
         if self.texts is not None:
@@ -559,7 +579,8 @@ class TranslateDialog(QDialog):
         if provider is not None and self.provider_info(provider) is None:
             provider = None
         try:
-            self._todo = self.ws.estimate(self.selection(), provider)
+            texts = self.ws.strings_for(self.selection(), provider)     # once for estimate, plan and reuse
+            self._todo = self.ws.estimate(self.selection(), provider, texts=texts)
         except WorkspaceError as e:
             self._todo = None
             self.header.setText(f"<b>Packages:</b> {what}<br>{html.escape(str(e))}")
@@ -567,7 +588,88 @@ class TranslateDialog(QDialog):
         strings, tokens = self._todo
         self.header.setText(f"<b>Packages:</b> {what}<br><b>To translate:</b> "
                             + html.escape(self._estimate_text(strings, tokens, provider)))
-        self._update_plan()
+        self._update_plan(texts)
+        self._update_reuse(provider, texts)
+
+    # --------------------------------------------------------------- reuse
+    def reuse_report(self):
+        """The last ReuseReport of the selection (None if unknown)."""
+        return self._reuse
+
+    def _update_reuse(self, provider: str | None = None, texts: list[str] | None = None) -> None:
+        """Check the reuse of the current selection in a worker (seconds for ~100k strings the
+        first time); a fast check is shown at once, a slow one says "checking…" meanwhile."""
+        self._stop_reuse(wait=False)
+        self._reuse = None
+        self.reuse_btn.setEnabled(False)
+        self.reuse_label.setText("Reuse: checking existing translations…")
+        ws, selection = self.ws, self.selection()
+        job = Job(lambda log, should_stop: ws.reuse_report(selection, provider, should_stop=should_stop,
+                                                           texts=texts), self)
+        job.done.connect(self._on_reuse_done)
+        job.failed.connect(self._on_reuse_failed)
+        job.finished.connect(self._on_reuse_finished)
+        self.reuse_job = job
+        self._reuse_jobs.append(job)
+        job.start()
+        if job.wait(REUSE_GRACE_MS):               # fast check: deliver its result now (no flicker)
+            QCoreApplication.sendPostedEvents()
+
+    def _on_reuse_done(self, rep) -> None:
+        if self.sender() is self.reuse_job:        # results of an older selection are dropped
+            self._show_reuse(rep)
+
+    def _on_reuse_failed(self, _message: str) -> None:
+        if self.sender() is self.reuse_job:
+            self._show_reuse(None)
+
+    def _on_reuse_finished(self) -> None:
+        job = self.sender()
+        if job in self._reuse_jobs:
+            self._reuse_jobs.remove(job)
+            job.wait(1000)
+            job.deleteLater()
+        if job is self.reuse_job:
+            self.reuse_job = None
+
+    def _stop_reuse(self, wait: bool) -> None:
+        """Cancel the running reuse checks; with ``wait`` until their threads have ended (before
+        the dialog is destroyed: destroying a running QThread aborts the process)."""
+        self.reuse_job = None
+        for job in list(self._reuse_jobs):
+            job.cancel()
+            if wait:
+                while not job.wait():              # stops within one chunk of strings
+                    pass
+
+    def _show_reuse(self, rep) -> None:
+        self._reuse = rep
+        if rep is None or not (rep.exact or rep.fuzzy):
+            self.reuse_label.setText("Reuse: no existing translations fit these strings.")
+        else:
+            text = (f"Reuse: {plural(rep.exact, 'string')} can reuse existing translations (exact after "
+                    f"normalising), {rep.fuzzy:,} {'has' if rep.fuzzy == 1 else 'have'} similar translations "
+                    f"(used as context)")
+            if rep.exact:
+                text += f" – saves ~{rep.saved_tokens:,} input tokens"
+            self.reuse_label.setText(text)
+        self.reuse_btn.setEnabled(bool(rep and rep.exact) and not self.is_running())
+
+    def apply_reuse(self) -> int:
+        """Give the equal strings the existing translations (after confirmation). Returns the count."""
+        rep = self._reuse
+        if self.is_running() or rep is None or not rep.exact or not self._confirm_reuse(rep):
+            return 0
+        try:
+            n = self.ws.apply_reuse(self.selection())
+        except (WorkspaceError, OSError) as e:
+            self._show_error(str(e))
+            return 0
+        self.log_view.appendPlainText(f"Reused existing translations for {plural(n, 'string')}.")
+        self._fill_models()
+        self._update_estimate()
+        self.translated.emit()
+        return n
 
     # ---------------------------------------------------------------- run
     def is_running(self) -> bool:
@@ -808,6 +910,7 @@ class TranslateDialog(QDialog):
                    self.batch_spin, self.deploy_check, self.retry_combo, *self.status_checks.values()]
         for w in widgets:
             w.setEnabled(not running)
+        self.reuse_btn.setEnabled(not running and bool(self._reuse and self._reuse.exact))
         if not running:
             self._update_model_filter_state()
         self.start_btn.setEnabled(not running and self._provider_problem() is None)
@@ -822,6 +925,19 @@ class TranslateDialog(QDialog):
             "Reviewed translations were checked by a human.\n\nIf you include them, a valid new machine "
             "translation replaces the reviewed text (the old one is kept as \"previous\").\n\nInclude them?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+        return answer == QMessageBox.StandardButton.Yes
+
+    def _confirm_reuse(self, rep) -> bool:
+        """Ask before taking over existing translations (tests patch this)."""
+        examples = "\n".join(f"• {src[:60]}  ←  {old[:60]}" for src, old, _ in rep.examples[:5])
+        answer = QMessageBox.question(
+            self, "Reuse existing translations",
+            f"{plural(rep.exact, 'string')} equal an already translated string after normalising (case, "
+            f"spaces, trailing punctuation, placeholder names) and can take over its translation"
+            + (f", for example:\n\n{examples}" if examples else ".")
+            + "\n\nThey are marked as translated by \"reuse\" and can be checked in the review "
+              "(Model filter). Reuse them?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes)
         return answer == QMessageBox.StandardButton.Yes
 
     def _confirm_missing_key(self, provider: str) -> bool:
@@ -854,4 +970,8 @@ class TranslateDialog(QDialog):
                 self.stop()
             return
         super().reject()
+
+    def done(self, result: int) -> None:
+        self._stop_reuse(wait=True)
+        super().done(result)
 
