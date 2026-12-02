@@ -90,9 +90,19 @@ Unterbefehle:
   bootstrap                 HTTP-Server starten und auf Gast-Bootstrap (OpenSSH,
                             SSH-Key, uv, Python 3.12) warten
   ssh [cmd...]              Interaktive SSH-Sitzung öffnen oder Befehl ausführen
-  build [-- <args...>]      Arbeitsbaum in die VM kopieren, build.ps1 ausführen
-                            und Artefakte nach dist/windows/ holen
-  gui                       Gebaute Lokingual.exe sichtbar auf dem VM-Desktop starten
+  build [--ref <rev>] [-- <args...>]
+                            Arbeitsbaum (oder mit --ref einen Commit/Branch) in die
+                            VM kopieren, build.ps1 ausführen, Artefakte nach
+                            dist/windows/ holen und in der VM nach
+                            C:\Users\<user>\Lokingual-latest installieren
+                            (Desktop-Verknüpfung "Lokingual (latest)")
+  gui                       Lokingual-latest\Lokingual.exe auf dem VM-Desktop starten
+  watch [--ref <branch>] [--interval <s>] [-- <args...>]
+                            Jeden neuen Commit auf <branch> (Standard: main) bauen
+                            und in der VM installieren (build.ps1-Standard: -SkipTests)
+  watch-service install [watch-Optionen...] | uninstall | status
+                            watch als systemd-User-Dienst; Log:
+                            journalctl --user -u lokingual-winvm-watch -f
   --help, -h, help          Diese Hilfe anzeigen
 
 Umgebungsvariablen (mit Standardwerten):
@@ -156,7 +166,7 @@ vm_pid() {
 
 ssh_can_connect() {
   [[ -f "$SSH_KEY" ]] || return 1
-  ssh "${SSH_BATCH_ARGS[@]}" -o ConnectTimeout=5 "${VM_USER}@127.0.0.1" "cmd /c ver" >/dev/null 2>&1
+  ssh "${SSH_BATCH_ARGS[@]}" -o ConnectTimeout=5 "${VM_USER}@127.0.0.1" "ver" >/dev/null 2>&1
 }
 
 set_conf_kv() {
@@ -266,7 +276,8 @@ ps_quote() {
 }
 
 encode_ps() {
-  local script="$1"
+  # Progress bars of a non-interactive PowerShell come back over SSH as CLIXML noise: turn them off.
+  local script="\$ProgressPreference = 'SilentlyContinue'"$'\n'"$1"
   python3 -c 'import base64, sys; sys.stdout.write(base64.b64encode(sys.argv[1].encode("utf-16le")).decode("ascii"))' "$script"
 }
 
@@ -534,7 +545,7 @@ cmd_status() {
   fi
 
   local ver_out=""
-  if [[ -f "$SSH_KEY" ]] && ver_out="$(ssh "${SSH_BATCH_ARGS[@]}" -o ConnectTimeout=5 "${VM_USER}@127.0.0.1" "cmd /c ver" 2>/dev/null)"; then
+  if [[ -f "$SSH_KEY" ]] && ver_out="$(ssh "${SSH_BATCH_ARGS[@]}" -o ConnectTimeout=5 "${VM_USER}@127.0.0.1" "ver" 2>/dev/null)"; then
     ver_out="$(printf '%s' "$ver_out" | tr -d '\r' | sed '/^[[:space:]]*$/d' | head -n 1)"
     echo "SSH-Status: erreichbar (${VM_USER}@127.0.0.1:${VM_SSH_PORT}) – ${ver_out}"
   else
@@ -627,10 +638,103 @@ cmd_ssh() {
   fi
 }
 
+# Copy the freshly built exes to C:\Users\<user>\Lokingual-latest, write VERSION.txt and keep a
+# desktop shortcut pointing at it, so the VM always holds the newest build for manual testing.
+install_latest_in_vm() {
+  local source_desc="$1" commit="$2" subject="$3"
+  local built_at=""
+  built_at="$(date -Iseconds)"
+  local ps_install_script=""
+  ps_install_script="$(cat <<EOF
+\$ErrorActionPreference = 'Stop'
+\$src = Join-Path \$env:USERPROFILE 'lokingual\\dist\\windows'
+\$dst = Join-Path \$env:USERPROFILE 'Lokingual-latest'
+\$sourceDesc = $(ps_quote "$source_desc")
+\$commit = $(ps_quote "$commit")
+\$subject = $(ps_quote "$subject")
+\$builtAt = $(ps_quote "$built_at")
+
+# A running copy keeps its exe locked: stop instances started from the install folder.
+Get-Process -Name Lokingual -ErrorAction SilentlyContinue |
+    Where-Object { \$_.Path -and \$_.Path -like (\$dst + '\\*') } |
+    Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Seconds 1
+
+if (Test-Path -LiteralPath \$dst) {
+    Get-ChildItem -LiteralPath \$dst -Force | Remove-Item -Recurse -Force
+} else {
+    New-Item -ItemType Directory -Path \$dst | Out-Null
+}
+foreach (\$name in @('Lokingual.exe', 'lokingual-cli.exe')) {
+    Copy-Item -LiteralPath (Join-Path \$src \$name) -Destination \$dst
+}
+
+\$short = \$commit.Substring(0, [Math]::Min(10, \$commit.Length))
+\$lines = @(
+    "Quelle:    \$sourceDesc",
+    "Commit:    \$commit",
+    "Betreff:   \$subject",
+    "Gebaut am: \$builtAt"
+)
+[System.IO.File]::WriteAllLines((Join-Path \$dst 'VERSION.txt'), [string[]]\$lines, (New-Object System.Text.UTF8Encoding(\$true)))
+
+\$desktop = [Environment]::GetFolderPath('Desktop')
+\$shell = New-Object -ComObject WScript.Shell
+\$lnk = \$shell.CreateShortcut((Join-Path \$desktop 'Lokingual (latest).lnk'))
+\$lnk.TargetPath = Join-Path \$dst 'Lokingual.exe'
+\$lnk.WorkingDirectory = \$dst
+\$lnk.Description = "\$short \$subject"
+\$lnk.Save()
+
+Write-Output "In der VM installiert: \$dst (Commit \$short)"
+EOF
+)"
+  local encoded=""
+  encoded="$(encode_ps "$ps_install_script")"
+  ssh "${SSH_BATCH_ARGS[@]}" "${VM_USER}@127.0.0.1" \
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand ${encoded}" \
+    || die "Installation nach C:\\Users\\${VM_USER}\\Lokingual-latest fehlgeschlagen."
+}
+
 cmd_build() {
-  if [[ "${1:-}" == "--" ]]; then
-    shift
+  local ref="" label=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --ref)
+        [[ $# -ge 2 && -n "$2" ]] || { echo "Fehler: --ref braucht eine Git-Revision." >&2; exit 2; }
+        ref="$2"
+        shift 2
+        ;;
+      --label)
+        [[ $# -ge 2 && -n "$2" ]] || { echo "Fehler: --label braucht einen Namen." >&2; exit 2; }
+        label="$2"
+        shift 2
+        ;;
+      --)
+        shift
+        break
+        ;;
+      *)
+        echo "Fehler: Unbekannte Option für 'build': $1" >&2
+        usage >&2
+        exit 2
+        ;;
+    esac
+  done
+
+  local commit="" subject="" source_desc=""
+  if [[ -n "$ref" ]]; then
+    commit="$(git -C "$REPO_ROOT" rev-parse --verify --quiet "${ref}^{commit}")" \
+      || die "Git-Revision nicht gefunden: $ref"
+    source_desc="${label:-$ref}"
+  else
+    commit="$(git -C "$REPO_ROOT" rev-parse HEAD)"
+    source_desc="Arbeitsbaum ($(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD))"
+    if [[ -n "$(git -C "$REPO_ROOT" status --porcelain)" ]]; then
+      source_desc+=" + lokale Änderungen"
+    fi
   fi
+  subject="$(git -C "$REPO_ROOT" log -1 --format=%s "$commit")"
 
   ensure_ssh_key
   if ! ssh_can_connect; then
@@ -642,16 +746,20 @@ cmd_build() {
   local src_tar="$CLEANUP_TMP_DIR/lokingual-src.tar"
   : > "$file_list"
 
-  local rel_path=""
-  while IFS= read -r -d '' rel_path; do
-    if [[ -e "$REPO_ROOT/$rel_path" || -L "$REPO_ROOT/$rel_path" ]]; then
-      printf '%s\0' "$rel_path" >> "$file_list"
-    fi
-  done < <(git -C "$REPO_ROOT" ls-files -co --exclude-standard -z)
+  if [[ -n "$ref" ]]; then
+    git -C "$REPO_ROOT" archive --format=tar -o "$src_tar" "$commit"
+  else
+    local rel_path=""
+    while IFS= read -r -d '' rel_path; do
+      if [[ -e "$REPO_ROOT/$rel_path" || -L "$REPO_ROOT/$rel_path" ]]; then
+        printf '%s\0' "$rel_path" >> "$file_list"
+      fi
+    done < <(git -C "$REPO_ROOT" ls-files -co --exclude-standard -z)
+    tar -C "$REPO_ROOT" --null -T "$file_list" -cf "$src_tar"
+  fi
 
-  tar -C "$REPO_ROOT" --null -T "$file_list" -cf "$src_tar"
-
-  echo "Kopiere Arbeitsbaum in die VM (C:/Users/${VM_USER}/lokingual-src.tar)..."
+  echo "Quelle: $source_desc, Commit ${commit:0:10} – $subject"
+  echo "Kopiere Quellstand in die VM (C:/Users/${VM_USER}/lokingual-src.tar)..."
   scp "${SCP_BATCH_ARGS[@]}" "$src_tar" "${VM_USER}@127.0.0.1:C:/Users/${VM_USER}/lokingual-src.tar"
 
   local vm_user_ps="" ps_args_str=""
@@ -736,6 +844,8 @@ EOF
     exit "$build_rc"
   fi
 
+  install_latest_in_vm "$source_desc" "$commit" "$subject"
+
   local ps_list_script=""
   ps_list_script="$(cat <<EOF
 \$ErrorActionPreference = 'Stop'
@@ -816,7 +926,7 @@ cmd_gui() {
   ps_gui_script="$(cat <<EOF
 \$ErrorActionPreference = 'Stop'
 \$vmUser = ${vm_user_ps}
-\$exePath = "C:\\Users\\\$vmUser\\lokingual\\dist\\windows\\Lokingual.exe"
+\$exePath = "C:\\Users\\\$vmUser\\Lokingual-latest\\Lokingual.exe"
 if (-not (Test-Path -LiteralPath \$exePath)) {
     Write-Error "Lokingual.exe nicht gefunden unter \$exePath. Bitte zuerst 'winvm.sh build' ausfuehren."
     exit 1
@@ -838,6 +948,131 @@ EOF
   local remote_gui_cmd="powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand ${encoded_gui}"
   ssh "${SSH_BATCH_ARGS[@]}" "${VM_USER}@127.0.0.1" "$remote_gui_cmd"
   echo "Lokingual.exe wurde in der interaktiven Sitzung von '$VM_USER' gestartet."
+}
+
+log_ts() {
+  printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"
+}
+
+# Build every new commit of a branch and install it in the VM (see install_latest_in_vm).
+cmd_watch() {
+  local ref="main" interval=60
+  local -a build_args=(-SkipTests)
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --ref)
+        [[ $# -ge 2 && -n "$2" ]] || { echo "Fehler: --ref braucht einen Branch." >&2; exit 2; }
+        ref="$2"; shift 2 ;;
+      --interval)
+        [[ $# -ge 2 && "$2" =~ ^[0-9]+$ && "$2" -ge 10 ]] || { echo "Fehler: --interval braucht Sekunden (>= 10)." >&2; exit 2; }
+        interval="$2"; shift 2 ;;
+      --)
+        shift; build_args=("$@"); break ;;
+      *)
+        echo "Fehler: Unbekannte Option für 'watch': $1" >&2
+        usage >&2
+        exit 2 ;;
+    esac
+  done
+
+  local remote=""
+  if git -C "$REPO_ROOT" show-ref --verify --quiet "refs/remotes/$ref"; then
+    remote="${ref%%/*}"
+  fi
+  mkdir -p "$VM_DIR"
+  local safe="${ref//\//_}"
+  local ok_file="$VM_DIR/last-built-$safe" failed_file="$VM_DIR/last-failed-$safe"
+  local last_ok="" last_failed="" hash="" waiting_logged=0
+  [[ -f "$ok_file" ]] && last_ok="$(<"$ok_file")"
+  [[ -f "$failed_file" ]] && last_failed="$(<"$failed_file")"
+
+  trap 'log_ts "Watch beendet."; exit 0' INT TERM
+  log_ts "Watch auf '$ref' (alle ${interval} s, build.ps1-Argumente: ${build_args[*]:-keine}). Zuletzt gebaut: ${last_ok:0:10}"
+  while true; do
+    if [[ -n "$remote" ]]; then
+      git -C "$REPO_ROOT" fetch --quiet "$remote" 2>/dev/null || true
+    fi
+    if ! hash="$(git -C "$REPO_ROOT" rev-parse --verify --quiet "${ref}^{commit}")"; then
+      log_ts "Ref '$ref' nicht gefunden."
+    elif [[ "$hash" != "$last_ok" && "$hash" != "$last_failed" ]]; then
+      if ssh_can_connect; then
+        waiting_logged=0
+        log_ts "Neuer Commit ${hash:0:10} auf '$ref' – baue..."
+        if "$SCRIPT_PATH" build --ref "$hash" --label "$ref" -- "${build_args[@]}"; then
+          last_ok="$hash"; printf '%s\n' "$hash" > "$ok_file"
+          log_ts "Fertig: ${hash:0:10} ist in der VM installiert."
+        else
+          last_failed="$hash"; printf '%s\n' "$hash" > "$failed_file"
+          log_ts "Build von ${hash:0:10} fehlgeschlagen – nächster Versuch beim nächsten Commit."
+        fi
+      elif [[ "$waiting_logged" -eq 0 ]]; then
+        log_ts "Neuer Commit ${hash:0:10}, aber die VM ist nicht erreichbar – warte."
+        waiting_logged=1
+      fi
+    fi
+    sleep "$interval"
+  done
+}
+
+systemd_quote() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//%/%%}"
+  printf '"%s"' "$s"
+}
+
+cmd_watch_service() {
+  local action="${1:-}"
+  [[ $# -gt 0 ]] && shift
+  local unit_name="lokingual-winvm-watch.service"
+  local unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+  local unit_file="$unit_dir/$unit_name"
+  case "$action" in
+    install)
+      command -v systemctl >/dev/null 2>&1 || die "systemctl nicht gefunden."
+      local exec_line="" arg="" var=""
+      exec_line="$(systemd_quote "$SCRIPT_PATH") watch"
+      for arg in "$@"; do
+        exec_line+=" $(systemd_quote "$arg")"
+      done
+      mkdir -p "$unit_dir"
+      {
+        echo "[Unit]"
+        echo "Description=Lokingual: build new commits in the Windows test VM"
+        echo "After=network-online.target"
+        echo ""
+        echo "[Service]"
+        echo "Type=simple"
+        while IFS= read -r var; do
+          echo "Environment=$(systemd_quote "$var=${!var}")"
+        done < <(compgen -e | grep '^LOKINGUAL_VM_' || true)
+        echo "ExecStart=$exec_line"
+        echo "Restart=on-failure"
+        echo "RestartSec=30"
+        echo ""
+        echo "[Install]"
+        echo "WantedBy=default.target"
+      } > "$unit_file"
+      systemctl --user daemon-reload
+      systemctl --user enable --now "$unit_name"
+      echo "Dienst installiert und gestartet: $unit_file"
+      echo "Log: journalctl --user -u lokingual-winvm-watch -f"
+      ;;
+    uninstall)
+      systemctl --user disable --now "$unit_name" 2>/dev/null || true
+      rm -f -- "$unit_file"
+      systemctl --user daemon-reload
+      echo "Dienst entfernt."
+      ;;
+    status)
+      systemctl --user status "$unit_name" --no-pager || true
+      ;;
+    *)
+      echo "Fehler: 'watch-service' erwartet install|uninstall|status." >&2
+      exit 2
+      ;;
+  esac
 }
 
 main() {
@@ -889,6 +1124,14 @@ main() {
     gui)
       validate_settings
       cmd_gui "$@"
+      ;;
+    watch)
+      validate_settings
+      cmd_watch "$@"
+      ;;
+    watch-service)
+      validate_settings
+      cmd_watch_service "$@"
       ;;
     *)
       printf 'Fehler: Unbekannter Unterbefehl: %s\n\n' "$subcmd" >&2

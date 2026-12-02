@@ -93,7 +93,7 @@ cli_exe = EXE(
     cli_a.binaries,
     cli_a.datas,
     [],
-    name="lokingual",
+    name="lokingual-cli",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

@@ -8,6 +8,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 
 function Invoke-Native {
     param(
@@ -165,7 +166,7 @@ try {
         Invoke-Native $venvPyInstaller '--noconfirm' '--clean' '--distpath' 'dist/windows' '--workpath' 'build/windows/pyi' 'packaging/windows/lokingual.spec'
 
         $guiExe = Join-Path $distWinDir 'Lokingual.exe'
-        $cliExe = Join-Path $distWinDir 'lokingual.exe'
+        $cliExe = Join-Path $distWinDir 'lokingual-cli.exe'
         foreach ($exe in @($guiExe, $cliExe)) {
             if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
                 throw "Erwartete Ausgabedatei fehlt: $exe"
@@ -186,10 +187,10 @@ try {
                 $env:APPDATA = $smokeAppData
                 $env:LOCALAPPDATA = $smokeLocalAppData
 
-                Write-Host 'Smoke-Test (1/3): lokingual.exe --help' -ForegroundColor Yellow
+                Write-Host 'Smoke-Test (1/3): lokingual-cli.exe --help' -ForegroundColor Yellow
                 Invoke-Native $cliExe '--help'
 
-                Write-Host 'Smoke-Test (2/3): lokingual.exe games' -ForegroundColor Yellow
+                Write-Host 'Smoke-Test (2/3): lokingual-cli.exe games' -ForegroundColor Yellow
                 Invoke-Native $cliExe 'games'
 
                 Write-Host 'Smoke-Test (3/3): Lokingual.exe (offscreen, 20 s)' -ForegroundColor Yellow

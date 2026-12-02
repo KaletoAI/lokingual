@@ -69,46 +69,13 @@ if ($null -eq $fwRule) {
         -LocalPort 22 | Out-Null
     Write-Host '    Firewall-Regel fuer TCP Port 22 wurde angelegt.'
 } else {
-    if ($fwRule.Enabled -ne 'True') {
-        Enable-NetFirewallRule -Name $fwRuleName | Out-Null
-    }
-    Write-Host '    Firewall-Regel fuer TCP Port 22 ist aktiv.'
+    # On Windows 11 the rule shipped with OpenSSH only covers the 'Private' profile, while the
+    # qemu user network is classified as 'Public': open it for every profile.
+    Set-NetFirewallRule -Name $fwRuleName -Enabled True -Profile Any -Action Allow | Out-Null
+    Write-Host '    Firewall-Regel fuer TCP Port 22 ist aktiv (alle Profile).'
 }
 
-Write-Host '==> [3/5] Richte uv und Python 3.12 ein ...'
-$uvExe = Find-UvExe
-if ($null -eq $uvExe) {
-    Write-Host '    Installiere uv von https://astral.sh/uv/install.ps1 ...'
-    irm https://astral.sh/uv/install.ps1 | iex
-    $localBin = Join-Path $env:USERPROFILE '.local\bin'
-    if ((Test-Path -LiteralPath $localBin) -and ($env:Path -notlike "*$localBin*")) {
-        $env:Path = "$localBin;$env:Path"
-    }
-    $uvExe = Find-UvExe
-    if ($null -eq $uvExe) {
-        throw 'uv wurde installiert, aber uv.exe wurde nicht gefunden.'
-    }
-} else {
-    Write-Host "    uv ist bereits vorhanden: $uvExe"
-}
-
-Write-Host '    Stelle Python 3.12 ueber uv bereit ...'
-& $uvExe python install 3.12
-if ($LASTEXITCODE -ne 0) {
-    throw "uv python install 3.12 fehlgeschlagen (Exit-Code $LASTEXITCODE)."
-}
-
-Write-Host '==> [4/5] Deaktiviere Standby und Bildschirmsperre/Monitor-Timeout (AC) ...'
-& powercfg.exe /change standby-timeout-ac 0
-if ($LASTEXITCODE -ne 0) {
-    throw "powercfg standby-timeout-ac fehlgeschlagen (Exit-Code $LASTEXITCODE)."
-}
-& powercfg.exe /change monitor-timeout-ac 0
-if ($LASTEXITCODE -ne 0) {
-    throw "powercfg monitor-timeout-ac fehlgeschlagen (Exit-Code $LASTEXITCODE)."
-}
-
-Write-Host '==> [5/5] Hinterlege oeffentlichen SSH-Schluessel fuer Administratoren ...'
+Write-Host '==> [3/5] Hinterlege oeffentlichen SSH-Schluessel fuer Administratoren ...'
 $keyUrl = "$BaseUrl/authorized_key.pub"
 $pubKeyRaw = Invoke-RestMethod -Uri $keyUrl -UseBasicParsing
 if ($null -eq $pubKeyRaw) {
@@ -153,6 +120,45 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 & icacls.exe $authKeysPath /inheritance:r /grant '*S-1-5-32-544:F' /grant '*S-1-5-18:F' | Out-Null
 if ($LASTEXITCODE -ne 0) {
     throw "icacls fuer $authKeysPath fehlgeschlagen (Exit-Code $LASTEXITCODE)."
+}
+
+Write-Host '==> [4/5] Richte uv und Python 3.12 ein ...'
+$uvExe = Find-UvExe
+if ($null -eq $uvExe) {
+    Write-Host '    Installiere uv von https://astral.sh/uv/install.ps1 ...'
+    # The uv installer refuses to run under the default 'Restricted' policy and ends with 'exit',
+    # which would close this shell: allow local scripts for this user and run it in a child process.
+    Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser -Force
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command 'irm https://astral.sh/uv/install.ps1 | iex'
+    if ($LASTEXITCODE -ne 0) {
+        throw "uv-Installation fehlgeschlagen (Exit-Code $LASTEXITCODE)."
+    }
+    $localBin = Join-Path $env:USERPROFILE '.local\bin'
+    if ((Test-Path -LiteralPath $localBin) -and ($env:Path -notlike "*$localBin*")) {
+        $env:Path = "$localBin;$env:Path"
+    }
+    $uvExe = Find-UvExe
+    if ($null -eq $uvExe) {
+        throw 'uv wurde installiert, aber uv.exe wurde nicht gefunden.'
+    }
+} else {
+    Write-Host "    uv ist bereits vorhanden: $uvExe"
+}
+
+Write-Host '    Stelle Python 3.12 ueber uv bereit ...'
+& $uvExe python install 3.12
+if ($LASTEXITCODE -ne 0) {
+    throw "uv python install 3.12 fehlgeschlagen (Exit-Code $LASTEXITCODE)."
+}
+
+Write-Host '==> [5/5] Deaktiviere Standby und Bildschirmsperre/Monitor-Timeout (AC) ...'
+& powercfg.exe /change standby-timeout-ac 0
+if ($LASTEXITCODE -ne 0) {
+    throw "powercfg standby-timeout-ac fehlgeschlagen (Exit-Code $LASTEXITCODE)."
+}
+& powercfg.exe /change monitor-timeout-ac 0
+if ($LASTEXITCODE -ne 0) {
+    throw "powercfg monitor-timeout-ac fehlgeschlagen (Exit-Code $LASTEXITCODE)."
 }
 
 Write-Host ''

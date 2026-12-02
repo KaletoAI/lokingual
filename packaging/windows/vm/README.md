@@ -54,6 +54,7 @@ packaging/windows/vm/winvm.sh start
 
 - Startet die VM im Hintergrund mit SDL-Fenster (Log: `$LOKINGUAL_VM_DIR/quickemu.log`, SSH-Portweiterleitung `127.0.0.1:22220` → Gast-Port `22`).
 - **Installation abwarten:** Beim ersten Start installiert sich Windows 11 vollständig unbeaufsichtigt. Das dauert je nach Hardware **ca. 20–40 Minuten** und umfasst mehrere automatische Neustarts. Erst fortfahren, wenn der Windows-11-Desktop angemeldet sichtbar ist.
+- Das Setup fragt am Anfang nach **Sprache und Tastatur**: Die Antwortdatei von quickget legt keine Sprache fest, also einfach „Weiter“. Alles danach (Partitionierung, Konto, Online-Einrichtung) läuft automatisch.
 - Für spätere Läufe ohne Grafikfenster steht `packaging/windows/vm/winvm.sh start --headless` bereit.
 
 ### 4. Gast-System vorbereiten (`bootstrap`)
@@ -70,7 +71,13 @@ Das Script startet kurzzeitig einen lokalen HTTP-Server auf `127.0.0.1:8765` und
 irm http://10.0.2.2:8765/bootstrap.ps1 | iex
 ```
 
-`bootstrap.ps1` installiert und startet den Windows-OpenSSH-Server (`sshd`, Standard-Shell bleibt `cmd.exe`), schaltet TCP-Port 22 in der Windows-Firewall frei, installiert `uv` sowie Python 3.12, deaktiviert Standby/Bildschirmabschaltung und trägt den öffentlichen SSH-Schlüssel mit den erforderlichen ACLs in `C:\ProgramData\ssh\administrators_authorized_keys` ein. Sobald der SSH-Login mit Schlüssel vom Host aus gelingt, beendet `winvm.sh bootstrap` den HTTP-Server automatisch und meldet Erfolg.
+Auf deutscher Tastatur kommt `|` (AltGr + `<`) im SDL-Fenster oft nicht an. Gleichwertig ohne Pipe:
+
+```powershell
+iex (irm http://10.0.2.2:8765/bootstrap.ps1)
+```
+
+`bootstrap.ps1` installiert und startet den Windows-OpenSSH-Server (`sshd`, Standard-Shell bleibt `cmd.exe`), schaltet TCP-Port 22 in der Windows-Firewall für alle Netzwerkprofile frei (das qemu-Netz gilt als „Öffentlich“), setzt die Execution Policy des Benutzers auf `RemoteSigned`, installiert `uv` sowie Python 3.12, deaktiviert Standby/Bildschirmabschaltung und trägt den öffentlichen SSH-Schlüssel mit den erforderlichen ACLs in `C:\ProgramData\ssh\administrators_authorized_keys` ein. Sobald der SSH-Login mit Schlüssel vom Host aus gelingt, beendet `winvm.sh bootstrap` den HTTP-Server automatisch und meldet Erfolg.
 
 ### 5. Lokingual in der VM bauen (`build`)
 
@@ -88,6 +95,8 @@ packaging/windows/vm/winvm.sh build -- -Python 3.12 -Clean
 - Packt den aktuellen Arbeitsbaum per `git ls-files -co --exclude-standard -z` (inklusive uncommitteter Änderungen, ohne ignorierte Dateien) und kopiert das Archiv per `scp` in die VM.
 - Entpackt den Stand frisch nach `C:\Users\Quickemu\lokingual`, bewahrt dabei aber eine vorhandene `.venv-win` außerhalb des Ordners (`C:\Users\Quickemu\lokingual-venv`), sodass die virtuelle Umgebung nicht bei jedem Lauf neu erstellt werden muss.
 - Führt `packaging\windows\build.ps1` aus und holt anschließend `dist/windows/*.exe` sowie `dist/*.zip` per `scp` nach `dist/windows/` im Host-Repository.
+- Installiert den Build in der VM nach `C:\Users\Quickemu\Lokingual-latest` (mit `VERSION.txt`: Quelle, Commit, Betreff, Build-Zeit) und legt auf dem Desktop die Verknüpfung **„Lokingual (latest)“** an. Eine laufende Instanz von dort wird vorher beendet.
+- `--ref <rev>` baut statt des Arbeitsbaums einen Commit oder Branch (`git archive`), z. B. `winvm.sh build --ref main -- -SkipTests`.
 
 ### 6. Gebaute GUI in der VM starten (`gui`)
 
@@ -95,7 +104,27 @@ packaging/windows/vm/winvm.sh build -- -Python 3.12 -Clean
 packaging/windows/vm/winvm.sh gui
 ```
 
-Startet `C:\Users\Quickemu\lokingual\dist\windows\Lokingual.exe` über eine einmalige geplante Aufgabe (`schtasks /it`) direkt sichtbar auf dem Desktop des angemeldeten Windows-Benutzers (dafür muss die VM mit Grafikfenster, also ohne `--headless`, laufen).
+Startet `C:\Users\Quickemu\Lokingual-latest\Lokingual.exe` über eine einmalige geplante Aufgabe (`schtasks /it`) direkt sichtbar auf dem Desktop des angemeldeten Windows-Benutzers (dafür muss die VM mit Grafikfenster, also ohne `--headless`, laufen).
+
+### 7. Immer die neueste Version in der VM (`watch`)
+
+```bash
+packaging/windows/vm/winvm.sh watch                     # baut jeden neuen Commit auf main
+packaging/windows/vm/winvm.sh watch --ref origin/main   # vorher jeweils git fetch
+packaging/windows/vm/winvm.sh watch -- -SkipSmoke       # andere build.ps1-Argumente
+```
+
+Prüft jede Minute (`--interval`), ob der Branch einen neuen Commit hat, und baut ihn dann mit `build --ref` (Standard-Argument `-SkipTests`, damit es schnell geht). Das Ergebnis landet wie oben in `Lokingual-latest`. Ein fehlgeschlagener Commit wird erst beim nächsten Commit erneut versucht; ist die VM aus, wartet `watch`. Zuletzt gebaut/fehlgeschlagen steht in `$LOKINGUAL_VM_DIR/last-built-<branch>` bzw. `last-failed-<branch>`.
+
+Dauerhaft als systemd-User-Dienst:
+
+```bash
+packaging/windows/vm/winvm.sh watch-service install            # Optionen wie bei watch möglich
+journalctl --user -u lokingual-winvm-watch -f                  # Log
+packaging/windows/vm/winvm.sh watch-service uninstall
+```
+
+Der Dienst läuft, solange du angemeldet bist (für den Betrieb ohne Anmeldung: `loginctl enable-linger`).
 
 ### Weitere Unterbefehle
 
