@@ -689,6 +689,11 @@ class TranslateDialog(QDialog):
     def is_running(self) -> bool:
         return self.job is not None
 
+    def active_jobs(self) -> list[Job]:
+        jobs = [self.job] if self.job is not None else []
+        jobs.extend(self._reuse_jobs)
+        return [j for j in jobs if j.is_running()]
+
     def start(self) -> None:
         """Run the "What to translate" selection with the chosen provider."""
         self._start(self.provider(), self.selection())
@@ -715,6 +720,7 @@ class TranslateDialog(QDialog):
             return
         if not secrets.get_key(provider) and not self._confirm_missing_key(provider):
             return
+        self._stop_reuse(wait=True)
         info = self.provider_info(provider)
         self._reset_progress()
         job = Job(self._make_job(provider, selection), self)
@@ -899,6 +905,9 @@ class TranslateDialog(QDialog):
     # ----------------------------------------------------------- errors / end
     def _on_failed(self, message: str) -> None:
         self.log_view.appendPlainText(f"ERROR: {message}")
+        details = getattr(self.sender(), "details", "")
+        if details:
+            self.log_view.appendPlainText(details.rstrip())
         self.summary.setText("The run failed – see the log.")
         self._show_error(message)
 
@@ -921,7 +930,8 @@ class TranslateDialog(QDialog):
 
     def _set_running(self, running: bool) -> None:
         widgets = [self.close_btn, self.provider_combo, self.model_list, self.max_batches, self.token_budget,
-                   self.batch_spin, self.deploy_check, self.retry_combo, *self.status_checks.values()]
+                   self.batch_spin, self.reasoning_combo, self.include_reviewed_check, self.deploy_check,
+                   self.retry_combo, *self.status_checks.values()]
         for w in widgets:
             w.setEnabled(not running)
         self.reuse_btn.setEnabled(not running and bool(self._reuse and self._reuse.exact))
@@ -976,6 +986,7 @@ class TranslateDialog(QDialog):
             if self._confirm_stop():
                 self.stop()
             return
+        self._stop_reuse(wait=True)
         super().closeEvent(event)
 
     def reject(self) -> None:                      # Escape key

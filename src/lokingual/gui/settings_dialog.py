@@ -15,6 +15,7 @@ request switch the provider's model honours; the result and the chosen mode are 
 from __future__ import annotations
 
 import copy
+import ipaddress
 import json
 import math
 import os
@@ -32,7 +33,7 @@ from PySide6.QtWidgets import (
 from ..core import reasoning
 from ..core import secrets as keystore
 from ..core.config import Config, clean_context, clean_price, duplicate_name, is_legacy_provider, \
-    make_provider, short_model
+    make_provider, short_model, split_legacy_provider
 from ..plugins import load_plugins
 from ..core.llm import ModelInfo, OpenAICompatible
 from ..core.workspace import LANG_NAMES
@@ -65,30 +66,86 @@ def validate_url(url: str) -> str:
         raise ProviderError("The URL must not contain spaces.")
     try:
         parts = urlsplit(url)
+    except ValueError:
+        raise ProviderError("The URL is invalid.") from None
+    if parts.scheme.lower() not in ("http", "https"):
+        raise ProviderError("The URL must start with http:// or https://.")
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        raise ProviderError("Do not put credentials in the URL – use the API key field.")
+    try:
         _ = parts.port                              # ValueError if not numeric / out of range
     except ValueError:
         raise ProviderError("The URL has an invalid port (it must be a number, e.g. :8080).") from None
-    if parts.scheme.lower() not in ("http", "https"):
-        raise ProviderError("The URL must start with http:// or https://.")
     if not parts.hostname:
         raise ProviderError("The URL has no host name (e.g. https://api.example.com/v1).")
+    if parts.query or "?" in url:
+        raise ProviderError("The URL must not contain a query string.")
+    if parts.fragment or "#" in url:
+        raise ProviderError("The URL must not contain a fragment.")
     return url.rstrip("/")
+
+
+def _is_unencrypted_remote_url(url: str) -> bool:
+    """True when ``url`` uses http:// to a non-loopback, non-private host."""
+    url = (url or "").strip()
+    if not url or any(c.isspace() for c in url):
+        return False
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    if parts.scheme.lower() != "http" or not parts.hostname:
+        return False
+    host = parts.hostname
+    try:
+        addr = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        host = host.rstrip(".")
+        return host.lower() != "localhost" and "." in host
+    return not (addr.is_loopback or addr.is_private or addr.is_link_local)
+
+
+def _valid_thousands(groups: list[str]) -> bool:
+    return (len(groups) >= 2
+            and groups[0].isdigit() and 1 <= len(groups[0]) <= 3 and int(groups[0]) > 0
+            and all(len(g) == 3 and g.isdigit() for g in groups[1:]))
 
 
 def parse_price(text: object, side: str = "") -> float | None:
     """A price field (USD per 1M tokens): '' = unknown (None). Raises ProviderError if not a number >= 0."""
+    err = f"The {side} price must be a number (USD per 1M tokens), e.g. 0.80."
     if text is None:
         return None
     if isinstance(text, (int, float)) and not isinstance(text, bool):
         value = float(text)
     else:
-        t = str(text).strip().replace("$", "").replace(",", ".").strip()
+        t = str(text).strip().replace("$", "").strip()
         if not t:
             return None
+        sign, body = (t[0], t[1:]) if t[:1] in "+-" else ("", t)
+        if "," in body and "." in body:
+            dec_sep = "," if body.rfind(",") > body.rfind(".") else "."
+            thou_sep = "." if dec_sep == "," else ","
+            if body.count(dec_sep) != 1:
+                raise ProviderError(err)
+            int_part, frac_part = body.split(dec_sep)
+            if not frac_part.isdigit() or not _valid_thousands(int_part.split(thou_sep)):
+                raise ProviderError(err)
+            t = f"{sign}{int_part.replace(thou_sep, '')}.{frac_part}"
+        elif "," in body:
+            groups = body.split(",")
+            if len(groups) > 2:
+                if not _valid_thousands(groups):
+                    raise ProviderError(err)
+                t = sign + "".join(groups)
+            elif _valid_thousands(groups):
+                t = sign + "".join(groups)
+            else:
+                t = f"{sign}{groups[0]}.{groups[1]}"
         try:
             value = float(t)
         except ValueError:
-            raise ProviderError(f"The {side} price must be a number (USD per 1M tokens), e.g. 0.80.") from None
+            raise ProviderError(err) from None
     if not math.isfinite(value) or value < 0:
         raise ProviderError(f"The {side} price must be a number of 0 or more.")
     return value
@@ -197,7 +254,7 @@ def _fit(*buttons: QPushButton) -> None:
 
 
 class ProvidersTab(QWidget):
-    def __init__(self, draft: dict, parent=None):
+    def __init__(self, draft: dict, parent=None, pending_key_copies: dict[str, str] | None = None):
         super().__init__(parent)
         self.draft = draft
         self.current: str | None = None          # name of the provider loaded into the form (None = new)
@@ -206,10 +263,12 @@ class ProvidersTab(QWidget):
         self._price_manual = False               # the user typed a price in this form: never auto-fill it
         self._duplicate_of: str | None = None    # new provider form started by "Duplicate" of this provider
         self._auto_name = ""                     # name suggested for a duplicate (follows the model until edited)
-        self.pending_key_copies: dict[str, str] = {}   # provider -> provider whose key is copied on OK
+        self.pending_key_copies: dict[str, str] = dict(pending_key_copies or {})   # provider -> provider whose key is copied on OK
+        self._migrated_copies: set[str] = set(pending_key_copies or ())
         self._fetch_job = None
         self._fetch_url = ""
         self._probe_job: Job | None = None
+        self._closed = False
         self.last_probe: reasoning.ProbeResult | None = None
         self._build_ui()
         self._reload_list()
@@ -269,13 +328,10 @@ class ProvidersTab(QWidget):
         form = QFormLayout(box)
         self.name_edit = QLineEdit()
         self.name_edit.textEdited.connect(lambda _t: setattr(self, "_auto_name", ""))
-        self.url_edit = QLineEdit()
-        self.url_edit.setPlaceholderText("https://api.example.com/v1")
-        self.url_edit.textChanged.connect(lambda _t: self._refresh_picker())
         self.apply_btn = QPushButton("Apply provider")
         self.apply_btn.clicked.connect(lambda: self.apply_form())
         form.addRow("Name:", self.name_edit)
-        form.addRow("URL:", self.url_edit)
+        form.addRow("URL:", self._url_widget())
         form.addRow("Model:", self._model_widget())
         form.addRow("Price:", self._price_widget())
         self.context_label = QLabel()
@@ -285,6 +341,29 @@ class ProvidersTab(QWidget):
         form.addRow("Batch size (tokens):", self._batch_widget())
         form.addRow("", self.apply_btn)
         return box
+
+    def _url_widget(self) -> QWidget:
+        self.url_edit = QLineEdit()
+        self.url_edit.setPlaceholderText("https://api.example.com/v1")
+        self.url_edit.textChanged.connect(lambda _t: self._on_url_changed())
+        self.url_warning = QLabel("Unencrypted connection: the API key is sent in clear text.")
+        self.url_warning.setWordWrap(True)
+        self.url_warning.setTextFormat(Qt.TextFormat.PlainText)
+        set_role(self.url_warning, "warning")
+        self.url_warning.hide()
+        box = QWidget()
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.url_edit)
+        lay.addWidget(self.url_warning)
+        return box
+
+    def _on_url_changed(self) -> None:
+        self._update_url_warning()
+        self._refresh_picker()
+
+    def _update_url_warning(self) -> None:
+        self.url_warning.setVisible(_is_unencrypted_remote_url(self.url_edit.text()))
 
     def _batch_widget(self) -> QWidget:
         """Provider's own batch size; the lowest value ("default") = the size from General."""
@@ -495,6 +574,7 @@ class ProvidersTab(QWidget):
         data = form_part(self.providers[name])
         self.name_edit.setText(name)
         self.url_edit.setText(data["url"])
+        self._update_url_warning()
         self._set_form(data["model"], data.get("price"), data.get("context"))
         self.set_batch(data.get("batch_tokens"))
         self._update_key_state()
@@ -718,7 +798,12 @@ class ProvidersTab(QWidget):
     def is_loading_models(self) -> bool:
         return self._fetch_job is not None
 
+    def active_jobs(self) -> list[Job]:
+        return [j for j in (self._probe_job, self._fetch_job) if j is not None and j.is_running()]
+
     def _on_models_loaded(self, models: object) -> None:
+        if self._closed:
+            return
         url = self._fetch_url
         models = chat_models(models)
         self._loaded_models[url] = models
@@ -745,10 +830,14 @@ class ProvidersTab(QWidget):
             self.model_picker.completer().complete()
 
     def _on_models_failed(self, message: str) -> None:
+        if self._closed:
+            return
         QMessageBox.warning(self, "Load models", f"Could not load the model list.\n\n{message}")
 
     def _on_fetch_finished(self) -> None:
         self._fetch_job = None
+        if self._closed:
+            return
         self.load_models_btn.setEnabled(True)
         self.load_models_btn.setText("Load models")
         self.unsetCursor()
@@ -901,7 +990,7 @@ class ProvidersTab(QWidget):
             job.wait(ms)
 
     def _on_probe_done(self, name: str, result: object) -> None:
-        if not isinstance(result, reasoning.ProbeResult):
+        if self._closed or not isinstance(result, reasoning.ProbeResult):
             return
         self.last_probe = result
         if name in self.providers:
@@ -915,6 +1004,8 @@ class ProvidersTab(QWidget):
         ProbeResultDialog(result, self).exec()
 
     def _on_probe_failed(self, message: str) -> None:
+        if self._closed:
+            return
         QMessageBox.warning(self, "Test reasoning", f"The reasoning test failed.\n\n{message}")
 
     def _on_probe_finished(self) -> None:
@@ -938,6 +1029,7 @@ class ProvidersTab(QWidget):
         self._set_list_row(None)
         for f in (self.name_edit, self.url_edit):
             f.clear()
+        self._update_url_warning()
         self._set_form("", None, None)
         self.set_batch(None)
         self.name_edit.setFocus()
@@ -992,6 +1084,9 @@ class ProvidersTab(QWidget):
                 self.draft["default_provider"] = name
             if old in self.pending_key_copies:
                 self.pending_key_copies[name] = self.pending_key_copies.pop(old)
+            if old in self._migrated_copies:
+                self._migrated_copies.discard(old)
+                self._migrated_copies.add(name)
             self._rename_reenter(old, name)
         self.providers[name] = {**extra, **data}
         if old is None and self._duplicate_of is not None:     # a copy of a copy gets the original's key
@@ -1114,15 +1209,14 @@ class ProbeResultDialog(QDialog):
         head.setWordWrap(True)
         head.setTextFormat(Qt.TextFormat.PlainText)
         lay.addWidget(head)
-        rows = self.rows(result)
-        self.table = QTableWidget(len(rows), len(self.HEADERS))
+        specs = self._row_specs(result)
+        self.table = QTableWidget(len(specs), len(self.HEADERS))
         self.table.setHorizontalHeaderLabels(list(self.HEADERS))
         self.table.verticalHeader().setVisible(False)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setFocusPolicy(Qt.FocusPolicy.NoFocus)      # no "focused" first cell on open
-        for r, values in enumerate(rows):
-            chosen = "chosen" in values[1] or values[1] == "yes (used)"
+        for r, (values, chosen) in enumerate(specs):
             for c, v in enumerate(values):
                 item = _ProbeItem(v, chosen=chosen)
                 if c >= 2:
@@ -1137,7 +1231,7 @@ class ProbeResultDialog(QDialog):
         for c in range(1, len(self.HEADERS)):
             hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
         # as tall as the rows (up to 14, then it scrolls): no half-empty table
-        fit = hdr.sizeHint().height() + self.table.verticalHeader().defaultSectionSize() * min(len(rows), 14) \
+        fit = hdr.sizeHint().height() + self.table.verticalHeader().defaultSectionSize() * min(len(specs), 14) \
             + 2 * self.table.frameWidth() + 6
         self.table.setMinimumHeight(min(fit, 260))
         self.table.setMaximumHeight(fit)
@@ -1170,7 +1264,7 @@ class ProbeResultDialog(QDialog):
         return " ".join(parts)
 
     @staticmethod
-    def rows(r: reasoning.ProbeResult) -> list[tuple[str, ...]]:
+    def _row_specs(r: reasoning.ProbeResult) -> list[tuple[tuple[str, ...], bool]]:
         def row(v: reasoning.VariantResult, label: str, works: str) -> tuple[str, ...]:
             ok = v.status == "ok"
             # a timeout/HTTP error took real time; "not supported" was answered at once
@@ -1178,19 +1272,27 @@ class ProbeResultDialog(QDialog):
             return (label, works, f"{v.reasoning_tokens:,}" if ok else "–",
                     f"{v.completion_tokens:,}" if ok else "–", secs)
         base = r.baseline
-        out = [row(base, "Baseline (no switch)", "baseline" if base.status == "ok" else variant_works(base, base))]
-        chosen = r.off.name if r.off else ""
+        out: list[tuple[tuple[str, ...], bool]] = [
+            (row(base, "Baseline (no switch)", "baseline" if base.status == "ok" else variant_works(base, base)), False)
+        ]
+        chosen_off = r.off.name if r.off else ""
         for v in r.results:
             works = variant_works(v, base)
-            if v.name == chosen:
+            is_chosen = bool(chosen_off) and v.name == chosen_off
+            if is_chosen:
                 works += " (chosen)"
-            out.append(row(v, v.label, works))
+            out.append((row(v, v.label, works), is_chosen))
         for v in r.effort_results:
             works = variant_works(v, base)
-            if r.effort and v.name == r.effort_variant:
+            is_chosen = bool(r.effort) and v.name == r.effort_variant
+            if is_chosen:
                 works = "yes (used)"
-            out.append(row(v, f"{v.label} = {v.level}", works))
+            out.append((row(v, f"{v.label} = {v.level}", works), is_chosen))
         return out
+
+    @classmethod
+    def rows(cls, r: reasoning.ProbeResult) -> list[tuple[str, ...]]:
+        return [cells for cells, _chosen in cls._row_specs(r)]
 
 
 class GamesTab(QWidget):
@@ -1313,21 +1415,56 @@ class GeneralTab(QWidget):
         self.draft["theme"] = self.theme_combo.currentData() or "system"
 
 
+def _migrate_draft(draft: dict) -> dict[str, str]:
+    """Convert legacy multi-model provider entries in ``draft`` in place; return deferred
+    ``{target: source}`` keyring copies to perform on OK."""
+    providers = draft.get("providers")
+    if not isinstance(providers, dict):
+        draft["providers"] = {}
+        return {}
+    if not any(is_legacy_provider(p) or not isinstance(p, dict) for p in providers.values()):
+        return {}
+    new: dict[str, dict] = {}
+    copies: dict[str, str] = {}
+    taken = set(providers)
+    for name, data in providers.items():
+        if isinstance(data, dict) and not is_legacy_provider(data):
+            new[name] = data
+            continue
+        for i, (pname, pdata) in enumerate(split_legacy_provider(name, data, taken | set(new))):
+            new[pname] = pdata
+            taken.add(pname)
+            if i == 0:
+                continue
+            try:
+                has_key = bool(keystore.get_key(name))
+            except Exception:
+                lst = draft.get("keys_to_reenter")
+                if not isinstance(lst, list):
+                    lst = []
+                    draft["keys_to_reenter"] = lst
+                if pname not in lst:
+                    lst.append(pname)
+                continue
+            if has_key:
+                copies[pname] = name
+    draft["providers"] = new
+    return copies
+
+
 class SettingsDialog(QDialog):
     def __init__(self, cfg: Config, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Settings")
         self.resize(900, 600)
         self.cfg = cfg
+        self._closed = False
         self._initial_theme = current_mode() if is_applied() else (cfg.get("theme") or "system")
         self._theme_previewed = False
-        providers = cfg.get("providers")
-        if hasattr(cfg, "migrate") and isinstance(providers, dict) and any(
-                is_legacy_provider(p) or not isinstance(p, dict) for p in providers.values()):
-            cfg.migrate()                           # old entries (several models): one provider per model
         self.draft = copy.deepcopy(dict(cfg))
+        migrated_copies = _migrate_draft(self.draft)
         plugins = load_plugins()
-        self.providers_tab = ProvidersTab(self.draft)
+        self.providers_tab = ProvidersTab(self.draft, pending_key_copies=migrated_copies)
         self.games_tab = GamesTab(self.draft, plugins)
         self.general_tab = GeneralTab(self.draft, plugins, on_theme_preview=self._preview_theme)
         self.tabs = QTabWidget()
@@ -1351,7 +1488,12 @@ class SettingsDialog(QDialog):
         self.draft["batch_tokens"] = self.general_tab.batch_spin.value()
         self.providers_tab._update_batch_default()
 
+    def active_jobs(self) -> list[Job]:
+        return self.providers_tab.active_jobs()
+
     def showEvent(self, event) -> None:
+        self._closed = False
+        self.providers_tab._closed = False
         super().showEvent(event)
         _no_auto_default(self)                      # QDialogButtonBox makes OK the default when shown
 
@@ -1398,6 +1540,11 @@ class SettingsDialog(QDialog):
             if isinstance(app, QApplication):
                 apply_theme(app, self._initial_theme)
 
+    def done(self, result: int) -> None:
+        self._closed = True
+        self.providers_tab._closed = True
+        super().done(result)
+
     def reject(self) -> None:
         if self._test_running():
             return
@@ -1410,36 +1557,54 @@ class SettingsDialog(QDialog):
             self._test_running()
             return
         super().closeEvent(event)
-        if event.isAccepted() and self.result() != QDialog.DialogCode.Accepted:
-            self._restore_theme()
+        if event.isAccepted():
+            self._closed = True
+            self.providers_tab._closed = True
+            if self.result() != QDialog.DialogCode.Accepted:
+                self._restore_theme()
 
-    def accept(self) -> None:
+    def accept(self) -> bool:
         tab = self.providers_tab
         if self._test_running():
-            return
+            return False
         if tab.key_edit.text().strip():
             choice = self.ask_save_typed_key()
             if choice == "cancel" or (choice == "save" and not tab.save_key()):
                 self.tabs.setCurrentWidget(tab)
-                return
+                return False
         if tab.form_dirty() and not tab.apply_form():
             self.tabs.setCurrentWidget(tab)
-            return
+            return False
         self.games_tab.write_back()
         self.general_tab.write_back()
         for data in self.draft.get("providers", {}).values():
             if isinstance(data, dict):
                 for key in OBSOLETE_KEYS:
                     data.pop(key, None)
+        snapshot = copy.deepcopy(dict(self.cfg))
+        pending_backup = dict(self.providers_tab.pending_key_copies)
+        migrated_backup = set(self.providers_tab._migrated_copies)
         self.cfg.clear()
         self.cfg.update(copy.deepcopy(self.draft))
         failed = self._copy_keys()
-        self.cfg.save()
-        if failed:
+        try:
+            self.cfg.save()
+        except (OSError, ValueError) as e:
+            self.cfg.clear()
+            self.cfg.update(snapshot)
+            self.providers_tab.pending_key_copies = pending_backup
+            self.providers_tab._migrated_copies = migrated_backup
+            QMessageBox.critical(
+                self, "Could not save",
+                f"The settings could not be saved: {e}\n\nYour change is kept in this window; try again.")
+            return False
+        warn = [t for t in failed if t not in migrated_backup]
+        if warn:
             QMessageBox.warning(self, "API key",
-                                "The API key could not be copied to: " + ", ".join(failed)
+                                "The API key could not be copied to: " + ", ".join(warn)
                                 + ".\nPlease enter the key for these providers in Settings > Providers.")
         super().accept()
+        return True
 
     def _copy_keys(self) -> list[str]:
         """Copy the keys of duplicated providers (pending since "Duplicate"). Returns the names that failed."""
@@ -1455,8 +1620,12 @@ class SettingsDialog(QDialog):
                 problem = True
             if problem:
                 failed.append(target)
-                lst = self.cfg.setdefault("keys_to_reenter", [])
+                lst = self.cfg.get("keys_to_reenter")
+                if not isinstance(lst, list):
+                    lst = []
+                    self.cfg["keys_to_reenter"] = lst
                 if target not in lst:
                     lst.append(target)
         self.providers_tab.pending_key_copies.clear()
+        self.providers_tab._migrated_copies.clear()
         return failed

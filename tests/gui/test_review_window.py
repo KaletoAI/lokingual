@@ -328,3 +328,103 @@ def test_save_keeps_changes_of_other_process(window, workspace):
     assert disk.get("happy beta")["dst"] == "fröhlich beta (CLI)"
     assert window.current_row()["translation"] == "fröhlich alpha"
     assert window.current_row()["status"] == "reviewed"
+
+
+def test_save_and_reset_error_restores_memory_and_keeps_edit(window, workspace, monkeypatch):
+    errors = []
+    monkeypatch.setattr(QMessageBox, "critical",
+                        lambda _parent, title, text: errors.append((title, text)) or QMessageBox.StandardButton.Ok)
+    _select_source(window, "happy alpha")
+    first_src = window.current_row()["source"]
+    real_save = workspace.memory.save
+    monkeypatch.setattr(workspace.memory, "save", lambda: (_ for _ in ()).throw(OSError("permission denied")))
+    window.translation_edit.setPlainText("unverloren")
+    window.save_and_next()
+    assert len(errors) == 1 and errors[0][0] == "Could not save"
+    assert "permission denied" in errors[0][1] and "Your change is kept in this window; try again." in errors[0][1]
+    assert window.current_row()["source"] == first_src
+    assert window.translation_edit.toPlainText().startswith("unverloren")
+    assert workspace.memory.get(first_src) is None and workspace.memory.status(first_src) == "open"
+
+    # Let save succeed once, then fail during reset_current: RAM stays reviewed
+    monkeypatch.setattr(workspace.memory, "save", real_save)
+    assert window.save_current()
+    saved_text = workspace.memory.get(first_src)["dst"]
+    monkeypatch.setattr(workspace.memory, "save", lambda: (_ for _ in ()).throw(OSError("disk full")))
+    assert window.reset_current() is False
+    assert len(errors) == 2 and "disk full" in errors[1][1]
+    assert workspace.memory.status(first_src) == "reviewed"
+    assert workspace.memory.get(first_src)["dst"] == saved_text
+    assert window.current_row()["status"] == "reviewed"
+
+
+def test_package_literally_named_all_packages(qtbot, workspace, monkeypatch):
+    from tests.gui.conftest import ABOUT
+    mod = os.path.join(workspace.install.path, "Mods", "literal_all")
+    os.makedirs(os.path.join(mod, "About"))
+    os.makedirs(os.path.join(mod, "Defs"))
+    with open(os.path.join(mod, "About", "About.xml"), "w", encoding="utf-8") as f:
+        f.write(ABOUT.format(name=ALL_PACKAGES, pid="literal_all"))
+    with open(os.path.join(mod, "Defs", "d.xml"), "w", encoding="utf-8") as f:
+        f.write("<Defs><ThoughtDef><defName>T_Lit</defName><label>only in literal all</label></ThoughtDef></Defs>")
+    workspace.scan()
+    monkeypatch.setattr(ReviewWindow, "_ask_unsaved", lambda self: "discard")
+    w = ReviewWindow(workspace, None)
+    qtbot.addWidget(w)
+    total = w.model.rowCount()
+    assert total == 9 and w.proxy.rowCount() == 9
+    assert w.package_combo.itemData(0) == ""
+    pkg_idx = next(i for i in range(1, w.package_combo.count()) if w.package_combo.itemData(i) == ALL_PACKAGES)
+    w.package_combo.setCurrentIndex(pkg_idx)
+    assert _visible_sources(w) == ["only in literal all"]
+    w.package_combo.setCurrentIndex(0)
+    assert w.proxy.rowCount() == total
+    # Direct callers passing ALL_PACKAGES to ReviewFilter.set_package still clear the filter
+    filt = ReviewFilter()
+    filt.setSourceModel(w.model)
+    filt.set_package("Alpha Mod")
+    assert filt.rowCount() == 4
+    filt.set_package(ALL_PACKAGES)
+    assert filt.rowCount() == total
+
+
+def test_debounced_search_flushed_and_empty_search_immediate(qtbot, workspace, monkeypatch):
+    import lokingual.gui.review_window as rw
+    from PySide6.QtWidgets import QMenu
+    monkeypatch.setattr(rw, "SEARCH_DELAY_ROWS", 0)
+    monkeypatch.setattr(ReviewWindow, "_ask_unsaved", lambda self: "discard")
+    w = ReviewWindow(workspace, None)
+    qtbot.addWidget(w)
+    w.search_edit.setText("happy alpha")
+    assert w._search_timer.isActive()
+    assert w.proxy.rowCount() == 8                      # deferred until pause or flush
+    assert w.shown_sources() == ["happy alpha"]         # shown_sources flushes immediately
+    assert not w._search_timer.isActive() and w.proxy.rowCount() == 1
+
+    # Clearing / empty search text applies immediately without waiting for timer
+    w.search_edit.setText("")
+    assert not w._search_timer.isActive() and w.proxy.rowCount() == 8
+
+    # retranslate_shown flushes pending search
+    emitted = []
+    w.retranslate_requested.connect(emitted.append)
+    w.search_edit.setText("happy beta")
+    assert w._search_timer.isActive() and w.proxy.rowCount() == 8
+    w.retranslate_shown()
+    assert not w._search_timer.isActive() and emitted == [["happy beta"]]
+
+    # Context menu flushes pending search before counting shown rows
+    w.search_edit.setText("")
+    w.search_edit.setText("feel good")
+    assert w._search_timer.isActive() and w.proxy.rowCount() == 8
+    menu_actions = []
+
+    class SpyMenu(QMenu):
+        def exec(self, *_a):
+            menu_actions.extend(a.text() for a in self.actions())
+            return None
+
+    monkeypatch.setattr(rw, "QMenu", SpyMenu)
+    w._context_menu(w.table.viewport().rect().center())
+    assert not w._search_timer.isActive() and w.proxy.rowCount() == 2
+    assert any("Re-translate all shown (2)" in t for t in menu_actions)

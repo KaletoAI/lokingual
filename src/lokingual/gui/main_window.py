@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog,
 from ..core.config import Config
 from ..core.workspace import LANG_NAMES, PackageStatus, Workspace, WorkspaceError
 from ..plugins import load_plugins
+from . import model_picker
 from .util import OUTPUT_FACTOR, ElidedCombo, approx_cost, clean_price, estimate_cost, format_cost
 from .workers import Job
 
@@ -712,7 +713,10 @@ class MainWindow(QMainWindow):
             self.log_view.appendPlainText(text)
             self.statusBar().showMessage(text, 10000)
             return
-        self._show_message(QMessageBox.Icon.Warning, f"{title} failed", message)
+        details = getattr(self._job, "details", "")
+        box = self._show_message(QMessageBox.Icon.Warning, f"{title} failed", message)
+        if details:
+            box.setDetailedText(details)
 
     def _job_finished(self) -> None:
         job, self._job = self._job, None
@@ -977,11 +981,23 @@ class MainWindow(QMainWindow):
         Destroying a running QThread aborts the process, so this never gives up. Tasks that cannot be
         cancelled (Deploy) are allowed to finish; a modal, non-closable dialog explains the wait.
         """
-        translations = self._running_dialog_jobs()
-        for dialog_job in self._running_dialog_jobs(checks=True):  # e.g. a translation in TranslateDialog
+        foreground = set(self._running_dialog_jobs())
+        reuse_jobs = {j for d in getattr(self, "_dialogs", []) for j in getattr(d, "_reuse_jobs", [])}
+        for d in list(getattr(self, "_dialogs", [])):
+            if hasattr(d, "_closed"):
+                d._closed = True
+            tab = getattr(d, "providers_tab", None)
+            if tab is not None and hasattr(tab, "_closed"):
+                tab._closed = True
+        for dialog_job in self._running_dialog_jobs(checks=True):
             dialog_job.cancel()
-            self._wait_for(dialog_job, "Stopping the translation after the current batch…"
-                           if dialog_job in translations else "Stopping the reuse check…")
+            if dialog_job in foreground:
+                msg = "Stopping the translation after the current batch…"
+            elif dialog_job in reuse_jobs:
+                msg = "Stopping the reuse check…"
+            else:
+                msg = "Waiting for background task to finish…"
+            self._wait_for(dialog_job, msg)
         job = self._job
         if job is None:
             return
@@ -1001,14 +1017,32 @@ class MainWindow(QMainWindow):
         self._job_cancellable = False
         job.deleteLater()
 
-    def _running_dialog_jobs(self, checks: bool = False) -> list:
-        """Jobs owned by child dialogs (TranslateDialog keeps its Job in ``.job``); with ``checks``
-        also their background checks (``._reuse_jobs``: cancelled at once, never asked about)."""
-        jobs = []
-        for d in list(getattr(self, "_dialogs", [])):
-            for job in [getattr(d, "job", None), *(getattr(d, "_reuse_jobs", []) if checks else [])]:
-                if job is not None and job.is_running():
+    def _running_dialog_jobs(self, checks: bool = False) -> list[Job]:
+        """Jobs owned by child windows/dialogs; with ``checks`` also background jobs
+        (reuse checks, review similarity index, ``/models`` fetches – cancelled at once without asking)."""
+        jobs: list[Job] = []
+        seen: set[Job] = set()
+        if not checks:
+            for d in list(getattr(self, "_dialogs", [])):
+                probe = getattr(getattr(d, "providers_tab", None), "_probe_job", None)
+                for job in (getattr(d, "job", None), probe):
+                    if job is not None and job.is_running() and job not in seen:
+                        seen.add(job)
+                        jobs.append(job)
+            return jobs
+        for w in [*list(getattr(self, "_dialogs", [])), getattr(self, "_review", None)]:
+            if w is None:
+                continue
+            cand = w.active_jobs() if hasattr(w, "active_jobs") else \
+                [getattr(w, "job", None), *getattr(w, "_reuse_jobs", [])]
+            for job in cand:
+                if job is not None and job.is_running() and job not in seen:
+                    seen.add(job)
                     jobs.append(job)
+        for job in model_picker.active_jobs():
+            if job.is_running() and job not in seen:
+                seen.add(job)
+                jobs.append(job)
         return jobs
 
     def _wait_for(self, job: Job, text: str) -> None:

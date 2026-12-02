@@ -450,3 +450,50 @@ def test_model_filter_list_hidden_until_it_applies(qtbot, providers, fake_llm, n
     assert dlg.model_list.isHidden() and dlg.models_label.isHidden()
     dlg.set_statuses({TRANSLATED})
     assert not dlg.model_list.isHidden() and dlg.model_list.isEnabled()
+
+
+def test_start_stops_running_reuse_check_before_translating(qtbot, providers, fake_llm, no_boxes, monkeypatch):
+    import time
+    reuse_entered = threading.Event()
+    reuse_running_at_translate = []
+    real_reuse = type(providers).reuse_report
+    real_translate = type(providers).translate
+
+    def slow_reuse(self, *a, should_stop=lambda: False, **kw):
+        reuse_entered.set()
+        while not should_stop():
+            time.sleep(0.01)
+        time.sleep(0.05)
+        return real_reuse(self, *a, should_stop=should_stop, **kw)
+
+    monkeypatch.setattr(type(providers), "reuse_report", slow_reuse)
+    dlg = make(qtbot, providers, ["Alpha Mod"])
+    assert reuse_entered.wait(5)
+    reuse_jobs = list(dlg._reuse_jobs)
+    assert reuse_jobs and all(j.is_running() for j in reuse_jobs)
+
+    def spy_translate(self, *a, **kw):
+        reuse_running_at_translate.append(any(j.is_running() for j in reuse_jobs))
+        return real_translate(self, *a, **kw)
+
+    monkeypatch.setattr(type(providers), "translate", spy_translate)
+    run(qtbot, dlg)
+    assert reuse_running_at_translate == [False]
+
+
+def test_reasoning_and_include_reviewed_disabled_while_running(qtbot, providers, fake_llm, no_boxes, monkeypatch):
+    providers.memory.review("happy alpha", "fröhlich")
+    providers.memory.save()
+    gate, entered = _gate_llm(monkeypatch)
+    dlg = make(qtbot, providers, texts=["happy alpha", "happy beta"])
+    assert not dlg.include_reviewed_check.isHidden()
+    assert dlg.reasoning_combo.isEnabled() and dlg.include_reviewed_check.isEnabled()
+    dlg.start()
+    try:
+        assert entered.wait(5)
+        assert not dlg.reasoning_combo.isEnabled()
+        assert not dlg.include_reviewed_check.isEnabled()
+    finally:
+        gate.set()
+    qtbot.waitUntil(lambda: not dlg.is_running(), timeout=10000)
+    assert dlg.reasoning_combo.isEnabled() and dlg.include_reviewed_check.isEnabled()

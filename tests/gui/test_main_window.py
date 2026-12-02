@@ -450,3 +450,114 @@ def test_util_cost_helpers():
     assert format_price(None) == "price unknown"
     assert model_price({"prices": {"m": {"in": 1, "out": 2}}}, "m") == {"in": 1.0, "out": 2.0}
     assert model_price({"prices": "junk"}, "m") is None and model_price({"price_per_1k": 0.5}, "m") is None
+
+
+def test_shutdown_waits_for_review_similar_and_settings_models_jobs(qtbot, workspace, monkeypatch):
+    import lokingual.gui.review_window as rw
+    from lokingual.core.llm import ModelInfo, OpenAICompatible
+    from lokingual.core.memory import TRANSLATED
+    from lokingual.gui import model_picker
+    monkeypatch.setattr(rw, "SYNC_INDEX_MAX", 0)
+    workspace.memory.set("extra translated string", "übersetzt", TRANSLATED, "m")
+    workspace._reuse = None
+    sim_entered, sim_release = threading.Event(), threading.Event()
+    mod_entered, mod_release = threading.Event(), threading.Event()
+    real_sim = mw.Workspace.similar_snapshot
+
+    def slow_similar(self):
+        sim_entered.set()
+        sim_release.wait(5)
+        return real_sim(self)
+
+    def slow_models(self, timeout=20):
+        mod_entered.set()
+        mod_release.wait(5)
+        return [ModelInfo("m1")]
+
+    monkeypatch.setattr(mw.Workspace, "similar_snapshot", slow_similar)
+    monkeypatch.setattr(OpenAICompatible, "list_model_infos", slow_models)
+    win = make_window(qtbot, workspace.cfg)
+    win.open_review()
+    review = win._review
+    open_row = next(i for i in range(review.model.rowCount()) if review.model.row_dict(i)["status"] == "open")
+    review.select_source_row(open_row)
+    assert sim_entered.wait(5)
+    assert len(review.active_jobs()) == 1
+    sim_job = review._similar_job
+
+    # Open Settings directly (actions are disabled while reviewing, or open via open_settings after hiding)
+    from lokingual.gui.settings_dialog import SettingsDialog
+    dlg = SettingsDialog(workspace.cfg, win)
+    win._keep(dlg)
+    dlg.providers_tab.load_models()
+    assert mod_entered.wait(5)
+    assert len(dlg.active_jobs()) == 1 and len(model_picker.active_jobs()) == 1
+    mod_job = dlg.providers_tab._fetch_job
+
+    QTimer.singleShot(300, lambda: (sim_release.set(), mod_release.set()))
+    win.shutdown()
+    assert not sim_job.is_running()
+    assert not mod_job.is_running()
+    review.close()
+    dlg.close()
+
+
+def test_workers_wants_progress_details_and_redaction(qtbot, workspace, monkeypatch):
+    from lokingual.core.llm import AuthError
+    from lokingual.gui.workers import Job, _wants_progress
+
+    def kw_only(log, should_stop, *, timeout=5):
+        return timeout
+
+    def three_pos(log, should_stop, progress=None):
+        return progress
+
+    def var_pos(*args):
+        return len(args)
+
+    assert _wants_progress(kw_only) is False
+    assert _wants_progress(three_pos) is True
+    assert _wants_progress(var_pos) is True
+
+    res = []
+    j1 = Job(kw_only)
+    j1.done.connect(res.append)
+    j1.start()
+    qtbot.waitUntil(lambda: bool(res), timeout=5000)
+    assert res == [5]
+
+    got_var = []
+    j2 = Job(var_pos)
+    j2.done.connect(got_var.append)
+    j2.start()
+    qtbot.waitUntil(lambda: bool(got_var), timeout=5000)
+    assert got_var == [3]
+
+    # AuthError redaction
+    auth_msgs = []
+    j_auth = Job(lambda log, stop: (_ for _ in ()).throw(
+        AuthError("401 with bearer my-secret-jwt and key sk-abcdefgh12345678")))
+    j_auth.failed.connect(auth_msgs.append)
+    j_auth.start()
+    qtbot.waitUntil(lambda: bool(auth_msgs), timeout=5000)
+    assert "my-secret-jwt" not in auth_msgs[0]
+    assert "abcdefgh12345678" not in auth_msgs[0]
+    assert j_auth.details == ""
+
+    # Unexpected error: main text has no traceback, details holds redacted traceback, MainWindow sets detailedText
+    win = make_window(qtbot, workspace.cfg)
+
+    def crash():
+        raise RuntimeError("boom Authorization: Bearer super-secret-token key=sk-SECRETKEY123456")
+
+    monkeypatch.setattr(win.workspace, "build", crash)
+    win.start_build()
+    qtbot.waitUntil(lambda: not win.is_busy() and win._message_box is not None, timeout=10000)
+    main_text = win._message_box.text()
+    detailed = win._message_box.detailedText()
+    assert "Traceback" not in main_text
+    assert "Unexpected error: boom" in main_text
+    assert "Traceback" in detailed
+    for leak in ("super-secret-token", "SECRETKEY123456"):
+        assert leak not in main_text
+        assert leak not in detailed

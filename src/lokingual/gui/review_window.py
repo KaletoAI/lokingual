@@ -1,6 +1,7 @@
 """Review and edit translations of a workspace (one row per unique source string)."""
 from __future__ import annotations
 
+import copy
 import html
 import re
 from typing import Any
@@ -8,8 +9,8 @@ from typing import Any
 from PySide6.QtCore import (QAbstractTableModel, QEvent, QItemSelectionModel, QModelIndex, QObject, QSize,
                             QPersistentModelIndex, QSortFilterProxyModel, Qt, QTimer, Signal)
 from PySide6.QtGui import QBrush, QHelpEvent, QKeyEvent, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFormLayout, QHBoxLayout, QHeaderView, QLabel,
-                               QFrame, QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFormLayout, QHBoxLayout, QHeaderView,
+                               QFrame, QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea,
                                QSplitter, QTableView, QToolTip, QVBoxLayout, QWidget)
 
 from ..core.config import short_model
@@ -268,9 +269,9 @@ class ReviewFilter(QSortFilterProxyModel):
         self._text = text.strip().lower()
         self.endFilterChange()
 
-    def set_package(self, package: str) -> None:
+    def set_package(self, package: str, *, literal: bool = False) -> None:
         self.beginFilterChange()
-        self._package = "" if package == ALL_PACKAGES else package
+        self._package = package if literal else ("" if package == ALL_PACKAGES else package)
         self.endFilterChange()
 
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex | QPersistentModelIndex) -> bool:
@@ -318,6 +319,7 @@ class ReviewWindow(QWidget):
         self._next_target: int | None = None       # source row "Next" goes to when nothing is selected
         self._next_hint = 0                        # fallback proxy row for "Next" when nothing is selected
         self._syncing = False                      # True while the window moves the selection itself
+        self._closing = False
         self._rule_cache: dict[str, dict] = {}     # source -> Workspace.rule_values (for the shown row)
         self._build_ui()
         self._fill_packages()
@@ -378,7 +380,8 @@ class ReviewWindow(QWidget):
         self.search_edit.textChanged.connect(self._on_filter_text)
         self._search_timer = QTimer(self, singleShot=True, interval=SEARCH_DELAY_MS, timeout=self._apply_search)
         self.package_combo = QComboBox(self)
-        self.package_combo.currentTextChanged.connect(self._on_filter_package)
+        self.package_combo.currentIndexChanged.connect(
+            lambda _i: self._on_filter_package(self.package_combo.currentData()))
         self.model_combo = QComboBox(self)
         self.model_combo.setToolTip("Only translations made by this model")
         # long model ids must not push the search field away: the popup still shows them in full
@@ -572,7 +575,9 @@ class ReviewWindow(QWidget):
     def _fill_packages(self) -> None:
         self.package_combo.blockSignals(True)
         self.package_combo.clear()
-        self.package_combo.addItems([ALL_PACKAGES, *self.model.packages()])
+        self.package_combo.addItem(ALL_PACKAGES, "")
+        for pkg in self.model.packages():
+            self.package_combo.addItem(pkg, pkg)
         self.package_combo.blockSignals(False)
 
     # -------------------------------------------------------------- filters
@@ -580,16 +585,24 @@ class ReviewWindow(QWidget):
         self._apply_filter(self.proxy.set_status, status)
 
     def _on_filter_text(self, text: str) -> None:
-        if self.model.rowCount() >= SEARCH_DELAY_ROWS:      # filtering 100k rows per keystroke: wait for a pause
+        if text.strip() and self.model.rowCount() >= SEARCH_DELAY_ROWS:      # filtering 100k rows per keystroke: wait for a pause
             self._search_timer.start()
             return
+        self._search_timer.stop()
         self._apply_filter(self.proxy.set_text, text)
+
+    def _flush_search(self) -> None:
+        if self._search_timer.isActive():
+            self._search_timer.stop()
+            self._apply_search()
 
     def _apply_search(self) -> None:
         self._apply_filter(self.proxy.set_text, self.search_edit.text())
 
-    def _on_filter_package(self, package: str) -> None:
-        self._apply_filter(self.proxy.set_package, package)
+    def _on_filter_package(self, package: str | None = None) -> None:
+        if package is None:
+            package = self.package_combo.currentData() or ""
+        self._apply_filter(lambda p: self.proxy.set_package(p, literal=True), package)
 
     def _on_filter_model(self, _index: int) -> None:
         self._apply_filter(self.proxy.set_model, self.model_combo.currentData())
@@ -711,13 +724,24 @@ class ReviewWindow(QWidget):
             return True
         return False
 
+    def active_jobs(self) -> list[Job]:
+        return [self._similar_job] if self._similar_job is not None and self._similar_job.is_running() else []
+
     def closeEvent(self, event) -> None:
+        if self._closing:
+            event.ignore()
+            return
         if not self._resolve_unsaved():
             event.ignore()
             return
-        if self._similar_job is not None:
-            while not self._similar_job.wait(100):  # a running QThread must not be destroyed (~1-2 s)
-                pass
+        if self._similar_job is not None and not self._similar_job.wait(100):
+            self._closing = True
+            try:
+                self._similar_job.cancel()
+                while not self._similar_job.wait(50):  # a running QThread must not be destroyed (~1-2 s)
+                    QApplication.processEvents()
+            finally:
+                self._closing = False
         super().closeEvent(event)
 
     def _show_row(self, source_row: int | None) -> None:
@@ -763,9 +787,12 @@ class ReviewWindow(QWidget):
         ws = self.ws
         job = Job(lambda log, should_stop: ws.similar_snapshot())
         job.done.connect(self._on_similar_ready)
-        job.failed.connect(lambda _message: self._on_similar_ready(lambda _source: None))
+        job.failed.connect(self._on_similar_failed)
         self._similar_job = job
         job.start()
+
+    def _on_similar_failed(self, _message: str) -> None:
+        self._on_similar_ready(lambda _source: None)
 
     def _on_similar_ready(self, lookup) -> None:
         self._similar_lookup = lookup
@@ -838,6 +865,25 @@ class ReviewWindow(QWidget):
         if text:
             self.translation_edit.setPlainText(text)
 
+    def _snapshot_entry(self, source: str) -> tuple[str, dict | None, bool, float | None]:
+        h = text_hash(source)
+        entry = self.ws.memory.entries.get(h)
+        overwrote = getattr(self.ws.memory, "_overwrote", {})
+        return h, copy.deepcopy(entry) if entry is not None else None, h in overwrote, overwrote.get(h)
+
+    def _restore_entry(self, snap: tuple[str, dict | None, bool, float | None]) -> None:
+        h, entry, had_overwrote, old_overwrote = snap
+        if entry is None:
+            self.ws.memory.entries.pop(h, None)
+        else:
+            self.ws.memory.entries[h] = entry
+        overwrote = getattr(self.ws.memory, "_overwrote", None)
+        if isinstance(overwrote, dict):
+            if had_overwrote:
+                overwrote[h] = old_overwrote  # type: ignore[assignment]
+            else:
+                overwrote.pop(h, None)
+
     def save_current(self) -> bool:
         """Save the editor text as human-reviewed. Returns True if saved."""
         r = self.current_row()
@@ -850,8 +896,16 @@ class ReviewWindow(QWidget):
         if not placeholders_ok(r["source"], text) and not self._confirm_placeholders(r["source"], text):
             return False
         nxt = self._next_source()
+        snap = self._snapshot_entry(r["source"])
         self.ws.memory.review(r["source"], text)
-        self.ws.memory.save()                      # merges changes other processes saved meanwhile
+        try:
+            self.ws.memory.save()                  # merges changes other processes saved meanwhile
+        except (OSError, ValueError) as e:
+            self._restore_entry(snap)
+            QMessageBox.critical(
+                self, "Could not save",
+                f"The translation memory could not be saved: {e}\n\nYour change is kept in this window; try again.")
+            return False
         self._refresh_current(nxt)
         self._sync_rows_from_memory()
         return True
@@ -880,18 +934,27 @@ class ReviewWindow(QWidget):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
         return answer == QMessageBox.StandardButton.Yes
 
-    def reset_current(self) -> None:
+    def reset_current(self) -> bool:
         r = self.current_row()
         if r is None:
-            return
+            return False
         # live status: a save may have merged another process's review into memory
         if self.ws.memory.status(r["source"]) == "reviewed" and not self._confirm_reset():
-            return
+            return False
         nxt = self._next_source()
+        snap = self._snapshot_entry(r["source"])
         self.ws.memory.reset(r["source"])
-        self.ws.memory.save()
+        try:
+            self.ws.memory.save()
+        except (OSError, ValueError) as e:
+            self._restore_entry(snap)
+            QMessageBox.critical(
+                self, "Could not save",
+                f"The translation memory could not be saved: {e}\n\nYour change is kept in this window; try again.")
+            return False
         self._refresh_current(nxt)
         self._sync_rows_from_memory()
+        return True
 
     def _sync_rows_from_memory(self) -> None:
         """After a save merged entries from another process, show them in the other rows too."""
@@ -949,12 +1012,14 @@ class ReviewWindow(QWidget):
 
     def shown_sources(self) -> list[str]:
         """Source texts of all rows the filters show."""
+        self._flush_search()
         return [self.model.row_dict(self._source_of(i))["source"] for i in range(self.proxy.rowCount())]
 
     def retranslate_selected(self) -> None:
         self._request_retranslate(self.selected_sources())
 
     def retranslate_shown(self) -> None:
+        self._flush_search()
         self._request_retranslate(self.shown_sources())
 
     def _request_retranslate(self, texts: list[str]) -> None:
@@ -963,6 +1028,7 @@ class ReviewWindow(QWidget):
         self.retranslate_requested.emit(texts)
 
     def _context_menu(self, pos) -> None:
+        self._flush_search()
         menu = QMenu(self)
         n_sel, n_shown = len(self.selected_sources()), self.proxy.rowCount()
         a_sel = menu.addAction(f"Re-translate selected ({n_sel:,})…", self.retranslate_selected)

@@ -53,8 +53,10 @@ def test_old_config_is_migrated_one_provider_per_model(qtbot, cfg, warnings):
     assert tab.current == "fake" and tab.form_model() == "fake-model" and not tab.form_dirty()
     # the source key only lives in LOKINGUAL_KEY_FAKE: never persisted into the keyring, flagged instead
     assert keystore.get_key("fake · fake-fallback") == ""
-    assert cfg["keys_to_reenter"] == ["fake · fake-fallback"]
+    assert sorted(dlg.draft["providers"]) == ["fake", "fake · fake-fallback"]
+    assert "fake · fake-fallback" not in cfg["providers"] and "keys_to_reenter" not in cfg
     dlg.accept()
+    assert cfg["keys_to_reenter"] == ["fake · fake-fallback"]
     saved = reload(cfg)["providers"]
     assert saved["fake"] == {"url": "http://fake.invalid/v1", "model": "fake-model"}
     assert saved["fake · fake-fallback"] == {"url": "http://fake.invalid/v1", "model": "fake-fallback"}
@@ -787,3 +789,148 @@ def test_small_settings_dialog_scrolls_instead_of_squashing(qtbot, dialog):
     for w in (tab.model_picker, tab.load_models_btn, tab.price_in_edit, tab.price_out_edit):
         assert w.height() >= w.minimumSizeHint().height(), w
     assert dialog.height() <= 520
+
+
+def test_old_config_cancel_leaves_cfg_and_keyring_unchanged(qtbot, cfg, monkeypatch, warnings):
+    import copy
+    monkeypatch.delenv("LOKINGUAL_KEY_FAKE")
+    keystore.set_key("fake", "sk-stored")
+    before = copy.deepcopy(dict(cfg))
+    dlg = SettingsDialog(cfg)
+    qtbot.addWidget(dlg)
+    assert sorted(dlg.draft["providers"]) == ["fake", "fake · fake-fallback"]
+    assert keystore.get_key("fake · fake-fallback") == ""
+    dlg.reject()
+    assert dict(cfg) == before
+    assert keystore.get_key("fake · fake-fallback") == ""
+    # Accepting copies the deferred keyring key
+    dlg2 = SettingsDialog(cfg)
+    qtbot.addWidget(dlg2)
+    dlg2.accept()
+    assert keystore.get_key("fake · fake-fallback") == "sk-stored"
+    assert sorted(cfg["providers"]) == ["fake", "fake · fake-fallback"]
+    assert not warnings
+
+
+def test_old_config_with_locked_keyring_marks_reenter_in_draft(qtbot, cfg, monkeypatch):
+    import copy
+    cfg["providers"]["fake"]["models"] = ["fake-model", "fake-fallback", "third-model"]
+    before = copy.deepcopy(dict(cfg))
+    monkeypatch.setattr(keystore, "get_key", lambda _p: (_ for _ in ()).throw(keystore.SecretsError("locked")))
+    dlg = SettingsDialog(cfg)
+    qtbot.addWidget(dlg)
+    assert sorted(dlg.draft["providers"]) == ["fake", "fake · fake-fallback", "fake · third-model"]
+    assert dlg.draft["keys_to_reenter"] == ["fake · fake-fallback", "fake · third-model"]
+    assert dict(cfg) == before
+
+
+def test_settings_save_error_restores_cfg_and_keeps_dialog_open(dialog, new_cfg, monkeypatch):
+    import copy
+    before = copy.deepcopy(dict(new_cfg))
+    errors = []
+    monkeypatch.setattr(QMessageBox, "critical",
+                        lambda _parent, title, text: errors.append((title, text)) or QMessageBox.StandardButton.Ok)
+    monkeypatch.setattr(new_cfg, "save", lambda: (_ for _ in ()).throw(OSError("disk full")))
+    dialog.show()
+    dialog.general_tab.batch_spin.setValue(4500)
+    assert dialog.accept() is False
+    assert errors and errors[0][0] == "Could not save"
+    assert "disk full" in errors[0][1] and "Your change is kept in this window; try again." in errors[0][1]
+    assert dict(new_cfg) == before
+    assert dialog.isVisible() and dialog.result() != SettingsDialog.DialogCode.Accepted
+
+
+def test_url_rejects_credentials_query_and_fragment():
+    for bad in ("https://user:pass@api.example.com/v1", "https://sk-key@api.example.com/v1",
+                "http://:secret@api.example.com/v1"):
+        with pytest.raises(ProviderError) as exc:
+            validate_url(bad)
+        assert str(exc.value) == "Do not put credentials in the URL – use the API key field."
+    for bad in ("https://api.example.com/v1?api_key=1", "https://api.example.com/v1?",
+                "https://api.example.com/v1#frag", "https://api.example.com/v1#"):
+        with pytest.raises(ProviderError):
+            validate_url(bad)
+
+
+def test_url_inline_cleartext_warning(dialog):
+    tab = dialog.providers_tab
+    assert tab.url_warning.property("role") == "warning"
+    for remote in ("http://api.example.com/v1", "http://8.8.8.8:8000/v1", "http://[2001:4860:4860::8888]/v1"):
+        tab.url_edit.setText(remote)
+        assert not tab.url_warning.isHidden(), remote
+        assert tab.url_warning.text() == "Unencrypted connection: the API key is sent in clear text."
+    for safe in ("https://api.example.com/v1", "http://localhost:11434/v1", "http://ollama:11434/v1",
+                 "http://127.0.0.1:8080/v1", "http://[::1]:8080/v1", "http://192.168.1.5:8080/v1",
+                 "http://10.0.0.2/v1", ""):
+        tab.url_edit.setText(safe)
+        assert tab.url_warning.isHidden(), safe
+
+
+def test_parse_price_thousands_and_decimal_separators():
+    from lokingual.gui.settings_dialog import parse_price
+    assert parse_price("$0,80") == pytest.approx(0.8)
+    assert parse_price("0,80") == pytest.approx(0.8)
+    assert parse_price("1,5") == pytest.approx(1.5)
+    assert parse_price("0,125") == pytest.approx(0.125)
+    assert parse_price("1,000") == pytest.approx(1000.0)
+    assert parse_price("12,500") == pytest.approx(12500.0)
+    assert parse_price("1,000,000") == pytest.approx(1_000_000.0)
+    assert parse_price("1,234.50") == pytest.approx(1234.5)
+    assert parse_price("1.234,50") == pytest.approx(1234.5)
+    for invalid in ("1,2,3", "12,34.50", "1.23,45", "1234,567.89"):
+        with pytest.raises(ProviderError):
+            parse_price(invalid, "input")
+
+
+def test_load_models_after_dialog_closed_shows_no_message_boxes(qtbot, new_cfg, monkeypatch):
+    import threading
+    from lokingual.core.llm import AuthError, OpenAICompatible
+    from lokingual.gui import model_picker
+    boxes = []
+    for kind in ("warning", "information", "critical"):
+        monkeypatch.setattr(QMessageBox, kind,
+                            lambda *a, _k=kind, **kw: boxes.append((_k, a)) or QMessageBox.StandardButton.Ok)
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_fail(self, timeout=20):
+        entered.set()
+        release.wait(5)
+        raise AuthError("401 unauthorized")
+
+    monkeypatch.setattr(OpenAICompatible, "list_model_infos", slow_fail)
+    dlg = SettingsDialog(new_cfg)
+    qtbot.addWidget(dlg)
+    dlg.show()
+    dlg.providers_tab.load_models()
+    assert entered.wait(5)
+    assert dlg.active_jobs() and model_picker.active_jobs()
+    dlg.reject()
+    release.set()
+    qtbot.waitUntil(lambda: not model_picker.active_jobs(), timeout=5000)
+    assert boxes == []
+
+
+def test_probe_result_dialog_row_specs_uses_result_data(qtbot):
+    from lokingual.core import reasoning
+    from lokingual.gui.settings_dialog import ProbeResultDialog
+    base = reasoning.VariantResult("baseline", "baseline", reasoning_tokens=200, completion_tokens=220,
+                                   prompt_tokens=40, seconds=1.0, output="ok", output_ok=True)
+    decoy = reasoning.VariantResult("decoy", "variant chosen decoy", reasoning_tokens=0, completion_tokens=20,
+                                    prompt_tokens=40, seconds=0.5, output="ok", output_ok=True)
+    real_off = next(v for v in reasoning.VARIANTS if v.name == "thinking_disabled")
+    chosen_res = reasoning.VariantResult("thinking_disabled", real_off.label, reasoning_tokens=0,
+                                         completion_tokens=20, prompt_tokens=40, seconds=0.5,
+                                         output="ok", output_ok=True)
+    eff = reasoning.VariantResult("reasoning_effort", "reasoning_effort", level="low", reasoning_tokens=10,
+                                  completion_tokens=30, prompt_tokens=40, seconds=0.6, output="ok", output_ok=True)
+    result = reasoning.ProbeResult("m", base, [decoy, chosen_res], [eff], off=real_off,
+                                   effort={"low": {"reasoning_effort": "low"}}, effort_variant="reasoning_effort")
+    specs = ProbeResultDialog._row_specs(result)
+    rows = ProbeResultDialog.rows(result)
+    assert rows == [cells for cells, _ in specs]
+    assert [flag for _, flag in specs] == [False, False, True, True]
+    dlg = ProbeResultDialog(result)
+    qtbot.addWidget(dlg)
+    assert not dlg.table.item(1, 0).font().bold()
+    assert dlg.table.item(2, 0).font().bold()
+    assert dlg.table.item(3, 0).font().bold()

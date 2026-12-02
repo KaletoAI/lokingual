@@ -50,6 +50,8 @@ class ExportDialog(QDialog):
         self._hints: dict[str, dict] = {}
         self._hits: dict[str, list[str]] = {}
         self._loading = False
+        self._cancelling = False
+        self._close_after_finish = False
         self.setWindowTitle("Export translations")
         self.setMinimumSize(640, 560)
         self.resize(900, 700)
@@ -189,15 +191,23 @@ class ExportDialog(QDialog):
         buttons = QHBoxLayout()
         self.open_btn = QPushButton("Open folder")
         self.open_btn.setEnabled(False)
+        self.cancel_label = QLabel()
+        self.cancel_label.setTextFormat(Qt.TextFormat.PlainText)
+        set_role(self.cancel_label, "muted")
+        self.cancel_label.hide()
         self.export_btn = QPushButton("Export")
         set_role(self.export_btn, "primary")
         self.export_btn.setDefault(True)
+        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn.hide()
         self.close_btn = QPushButton("Close")
-        for b in (self.open_btn, self.close_btn):
+        for b in (self.open_btn, self.cancel_btn, self.close_btn):
             b.setAutoDefault(False)
         buttons.addWidget(self.open_btn)
         buttons.addStretch(1)
+        buttons.addWidget(self.cancel_label)
         buttons.addWidget(self.export_btn)
+        buttons.addWidget(self.cancel_btn)
         buttons.addWidget(self.close_btn)
         lay.addLayout(buttons)
 
@@ -216,6 +226,7 @@ class ExportDialog(QDialog):
         self.browse_btn.clicked.connect(self._browse)
         self.export_btn.clicked.connect(self.start_export)
         self.open_btn.clicked.connect(self.open_folder)
+        self.cancel_btn.clicked.connect(self.cancel_export)
         self.close_btn.clicked.connect(self.reject)
         if self.table.rowCount():
             self.table.setCurrentCell(0, COL_NAME)
@@ -249,7 +260,7 @@ class ExportDialog(QDialog):
             done_item = QTableWidgetItem(f"{done:,} / {total:,}")
             done_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self.table.setItem(r, COL_DONE, done_item)
-            raw_author = self._hint(mid).get("author")
+            raw_author = mod.author
             author = QTableWidgetItem(raw_author) if raw_author else _MutedItem("unknown")
             self.table.setItem(r, COL_AUTHOR, author)
             self.table.setItem(r, COL_PERMISSION, QTableWidgetItem(self._permission_label(mid)))
@@ -293,8 +304,15 @@ class ExportDialog(QDialog):
             self.table.item(r, COL_NAME).setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
 
     def _check_all(self, checked: bool) -> None:
-        for r in range(self.table.rowCount()):
-            self.table.item(r, COL_NAME).setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
+        self._loading = True
+        try:
+            state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+            for r in range(self.table.rowCount()):
+                self.table.item(r, COL_NAME).setCheckState(state)
+        finally:
+            self._loading = False
+        self._update_warning()
+        self._update_state()
 
     def _on_item_changed(self, item: QTableWidgetItem) -> None:
         if self._loading or item.column() != COL_NAME:
@@ -305,7 +323,7 @@ class ExportDialog(QDialog):
     # -------------------------------------------------------------- details
     def _show_details(self) -> None:
         mid = self.current_package()
-        enabled = mid is not None
+        enabled = mid is not None and not self.is_running()
         self.permission_combo.setEnabled(enabled)
         self.permission_note.setEnabled(enabled)
         self._loading = True
@@ -393,6 +411,9 @@ class ExportDialog(QDialog):
     def is_running(self) -> bool:
         return self.job is not None
 
+    def active_jobs(self) -> list[Job]:
+        return [self.job] if self.job is not None and self.job.is_running() else []
+
     def _update_state(self) -> None:
         running = self.is_running()
         fmt = self.format_combo.currentData()
@@ -405,9 +426,17 @@ class ExportDialog(QDialog):
         self.dest_label.setVisible(bool(msg))
         ok = bool(self.selected_packages()) and bool(dest) and level != "error"
         self.export_btn.setEnabled(not running and ok and bool(self.units))
-        for w in (self.table, self.format_combo, self.dest_edit, self.browse_btn, self.all_btn, self.none_btn,
-                  self.close_btn):
+        has_pkg = self.current_package() is not None
+        self.permission_combo.setEnabled(not running and has_pkg)
+        self.permission_note.setEnabled(not running and has_pkg)
+        for w in (self.table, self.format_combo, self.dest_edit, self.browse_btn, self.all_btn, self.none_btn):
             w.setEnabled(not running)
+        self.close_btn.setVisible(not running)
+        self.close_btn.setEnabled(not running)
+        self.cancel_btn.setVisible(running)
+        self.cancel_btn.setEnabled(running and not self._cancelling)
+        if not running:
+            self.cancel_label.hide()
 
     def start_export(self) -> None:
         packages = self.selected_packages()
@@ -445,6 +474,8 @@ class ExportDialog(QDialog):
         self.progress.show()
         self.result_view.show()
         self._dest = dest
+        self._cancelling = False
+        self._close_after_finish = False
         self.job = Job(run, self)
         self.job.log.connect(self.result_view.appendPlainText)
         self.job.progress.connect(lambda p: self.progress.setValue(p[0]))
@@ -465,16 +496,29 @@ class ExportDialog(QDialog):
         self.open_btn.setEnabled(bool(self.paths))
         self.exported.emit(self.paths)
 
+    def cancel_export(self) -> None:
+        if self.job is None:
+            return
+        self._cancelling = True
+        self.job.cancel()
+        self.cancel_btn.setEnabled(False)
+        self.cancel_label.setText("Cancelling after the current package…")
+        self.cancel_label.show()
+
     def _on_failed(self, message: str) -> None:
         self.result_view.appendPlainText(f"ERROR: {message}")
 
     def _on_finished(self) -> None:
         job, self.job = self.job, None
+        self._cancelling = False
         if job is not None:
             job.wait(5000)
             job.deleteLater()
         self.progress.setValue(self.progress.maximum())
         self._update_state()
+        if self._close_after_finish:
+            self._close_after_finish = False
+            self.reject()
 
     def open_folder(self) -> None:
         dest = getattr(self, "_dest", "") or self.dest_edit.text().strip()
@@ -483,13 +527,16 @@ class ExportDialog(QDialog):
 
     # -------------------------------------------------------------- closing
     def reject(self) -> None:
-        if self.job is not None:
-            self.job.cancel()
-            self.job.wait(10000)
+        if self.is_running():
+            self._close_after_finish = True
+            self.cancel_export()
+            return
         super().reject()
 
     def closeEvent(self, event) -> None:
-        if self.job is not None:
-            self.job.cancel()
-            self.job.wait(10000)
+        if self.is_running():
+            event.ignore()
+            self._close_after_finish = True
+            self.cancel_export()
+            return
         super().closeEvent(event)

@@ -292,6 +292,11 @@ def fetch_models(url: str, key: str, on_done: Callable[[list], None], on_failed:
     return job
 
 
+def active_jobs() -> list[Job]:
+    """Running model-list fetch jobs."""
+    return [job for job in list(_running) if job.is_running()]
+
+
 def chat_models(infos: object) -> list[ModelInfo]:
     """The chat models of a fetch result (tolerates plain model names)."""
     if not isinstance(infos, list):

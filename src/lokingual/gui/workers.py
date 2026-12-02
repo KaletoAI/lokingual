@@ -15,6 +15,8 @@ touch widgets. Keep a reference to the Job until ``finished`` fires.
 """
 from __future__ import annotations
 
+import inspect
+import re
 import threading
 import time
 import traceback
@@ -76,40 +78,65 @@ def _beat() -> _Heartbeat | None:
     return _heartbeat
 
 
+_BEARER_RE = re.compile(r"(?i)bearer\s+\S+")
+_SK_RE = re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}")
+
+
+def redact_secrets(text: str) -> str:
+    """Redact Bearer tokens and sk-… API keys from user-facing error text."""
+    text = _BEARER_RE.sub("Bearer [redacted]", text)
+    return _SK_RE.sub("sk-[redacted]", text)
+
+
 class _Runner(QObject):
     log = Signal(str)
     progress = Signal(object)          # free-form payload from the job (e.g. (stats, n, total, model))
     done = Signal(object)
     failed = Signal(str)
+    failed_details = Signal(str, str)
     finished = Signal()
 
     def __init__(self, fn: Callable[..., Any], stop: threading.Event):
         super().__init__()
         self._fn, self._stop = fn, stop
+        self.details: str = ""
 
     def run(self) -> None:
+        self.details = ""
         try:
             result = self._fn(self.log.emit, self._stop.is_set, self.progress.emit) \
                 if _wants_progress(self._fn) else self._fn(self.log.emit, self._stop.is_set)
             self.done.emit(result)
         except AuthError as e:
-            self.failed.emit(f"Access denied by the LLM provider – check the API key in Settings.\n\n{e}")
+            msg = redact_secrets(f"Access denied by the LLM provider – check the API key in Settings.\n\n{e}")
+            self.failed.emit(msg)
+            self.failed_details.emit(msg, "")
         except BadRequest as e:
-            self.failed.emit(f"The provider rejected the request – check model name and URL.\n\n{e}")
+            msg = redact_secrets(f"The provider rejected the request – check model name and URL.\n\n{e}")
+            self.failed.emit(msg)
+            self.failed_details.emit(msg, "")
         except (WorkspaceError, ProviderError) as e:
-            self.failed.emit(str(e))
-        except Exception as e:                                  # unexpected: show details
-            self.failed.emit(f"Unexpected error: {e}\n\n{traceback.format_exc(limit=5)}")
+            msg = redact_secrets(str(e))
+            self.failed.emit(msg)
+            self.failed_details.emit(msg, "")
+        except Exception as e:                                  # unexpected: traceback in details
+            msg = redact_secrets(f"Unexpected error: {e}")
+            self.details = redact_secrets(traceback.format_exc(limit=5))
+            self.failed.emit(msg)
+            self.failed_details.emit(msg, self.details)
         finally:
             self.finished.emit()
 
 
 def _wants_progress(fn: Callable) -> bool:
     try:
-        import inspect
-        return len(inspect.signature(fn).parameters) >= 3
+        params = inspect.signature(fn).parameters.values()
     except (TypeError, ValueError):
         return False
+    if any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params):
+        return True
+    pos = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    return sum(1 for p in params if p.kind in pos) >= 3
 
 
 class Job(QObject):
@@ -118,6 +145,7 @@ class Job(QObject):
     progress = Signal(object)
     done = Signal(object)
     failed = Signal(str)
+    failed_details = Signal(str, str)
     finished = Signal()
 
     def __init__(self, fn: Callable[..., Any], parent: QObject | None = None):
@@ -131,8 +159,13 @@ class Job(QObject):
         self._runner.progress.connect(self.progress)
         self._runner.done.connect(self.done)
         self._runner.failed.connect(self.failed)
+        self._runner.failed_details.connect(self.failed_details)
         self._runner.finished.connect(self._thread.quit, Qt.ConnectionType.DirectConnection)
         self._thread.finished.connect(self.finished)
+
+    @property
+    def details(self) -> str:
+        return self._runner.details
 
     def start(self) -> None:
         beat = _beat()
