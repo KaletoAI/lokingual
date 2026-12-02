@@ -23,12 +23,29 @@ keeps a translation memory.
   - RPG Maker: set the game folder with `lokingual set-path rpgmaker /path/to/game`. Games that use
     SRD_TranslationEngine get the translation as a new language in the game's options menu; other games
     get their data files replaced. Every changed file is kept in `lokingual_original/` inside the game.
+  - Want another game? See [docs/PLUGINS.md](docs/PLUGINS.md).
 
 ## Install (from source)
 
+**Linux:** clone the repository and start `./run.sh`. The first start creates the virtual environment
+(about 700 MB, one time only).
+
 ```bash
-uv venv && uv pip install -e ".[dev]"
+git clone https://github.com/KaletoAI/lokingual.git
+cd lokingual
+./run.sh
 ```
+
+**Manually (Linux and Windows):**
+
+```bash
+uv venv
+uv pip install -e ".[gui]"        # add ",dev" for the tests: ".[gui,dev]"
+uv run lokingual-gui              # the GUI
+uv run lokingual --help           # the command line tool
+```
+
+Without uv: `python -m venv .venv`, activate it, then `pip install -e ".[gui]"`. Python 3.10 or newer.
 
 On Linux, starting the GUI with `./run.sh` also installs a launcher entry and icon (`${XDG_DATA_HOME:-~/.local/share}/applications/lokingual.desktop` and `${XDG_DATA_HOME:-~/.local/share}/icons/hicolor/scalable/apps/lokingual.svg`). Delete those two files to remove them.
 
