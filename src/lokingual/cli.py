@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import math
 import os
 import shlex
 import sqlite3
@@ -12,10 +13,10 @@ import time
 
 from .core import llm as _llm
 from .core import reasoning, secrets
-from .core.config import Config, clean_context, data_dir
+from .core.config import _UNSET, Config, clean_context, data_dir
 from .core.errors import LokingualError
 from .core.exchange import FORMAT as EXCHANGE_FORMAT
-from .core.llm import AuthError, OpenAICompatible, ProviderError
+from .core.llm import AuthError, ProviderError
 from .core.memory import REVIEWED, STATUSES, TODO, TRANSLATED, Selection, TranslationMemory
 from .core.workspace import _CFG, LANG_NAMES, Workspace, WorkspaceError
 from .plugins import load_plugins
@@ -192,14 +193,30 @@ def _price(a):
     return {"in": a.price_in, "out": a.price_out}
 
 
+def _temperature(value: str | None):
+    if value is None:
+        return _UNSET
+    s = value.strip()
+    if s.lower() == "default":
+        return None
+    try:
+        val = float(s)
+    except ValueError:
+        raise WorkspaceError("Give a temperature between 0 and 2, or 'default'.") from None
+    if not math.isfinite(val) or val < _llm.TEMP_MIN or val > _llm.TEMP_MAX:
+        raise WorkspaceError("Give a temperature between 0 and 2, or 'default'.")
+    return val
+
+
 def cmd_provider(cfg, a):
     if a.action == "add":
         if a.name in cfg.provider_names():
             raise WorkspaceError(f"Provider '{a.name}' already exists.")
         price = _price(a)
+        temp = _temperature(a.temperature)
         url, note = _llm.resolve_api_url(a.url, secrets.get_key(a.name))
         try:
-            cfg.set_provider(a.name, url, a.model or "", price, a.context)
+            cfg.set_provider(a.name, url, a.model or "", price, a.context, temperature=temp)
         except ValueError as e:
             raise WorkspaceError(str(e)) from None
         cfg.save()
@@ -212,7 +229,8 @@ def cmd_provider(cfg, a):
         if a.name not in cfg.provider_names():
             raise WorkspaceError(f"Unknown provider '{a.name}'.")
         try:
-            new, copied = cfg.duplicate_provider(a.name, a.url, a.model, _price(a), a.context)
+            new, copied = cfg.duplicate_provider(a.name, a.url, a.model, _price(a), a.context,
+                                                 temperature=_temperature(a.temperature))
         except ValueError as e:
             raise WorkspaceError(str(e)) from None
         cfg.save()
@@ -255,7 +273,7 @@ def cmd_provider(cfg, a):
             print(f"Note: URL {url} has no API path (such as /v1); "
                   f"if requests fail with 404, try {_llm.api_url_candidates(url)[1]}.")
         try:
-            client = OpenAICompatible(url, key)
+            client = _llm.make_client({**p, "url": url}, key)
             res = reasoning.probe(client, p["model"], language=lang, include_effort=not a.no_effort, log=print)
         except AuthError as e:
             extra = f"\nKeyring error: {secrets.last_error}" if secrets.last_error else ""
@@ -300,7 +318,9 @@ def cmd_provider(cfg, a):
                 key = "no"
             if secrets.last_error and keyring_err is None:
                 keyring_err = secrets.last_error
-            print(f"{mark} {n:20} {p['model'] or '-':30} {p['url']}  key: {key}{price}")
+            temp = _llm.provider_temperature(p)
+            temp_str = "default" if temp is None else f"{temp:g}"
+            print(f"{mark} {n:20} {p['model'] or '-':30} {p['url']}  key: {key}  temp: {temp_str}{price}")
         if keyring_err:
             print(f"Warning: {keyring_err}", file=sys.stderr)
 
@@ -468,6 +488,8 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--price-in", type=float, help="USD per 1M input tokens")
     x.add_argument("--price-out", type=float, help="USD per 1M output tokens")
     x.add_argument("--context", type=int, help="context length in tokens")
+    x.add_argument("--temperature", metavar="N|default",
+                   help="sampling temperature (0..2), or 'default' for the server default")
     x = s.add_parser("key", help="store an API key in the system keyring")
     x.add_argument("action", choices=["set", "delete"]); x.add_argument("provider")
     x = s.add_parser("import-legacy", help="import an en->target JSON dictionary")

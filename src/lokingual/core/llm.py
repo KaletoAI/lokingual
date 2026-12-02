@@ -15,6 +15,9 @@ from .errors import CREDENTIALS_IN_URL_MSG
 
 MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 MAX_ERROR_BYTES = 64 * 1024
+DEFAULT_TEMPERATURE = 0.2
+TEMP_MIN, TEMP_MAX = 0.0, 2.0
+_KEEP = object()
 
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+(?!\[REDACTED\])[^\s\"'`,;)}\]]+")
 _SK_KEY_RE = re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9._-]+")
@@ -189,6 +192,53 @@ def resolve_api_url(url: str, api_key: str = "", timeout: float = 10) -> tuple[s
     return url, None
 
 
+def is_anthropic_url(url: str) -> bool:
+    """True when ``url`` points to ``api.anthropic.com`` or one of its subdomains."""
+    s = (url or "").strip()
+    if not s:
+        return False
+    try:
+        host = (urlsplit(s).hostname or "").rstrip(".").lower()
+    except ValueError:
+        return False
+    return host == "api.anthropic.com" or host.endswith(".api.anthropic.com")
+
+
+def default_temperature(url: str) -> float | None:
+    """Default temperature for ``url``: ``None`` (server default) on ``api.anthropic.com``
+    (and subdomains), else ``DEFAULT_TEMPERATURE``."""
+    return None if is_anthropic_url(url) else DEFAULT_TEMPERATURE
+
+
+def provider_temperature(provider_cfg: dict) -> float | None:
+    """Effective temperature of ``provider_cfg``: stored ``"temperature"`` if present (``None`` = server
+    default, numbers clamped to 0..2, garbage -> default for the URL), else ``default_temperature(url)``."""
+    pcfg = provider_cfg if isinstance(provider_cfg, dict) else {}
+    url = pcfg.get("url") if isinstance(pcfg.get("url"), str) else ""
+    if "temperature" not in pcfg:
+        return default_temperature(url)
+    raw = pcfg["temperature"]
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return default_temperature(url)
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return default_temperature(url)
+        try:
+            val = float(s)
+        except ValueError:
+            return default_temperature(url)
+    else:
+        return default_temperature(url)
+    if not math.isfinite(val):
+        return default_temperature(url)
+    return max(TEMP_MIN, min(TEMP_MAX, val))
+
+
 def _same_host(old: SplitResult, new: SplitResult) -> bool:
     if (old.hostname or "").lower() != (new.hostname or "").lower():
         return False
@@ -255,18 +305,37 @@ def _build_opener() -> urllib.request.OpenerDirector:
 class OpenAICompatible:
     """Works with OpenAI, LiteLLM proxies, Ollama, LM Studio, koboldcpp, vLLM …"""
 
-    def __init__(self, base_url: str, api_key: str = "", temperature: float = 0.2, timeout: int = 900,
-                 extra_body: dict | None = None, prompt_suffix: str = ""):
+    def __init__(self, base_url: str, api_key: str = "", temperature: float | None = DEFAULT_TEMPERATURE,
+                 timeout: int = 900, extra_body: dict | None = None, prompt_suffix: str = ""):
         self.api_key, self.temperature, self.timeout = api_key, temperature, timeout
         self.base_url = _validate_base_url(base_url, api_key)
         self.extra_body = dict(extra_body or {})   # e.g. {"thinking": {"type": "disabled"}} to switch reasoning off
         self.prompt_suffix = prompt_suffix or ""   # e.g. "/no_think", appended to the user message
         self._opener = _build_opener()
 
+    def clone(self, extra_body: dict | None = _KEEP, prompt_suffix: str | None = _KEEP,  # type: ignore[assignment]
+              timeout: int | None = _KEEP) -> OpenAICompatible:                          # type: ignore[assignment]
+        """Copy this client (keeping URL, API key and temperature), optionally replacing request options."""
+        return type(self)(
+            self.base_url,
+            self.api_key,
+            temperature=self.temperature,
+            timeout=self.timeout if timeout is _KEEP or timeout is None else timeout,
+            extra_body=self.extra_body if extra_body is _KEEP else extra_body,
+            prompt_suffix=self.prompt_suffix if prompt_suffix is _KEEP or prompt_suffix is None else prompt_suffix,
+        )
+
     def chat(self, model: str, system: str, user: str) -> tuple[str, Usage]:
-        body = {**self.extra_body, "model": model, "temperature": self.temperature, "stream": False,
-                "messages": [{"role": "system", "content": system},
-                             {"role": "user", "content": user + ("\n" + self.prompt_suffix if self.prompt_suffix else "")}]}
+        body: dict = {**self.extra_body, "model": model}
+        if self.temperature is not None:
+            body["temperature"] = self.temperature
+        else:
+            body.pop("temperature", None)
+        body["stream"] = False
+        body["messages"] = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user + ("\n" + self.prompt_suffix if self.prompt_suffix else "")},
+        ]
         data = self._request("/chat/completions", body, timeout=self.timeout)
         try:
             text = data["choices"][0]["message"]["content"] or ""
@@ -344,3 +413,18 @@ class OpenAICompatible:
             return json.loads(raw)
         except ValueError as e:                     # invalid JSON (json.JSONDecodeError, bad encoding)
             raise ProviderError(_redact(f"invalid response from {self.base_url}: {e}", self.api_key)) from None
+
+
+def make_client(provider_cfg: dict, api_key: str = "", *, extra_body: dict | None = None,
+                prompt_suffix: str = "", timeout: int = 900) -> OpenAICompatible:
+    """Build the LLM client for ``provider_cfg`` (applies its URL and temperature)."""
+    pcfg = provider_cfg if isinstance(provider_cfg, dict) else {}
+    url = pcfg.get("url") if isinstance(pcfg.get("url"), str) else ""
+    return OpenAICompatible(
+        url,
+        api_key,
+        temperature=provider_temperature(pcfg),
+        timeout=timeout,
+        extra_body=extra_body,
+        prompt_suffix=prompt_suffix,
+    )

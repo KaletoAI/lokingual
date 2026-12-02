@@ -63,7 +63,8 @@ DEFAULTS = {
 }
 
 
-PROVIDER_KEYS = ("url", "model", "price", "context")
+_UNSET = object()
+PROVIDER_KEYS = ("url", "model", "price", "context", "temperature")
 LEGACY_KEYS = ("models", "prices", "price_per_1k")
 
 
@@ -96,14 +97,39 @@ def clean_context(value) -> int | None:
     return n if n > 0 else None
 
 
+def clean_temperature(value):
+    """Cleaned stored temperature: ``None`` (server default), ``float`` in ``0.0..2.0``, or ``_UNSET``."""
+    if value is _UNSET:
+        return _UNSET
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return _UNSET
+    if isinstance(value, (int, float)):
+        x = float(value)
+    elif isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return _UNSET
+        try:
+            x = float(s)
+        except ValueError:
+            return _UNSET
+    else:
+        return _UNSET
+    if not math.isfinite(x):
+        return _UNSET
+    return max(0.0, min(2.0, x))
+
+
 def short_model(model: str) -> str:
     """Last path segment of a model id: "anthropic/claude-x:free" -> "claude-x:free"."""
     m = (model or "").strip().rstrip("/")
     return m.rsplit("/", 1)[-1] or m
 
 
-def make_provider(url: str, model: str = "", price=None, context=None, **extra) -> dict:
-    """A provider entry in the current schema (invalid price/context are dropped)."""
+def make_provider(url: str, model: str = "", price=None, context=None, temperature=_UNSET, **extra) -> dict:
+    """A provider entry in the current schema (invalid price/context/temperature are dropped)."""
     clean_url = (url or "").strip()
     if has_url_credentials(clean_url):
         raise ValueError(CREDENTIALS_IN_URL_MSG)
@@ -115,6 +141,9 @@ def make_provider(url: str, model: str = "", price=None, context=None, **extra) 
         p["price"] = price
     if context is not None:
         p["context"] = context
+    temp = clean_temperature(temperature)
+    if temp is not _UNSET:
+        p["temperature"] = temp
     return p
 
 
@@ -162,13 +191,14 @@ def split_legacy_provider(name: str, data: dict, taken) -> list[tuple[str, dict]
         flat = None
     single_price = data.get("price") if "price" in data else None
     single_ctx = data.get("context") if not isinstance(data.get("context"), dict) else None
+    single_temp = data["temperature"] if "temperature" in data else _UNSET
     out, taken = [], set(taken) - {name}
     for i, m in enumerate(models):
         price = clean_price(prices.get(m)) or (clean_price(single_price) if i == 0 else None) or flat
         ctx = clean_context(contexts.get(m)) or (clean_context(single_ctx) if i == 0 else None)
         new = name if i == 0 else duplicate_name(name, m, taken)
         taken.add(new)
-        out.append((new, make_provider(url, m, price, ctx, **extra)))
+        out.append((new, make_provider(url, m, price, ctx, temperature=single_temp, **extra)))
     return out
 
 
@@ -268,10 +298,12 @@ class Config(dict):
         data = (self.get("providers") or {})[name]
         if is_legacy_provider(data) or not isinstance(data, dict):
             return split_legacy_provider(name, data, ())[0][1]
+        temp = data["temperature"] if "temperature" in data else _UNSET
         return make_provider(data.get("url", ""), data.get("model", ""), data.get("price"), data.get("context"),
-                             **{k: v for k, v in data.items() if k not in PROVIDER_KEYS})
+                             temperature=temp, **{k: v for k, v in data.items() if k not in PROVIDER_KEYS})
 
-    def set_provider(self, name: str, url: str, model: str, price=None, context=None) -> dict:
+    def set_provider(self, name: str, url: str, model: str, price=None, context=None,
+                     temperature=_UNSET) -> dict:
         """Add or replace a provider (does not save). Becomes default if there is none."""
         name = (name or "").strip()
         if not name:
@@ -279,18 +311,18 @@ class Config(dict):
         old = (self.get("providers") or {}).get(name)
         extra = {k: v for k, v in old.items() if k not in PROVIDER_KEYS and k not in LEGACY_KEYS} \
             if isinstance(old, dict) else {}
-        p = make_provider(url, model, price, context, **extra)
+        p = make_provider(url, model, price, context, temperature=temperature, **extra)
         self.setdefault("providers", {})[name] = p
         if not self.get("default_provider") or self.get("default_provider") not in self["providers"]:
             self["default_provider"] = name
         return p
 
     def duplicate_provider(self, source: str, new_name: str | None = None, model: str | None = None,
-                           price=None, context=None) -> tuple[str, bool]:
+                           price=None, context=None, temperature=_UNSET) -> tuple[str, bool]:
         """Copy provider ``source`` (url + API key in the keyring) as ``new_name`` (default:
         "<source> · <short model>", made unique), optionally with another model/price/context.
-        Price and context are only kept when the model stays the same. Does not save.
-        Returns (new name, key_copied). If the keyring refused, the name is added to
+        Price and context are only kept when the model stays the same; temperature is copied.
+        Does not save. Returns (new name, key_copied). If the keyring refused, the name is added to
         ``keys_to_reenter`` and key_copied is False."""
         from . import secrets
         src = self.provider(source)
@@ -299,9 +331,12 @@ class Config(dict):
         name = (new_name or "").strip() or duplicate_name(source, model, self.provider_names())
         if name in self.provider_names():
             raise ValueError(f"a provider named '{name}' already exists")
+        if temperature is _UNSET and "temperature" in src:
+            temperature = src["temperature"]
         self.set_provider(name, src["url"], model,
                           price if price is not None else (src.get("price") if same else None),
-                          context if context is not None else (src.get("context") if same else None))
+                          context if context is not None else (src.get("context") if same else None),
+                          temperature=temperature)
         try:
             copied = secrets.copy_key(source, name)
             if not copied and secrets.get_key(source):

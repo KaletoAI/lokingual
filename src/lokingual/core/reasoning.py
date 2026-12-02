@@ -202,9 +202,11 @@ def _output_ok(output: str) -> bool:
 
 def _run(provider: OpenAICompatible, model: str, language: str, name: str, label: str, extra: dict,
          suffix: str = "", timeout: int = PROBE_TIMEOUT) -> VariantResult:
-    client = OpenAICompatible(provider.base_url, provider.api_key, provider.temperature,
-                              min(provider.timeout, timeout), {**provider.extra_body, **extra},
-                              suffix or provider.prompt_suffix)
+    client = provider.clone(
+        extra_body={**provider.extra_body, **extra},
+        prompt_suffix=suffix or provider.prompt_suffix,
+        timeout=min(provider.timeout, timeout),
+    )
     r = VariantResult(name, label)
     t0 = time.monotonic()
     try:

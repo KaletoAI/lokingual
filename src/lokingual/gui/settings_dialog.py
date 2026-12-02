@@ -24,22 +24,23 @@ from urllib.parse import urlsplit
 from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtGui import QBrush, QColor, QIcon, QKeyEvent
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
-    QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
-    QScrollArea, QSizePolicy, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog,
+    QFormLayout, QFrame, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget,
+    QVBoxLayout, QWidget,
 )
 
 from ..core import llm as _llm
 from ..core import reasoning
 from ..core import secrets as keystore
-from ..core.config import Config, clean_context, clean_price, duplicate_name, is_legacy_provider, \
+from ..core.config import _UNSET, Config, clean_context, clean_price, duplicate_name, is_legacy_provider, \
     make_provider, short_model, split_legacy_provider
 from ..core.length import (
     DEFAULT_TIERS, MIN_EXTRA_MAX, MIN_EXTRA_MIN, PERCENT_MAX, PERCENT_MIN, UP_TO_MAX, UP_TO_MIN,
     Tier, clean_tiers, tiers_to_config,
 )
 from ..plugins import load_plugins
-from ..core.llm import ModelInfo, OpenAICompatible
+from ..core.llm import ModelInfo
 from ..core.workspace import LANG_NAMES
 from .icons import icon
 from .model_picker import INFO_ROLE, InfoDelegate, SearchableCombo, chat_models, fetch_models, info_price
@@ -54,11 +55,12 @@ LENGTH_TOOLTIP = ("Every text is sent to the model with this character limit (in
                   "re-translation). Translations that are still longer are kept and marked as too long in "
                   "the review. Short texts are usually UI labels: give them their own tier.")
 # provider settings edited by the form; others (reasoning, request_extra, …) are kept
-FORM_KEYS = ("url", "model", "price", "context", "batch_tokens")
+FORM_KEYS = ("url", "model", "price", "context", "batch_tokens", "temperature")
 DUPLICATE_DROPS = ("reasoning",)                          # not copied by "Duplicate" (tested for another model)
 REASONING_LABELS = {"default": "Model default", "off": "Off", "low": "Low", "medium": "Medium", "high": "High"}
 RUN_TEST_FIRST = "Run the test first"
 BATCH_HINT = "Smaller batches finish faster (gateway timeouts), larger batches have less overhead"
+ANTHROPIC_TEMP_HINT = "Claude 4.7+ models reject a temperature below 1"
 OBSOLETE_KEYS = ("models", "prices", "price_per_1k")      # old multi-model settings, dropped when saved
 
 
@@ -170,7 +172,8 @@ def price_text(value: float | None) -> str:
 
 
 def parse_provider(name: str, url: str, model: str, price_in: object = None, price_out: object = None,
-                   context: object = None, batch_tokens: object = None) -> tuple[str, dict]:
+                   context: object = None, batch_tokens: object = None,
+                   temperature: object = _UNSET) -> tuple[str, dict]:
     """Validate form input and return (name, provider settings). Raises ProviderError.
 
     Prices are USD per 1M tokens; both empty = unknown. Only one of them filled is an error (the other
@@ -183,7 +186,9 @@ def parse_provider(name: str, url: str, model: str, price_in: object = None, pri
     if (p_in is None) != (p_out is None):
         raise ProviderError("Enter both the input and the output price, or leave both empty (price unknown).")
     price = {"in": p_in, "out": p_out} if p_in is not None else None
-    return name, _with_batch(make_provider(url, (model or "").strip(), price, context), batch_tokens)
+    return name, _with_batch(
+        make_provider(url, (model or "").strip(), price, context, temperature=temperature), batch_tokens
+    )
 
 
 def _with_batch(provider: dict, batch_tokens: object) -> dict:
@@ -199,8 +204,11 @@ def form_part(data: dict) -> dict:
     data = data if isinstance(data, dict) else {}
     url = data.get("url") if isinstance(data.get("url"), str) else ""
     model = data.get("model") if isinstance(data.get("model"), str) else ""
-    return _with_batch(make_provider(url.strip().rstrip("/"), model, data.get("price"), data.get("context")),
-                       data.get("batch_tokens"))
+    temp = data["temperature"] if "temperature" in data else _UNSET
+    return _with_batch(
+        make_provider(url.strip().rstrip("/"), model, data.get("price"), data.get("context"), temperature=temp),
+        data.get("batch_tokens"),
+    )
 
 
 def custom_extra_text(pcfg: dict) -> str:
@@ -270,6 +278,8 @@ class ProvidersTab(QWidget):
         self._loaded_models: dict[str, list[ModelInfo]] = {}   # server URL -> chat models from /models
         self._form_context: int | None = None    # context length of the form's model (read-only info)
         self._price_manual = False               # the user typed a price in this form: never auto-fill it
+        self._temp_touched = False               # stored or user-edited temperature (do not auto-switch on URL edit)
+        self._temp_auto_switched = False         # URL changed to api.anthropic.com while untouched -> store null
         self._duplicate_of: str | None = None    # new provider form started by "Duplicate" of this provider
         self._auto_name = ""                     # name suggested for a duplicate (follows the model until edited)
         self.pending_key_copies: dict[str, str] = dict(pending_key_copies or {})   # provider -> provider whose key is copied on OK
@@ -348,6 +358,7 @@ class ProvidersTab(QWidget):
         self.context_label.setTextFormat(Qt.TextFormat.PlainText)
         self.context_label.setToolTip("Context length reported by the server (read-only)")
         form.addRow("Context:", self.context_label)
+        form.addRow("Temperature:", self._temperature_widget())
         form.addRow("Batch size (tokens):", self._batch_widget())
         form.addRow("", self.apply_btn)
         return box
@@ -370,10 +381,86 @@ class ProvidersTab(QWidget):
 
     def _on_url_changed(self) -> None:
         self._update_url_warning()
+        self._update_url_temperature()
         self._refresh_picker()
 
     def _update_url_warning(self) -> None:
         self.url_warning.setVisible(_is_unencrypted_remote_url(self.url_edit.text()))
+
+    def _temperature_widget(self) -> QWidget:
+        self.temp_default_check = QCheckBox("Server default")
+        self.temp_default_check.setToolTip("Do not send a temperature field – let the server use its own default")
+        self.temp_spin = QDoubleSpinBox()
+        self.temp_spin.setRange(_llm.TEMP_MIN, _llm.TEMP_MAX)
+        self.temp_spin.setSingleStep(0.1)
+        self.temp_spin.setDecimals(2)
+        self.temp_spin.setValue(_llm.DEFAULT_TEMPERATURE)
+        self.temp_default_check.toggled.connect(lambda _on: self._on_temp_edited())
+        self.temp_spin.valueChanged.connect(lambda _v: self._on_temp_edited())
+        self.temp_hint = QLabel(ANTHROPIC_TEMP_HINT)
+        self.temp_hint.setWordWrap(True)
+        self.temp_hint.setTextFormat(Qt.TextFormat.PlainText)
+        set_role(self.temp_hint, "muted")
+        self.temp_hint.hide()
+        box = QWidget()
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        row = QHBoxLayout()
+        row.addWidget(self.temp_default_check)
+        row.addWidget(self.temp_spin)
+        row.addStretch(1)
+        lay.addLayout(row)
+        lay.addWidget(self.temp_hint)
+        return box
+
+    def _set_temperature_widgets(self, value: float | None) -> None:
+        checked = value is None
+        self.temp_default_check.blockSignals(True)
+        self.temp_spin.blockSignals(True)
+        self.temp_default_check.setChecked(checked)
+        self.temp_spin.setValue(
+            _llm.DEFAULT_TEMPERATURE if value is None else max(_llm.TEMP_MIN, min(_llm.TEMP_MAX, float(value)))
+        )
+        self.temp_spin.setEnabled(not checked)
+        self.temp_spin.blockSignals(False)
+        self.temp_default_check.blockSignals(False)
+
+    def _load_temperature(self, data: dict) -> None:
+        if "temperature" in data:
+            self._temp_touched = True
+            self._temp_auto_switched = False
+            self._set_temperature_widgets(data["temperature"])
+        else:
+            self._temp_touched = False
+            self._temp_auto_switched = False
+            self._set_temperature_widgets(_llm.default_temperature(data.get("url", "")))
+        self.temp_hint.hide()
+
+    def _update_url_temperature(self) -> None:
+        if self._temp_touched:
+            if not _llm.is_anthropic_url(self.url_edit.text()):
+                self.temp_hint.hide()
+            return
+        if _llm.is_anthropic_url(self.url_edit.text()):
+            self._set_temperature_widgets(None)
+            self._temp_auto_switched = True
+            self.temp_hint.setVisible(True)
+        else:
+            self._set_temperature_widgets(_llm.DEFAULT_TEMPERATURE)
+            self._temp_auto_switched = False
+            self.temp_hint.hide()
+
+    def _on_temp_edited(self) -> None:
+        self._temp_touched = True
+        checked = self.temp_default_check.isChecked()
+        self.temp_spin.setEnabled(not checked)
+        if not checked and _llm.is_anthropic_url(self.url_edit.text()) and self.temp_spin.value() < 1.0:
+            self.temp_hint.setVisible(True)
+        elif not checked and self.temp_spin.value() >= 1.0:
+            self.temp_hint.hide()
+
+    def form_temperature(self) -> float | None:
+        return None if self.temp_default_check.isChecked() else round(self.temp_spin.value(), 2)
 
     def _batch_widget(self) -> QWidget:
         """Provider's own batch size; the lowest value ("default") = the size from General."""
@@ -587,6 +674,7 @@ class ProvidersTab(QWidget):
         self.url_edit.setText(data["url"])
         self._update_url_warning()
         self._set_form(data["model"], data.get("price"), data.get("context"))
+        self._load_temperature(data)
         self.set_batch(data.get("batch_tokens"))
         self._update_key_state()
         self._update_reasoning()
@@ -661,17 +749,24 @@ class ProvidersTab(QWidget):
             if self._duplicate_of is not None:
                 return True                         # a started duplicate counts as unapplied
             fields = (self.name_edit, self.url_edit, self.price_in_edit, self.price_out_edit)
-            return any(f.text().strip() for f in fields) or bool(self.form_model()) or bool(self.form_batch())
+            return (any(f.text().strip() for f in fields) or bool(self.form_model())
+                    or bool(self.form_batch()) or self._temp_touched)
         try:
             name, data = self._parse_form()
         except ProviderError:
             return True
         return name != self.current or data != form_part(self.providers[self.current])
 
-    def _parse_form(self) -> tuple[str, dict]:
+    def _parse_form(self, for_save: bool = False) -> tuple[str, dict]:
+        if self._temp_touched or self._temp_auto_switched:
+            temp: object = self.form_temperature()
+        elif for_save and _llm.is_anthropic_url(self.url_edit.text()):
+            temp = None
+        else:
+            temp = _UNSET
         return parse_provider(self.name_edit.text(), self.url_edit.text(), self.form_model(),
                               self.price_in_edit.text(), self.price_out_edit.text(), self._form_context,
-                              self.form_batch())
+                              self.form_batch(), temperature=temp)
 
     # ------------------------------------------------------------ model
     def form_model(self) -> str:
@@ -992,7 +1087,7 @@ class ProvidersTab(QWidget):
 
         def run(log, should_stop):
             resolved_url, note = _llm.resolve_api_url(orig_url, key)
-            client = OpenAICompatible(resolved_url, key)        # without the provider's current switches
+            client = _llm.make_client({**data, "url": resolved_url}, key)   # without the provider's current switches
             res = reasoning.probe(client, model, language=language, log=log, should_stop=should_stop)
             return res, resolved_url, note
         job = Job(run, self)
@@ -1073,6 +1168,7 @@ class ProvidersTab(QWidget):
             f.clear()
         self._update_url_warning()
         self._set_form("", None, None)
+        self._load_temperature({"url": ""})
         self.set_batch(None)
         self.name_edit.setFocus()
         self._update_key_state()
@@ -1087,6 +1183,7 @@ class ProvidersTab(QWidget):
         self.new_provider()
         self._duplicate_of = source
         self.url_edit.setText(data["url"])
+        self._load_temperature(data)
         self.set_batch(data.get("batch_tokens"))
         self._auto_name = duplicate_name(source, "", self.providers)
         self.name_edit.setText(self._auto_name)
@@ -1102,7 +1199,7 @@ class ProvidersTab(QWidget):
 
         `select`: provider to show afterwards (default: the applied one)."""
         try:
-            name, data = self._parse_form()
+            name, data = self._parse_form(for_save=True)
             if name != self.current and name in self.providers:
                 raise ProviderError(f"A provider named \"{name}\" already exists.")
         except ProviderError as e:

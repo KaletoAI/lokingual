@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QComp
                                QStyledItemDelegate, QStyleOptionViewItem, QWidget)
 
 from ..core import llm as _llm
-from ..core.llm import ModelInfo, OpenAICompatible
+from ..core.llm import ModelInfo
 from .theme import current_tokens
 from .util import short_price, usd_amount
 from .workers import Job
@@ -277,7 +277,7 @@ def fetch_models(url: str, key: str, on_done: Callable[[list], None], on_failed:
     is safe. Callbacks run on the GUI thread."""
     def run(log, should_stop):
         resolved_url, note = _llm.resolve_api_url(url, key)
-        infos = OpenAICompatible(resolved_url, key).list_model_infos(timeout=LIST_TIMEOUT)
+        infos = _llm.make_client({"url": resolved_url}, key).list_model_infos(timeout=LIST_TIMEOUT)
         return infos, resolved_url, note
 
     def handle_done(payload) -> None:

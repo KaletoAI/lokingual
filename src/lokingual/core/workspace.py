@@ -17,10 +17,10 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Callable, Iterable
 
-from . import length, masking, reasoning, refusal, secrets
+from . import length, llm as _llm, masking, reasoning, refusal, secrets
 from .config import Config, clean_context, data_dir
 from .errors import LokingualError
-from .llm import OpenAICompatible
+from .llm import DEFAULT_TEMPERATURE, OpenAICompatible
 from .memory import DONE, REFUSED, REVIEWED, STALE, Selection, TranslationMemory
 from .reuse import Match, ReuseIndex
 from .rules import RuleIndex
@@ -91,6 +91,7 @@ class ProviderInfo:
     price_out: float | None = None
     context: int | None = None
     batch_tokens: int | None = None     # provider's own batch size (None = global default)
+    temperature: float | None = DEFAULT_TEMPERATURE
 
     def cost(self, prompt_tokens: int, completion_tokens: int) -> float | None:
         if self.price_in is None or self.price_out is None:
@@ -343,7 +344,8 @@ class Workspace:
             raise WorkspaceError(f"Unknown provider '{name}'.") from None
         price = p.get("price") or {}
         return ProviderInfo(name, p.get("url", ""), p.get("model", ""), price.get("in"), price.get("out"),
-                            p.get("context"), clean_context(p.get("batch_tokens")))
+                            p.get("context"), clean_context(p.get("batch_tokens")),
+                            _llm.provider_temperature(p))
 
     def provider(self, name: str | None = None) -> tuple[str, OpenAICompatible]:
         info = self.provider_info(name)
@@ -351,9 +353,11 @@ class Workspace:
 
     def _client(self, name: str, url: str | None = None, reasoning_mode: str | None = None) -> OpenAICompatible:
         extra, suffix, _, _ = self.request_options(name, reasoning_mode)
-        if url is None:
-            url = self.provider_info(name).url
-        return OpenAICompatible(url, secrets.get_key(name), extra_body=extra, prompt_suffix=suffix)
+        resolved_name = self.provider_info(name).name
+        pcfg = self.cfg.provider(resolved_name)
+        if url is not None:
+            pcfg = {**pcfg, "url": url}
+        return _llm.make_client(pcfg, secrets.get_key(resolved_name), extra_body=extra, prompt_suffix=suffix)
 
     def request_options(self, name: str | None = None, mode: str | None = None) -> tuple[dict, str, str, str]:
         """(extra request body, prompt suffix, note, effective reasoning mode) of a provider.
@@ -379,7 +383,7 @@ class Workspace:
         info = self.provider_info(provider)
         if not info.model:
             raise WorkspaceError(f"Provider '{info.name}' has no model set.")
-        client = OpenAICompatible(info.url, secrets.get_key(info.name))
+        client = _llm.make_client(self.cfg.provider(info.name), secrets.get_key(info.name))
         return reasoning.probe(client, info.model, language=LANG_NAMES.get(self.lang, self.lang),
                                include_effort=include_effort, log=log, should_stop=should_stop)
 
@@ -652,7 +656,8 @@ class Workspace:
                 raise WorkspaceError("No model selected.")
             info = self.provider_info(None)
             if info.model not in models:
-                info = ProviderInfo(info.name, info.url, models[0], None, None, info.context)
+                info = ProviderInfo(info.name, info.url, models[0], None, None, info.context,
+                                    info.batch_tokens, info.temperature)
         else:
             info = self.provider_info(provider)
         if not info.model:
