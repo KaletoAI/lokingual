@@ -14,9 +14,9 @@ import threading
 import time
 from collections import Counter
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Iterable
 
-from . import masking, reasoning, refusal, secrets
+from . import length, masking, reasoning, refusal, secrets
 from .config import Config, clean_context, data_dir
 from .errors import LokingualError
 from .llm import OpenAICompatible
@@ -37,6 +37,17 @@ WORKER_SLICE = 0.01
 WORKER_PAUSE = 0.01
 WORKER_MAX_PAUSE = 2.0
 foreground_busy: Callable[[], bool] = lambda: False
+_CFG = object()
+
+
+def _clean_percent(value, default: int = length.DEFAULT_PERCENT) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        n = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(0, min(500, n))
 
 
 class _Breather:
@@ -176,6 +187,8 @@ class Workspace:
         self._reuse: tuple[tuple, ReuseIndex, dict, dict] | None = None
         # failed entries whose last output passes the current checks (e.g. after a rule change)
         self.revalidated = self.revalidate()
+        if self.memory.migrated and not self.revalidated:
+            self.memory.save()
 
     # ------------------------------------------------------------------ scan
     @property
@@ -400,7 +413,9 @@ class Workspace:
             self.cfg.save()
 
     def batch_plan(self, selection: Selection | None = None, provider: str | None = None,
-                   batch_tokens: int | None = None, texts: list[str] | None = None) -> tuple[int, int, float, int]:
+                   batch_tokens: int | None = None, texts: list[str] | None = None,
+                   length_percent: int | None | object = _CFG,
+                   max_chars: dict[str, int | None] | None = None) -> tuple[int, int, float, int]:
         """(texts, batches, average texts per batch, estimated input tokens) of a run, for
         "N texts -> ~M batches of ~K texts". ``texts``: strings_for(selection, provider) if known."""
         if texts is None:
@@ -414,10 +429,67 @@ class Workspace:
             if c is None:
                 c = costs[text] = text_cost(text)
             return c
+        _, _, limit_fn = self._run_limits(texts, length_percent, max_chars)
         batches = count_batches(texts, self.batch_tokens_for(provider, batch_tokens), self.rule_index(),
-                                self.memory, cost)
+                                self.memory, cost, max_chars=limit_fn)
         return len(texts), batches, round(len(texts) / batches, 1), \
             sum(estimate_tokens(t) for t in texts)
+
+    # ------------------------------------------------------------ length limits
+    def length_settings(self) -> tuple[bool, int]:
+        """(enabled, percent 0..500) from the config."""
+        raw_on = self.cfg.get("length_limit", True)
+        enabled = raw_on if isinstance(raw_on, bool) else bool(raw_on)
+        return enabled, _clean_percent(self.cfg.get("length_percent", length.DEFAULT_PERCENT))
+
+    def limit_for(self, source: str, percent: int | None = None) -> int | None:
+        """Effective percent-based character limit of ``source`` for a new run (None when off)."""
+        enabled, cfg_pct = self.length_settings()
+        if not enabled and percent is None:
+            return None
+        pct = cfg_pct if percent is None else _clean_percent(percent)
+        return length.limit_for(source, pct)
+
+    def effective_limit(self, source: str, entry: dict | None = None) -> int | None:
+        """Manual ``max_chars`` of the entry if set, else the configured percent limit (None when off)."""
+        if entry is None:
+            entry = self.memory.get(source)
+        mc = entry.get("max_chars") if entry else None
+        if isinstance(mc, int) and not isinstance(mc, bool) and mc > 0:
+            return mc
+        return self.limit_for(source)
+
+    def _run_limits(self, texts: Iterable[str], length_percent: int | None | object = _CFG,
+                    max_chars: dict[str, int | None] | None = None
+                    ) -> tuple[int | None, int, Callable[[str], int | None] | None]:
+        if length_percent is _CFG:
+            enabled, cfg_pct = self.length_settings()
+            pct = cfg_pct if enabled else None
+        elif length_percent is None:
+            pct = None
+        else:
+            pct = _clean_percent(length_percent)
+
+        def manual_of(source: str) -> int | None:
+            if max_chars is not None and source in max_chars:
+                v = max_chars[source]
+                return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else None
+            e = self.memory.get(source)
+            mc = e.get("max_chars") if e else None
+            return mc if isinstance(mc, int) and not isinstance(mc, bool) and mc > 0 else None
+
+        resolved_manual = {t: manual_of(t) for t in dict.fromkeys(texts)}
+        manual_count = sum(1 for v in resolved_manual.values() if v is not None)
+        if pct is None and not manual_count:
+            return None, 0, None
+
+        def limit_fn(source: str) -> int | None:
+            m = resolved_manual[source] if source in resolved_manual else manual_of(source)
+            if m is not None:
+                return m
+            return length.limit_for(source, pct) if pct is not None else None
+
+        return pct, manual_count, limit_fn
 
     # ---------------------------------------------------------------- rules
     def rule_index(self) -> RuleIndex:
@@ -532,7 +604,9 @@ class Workspace:
     def translate(self, provider: str | None = None, selection: Selection | None = None, *, packages=None,
                   max_batches: int | None = None, batch_tokens: int | None = None,
                   log: Callable[[str], None] = print, should_stop: Callable[[], bool] = lambda: False,
-                  max_tokens: int | None = None, on_batch=None, reasoning_mode: str | None = None) -> RunStats:
+                  max_tokens: int | None = None, on_batch=None, reasoning_mode: str | None = None,
+                  length_percent: int | None | object = _CFG,
+                  max_chars: dict[str, int | None] | None = None) -> RunStats:
         """One run with exactly one provider (= one model); never falls back to another one.
         ``reasoning_mode`` (default/off/low/medium/high) overrides the provider's stored mode for this run.
         ``selection`` picks what to (re)translate (default: open/failed/stale/refused);
@@ -563,13 +637,26 @@ class Workspace:
             log(note)
         elif mode != "default":
             log(f"reasoning: {mode}" + (" (this run)" if reasoning_mode else ""))
+        if max_chars:
+            rev_before = self.memory.rev
+            for src, val in max_chars.items():
+                self.memory.set_max_chars(src, val)
+            if self.memory.rev != rev_before:
+                self.memory.save()
+        units = self._units(sel)
+        texts = self.memory.select(units, sel, info.model)
+        pct, manual_count, limit_fn = self._run_limits(texts, length_percent, max_chars)
+        limit_msg = f"length limit: source + {pct} %" if pct is not None else "length limit: off"
+        if manual_count:
+            limit_msg += f" (+ {manual_count} manual limits)"
+        log(limit_msg)
         prov = self._client(info.name, info.url, reasoning_mode)
-        return translate(self._units(sel), self.memory, prov, [info.model],
+        return translate(units, self.memory, prov, [info.model],
                          language=LANG_NAMES.get(self.lang, self.lang),
                          token_budget=self.batch_tokens_for(info.name, batch_tokens), max_batches=max_batches,
                          log=log, should_stop=should_stop, max_tokens=max_tokens, on_batch=on_batch,
                          selection=sel, provider_name=info.name, rules=self.rule_index(),
-                         similar=self._run_similar(), target=self.lang.upper())
+                         similar=self._run_similar(), target=self.lang.upper(), max_chars=limit_fn)
 
     def _run_similar(self):
         return self.similar_snapshot()
@@ -627,6 +714,7 @@ class Workspace:
                 "attempt_model": "", "attempt_provider": "", "backfilled": False,
                 "previous": {}, "suggestion": "", "last_output": "", "refused_by": [],
                 "revalidated": False, "reused_from": "",
+                "src_chars": length.count_chars(source), "dst_chars": 0, "max_chars": None,
                 "similar": sim, "similar_source": sim_src,
                 "suggestion_source": "similar" if sim else "",
                 "suggestion_text": sim if sim else "",
@@ -635,6 +723,8 @@ class Workspace:
         done = status in DONE
         if done:
             sim = sim_src = ""
+        src_chars = entry["src_chars"] if "src_chars" in entry else length.count_chars(source)
+        dst_chars = entry["dst_chars"] if "dst_chars" in entry else length.count_chars(entry.get("dst"))
         # "model"/"provider": maker of the current translation (none without one);
         # "attempt_model": the last model that tried without a result (refused/failed)
         fields = {
@@ -651,6 +741,9 @@ class Workspace:
             "refused_by": list(entry.get("refused_by", [])),
             "revalidated": bool(entry.get("revalidated")),
             "reused_from": entry.get("reused_from", ""),
+            "src_chars": src_chars,
+            "dst_chars": dst_chars,
+            "max_chars": entry.get("max_chars"),
             "similar": sim,
             "similar_source": sim_src,
         }

@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import Iterable
 
 from .fsutil import atomic_write_json
+from .length import count_chars
 from .units import TextUnit, text_hash
 
 OPEN, TRANSLATED, REVIEWED, REFUSED, FAILED, STALE = "open", "translated", "reviewed", "refused", "failed", "stale"
@@ -20,6 +21,19 @@ REUSE = "reuse"                                        # "model" of translations
 BLOCKED_PREFIX = "[blocked by content policy]"         # last_output of a content-filter block
 LAST_OUTPUT_MAX = 8000                                 # cap of last_output kept on failed/refused attempts
 LEGACY_LAST_OUTPUT_CUT = 500                           # older memories cut last_output at 500 chars
+FORMAT_VERSION = 2
+
+
+def _count(e: dict) -> None:
+    """Keep stored ``src_chars`` and ``dst_chars`` in sync with ``e['src']`` / ``e['dst']``."""
+    if "src" in e:
+        e["src_chars"] = count_chars(e["src"])
+    else:
+        e.pop("src_chars", None)
+    if e.get("dst") is not None:
+        e["dst_chars"] = count_chars(e["dst"])
+    else:
+        e.pop("dst_chars", None)
 
 
 @dataclass
@@ -79,11 +93,14 @@ class TranslationMemory:
     across mods are translated once. ``units`` remembers which source hash a
     unit had last time, to detect changed (stale) strings."""
 
+    _count = staticmethod(_count)
+
     def __init__(self, path: str, lang: str):
         self.path, self.lang = path, lang
         self.entries: dict[str, dict] = {}
         self.units: dict[str, str] = {}
         self.rev: int = 0
+        self.migrated: int = 0
         self._mtime: tuple[int, int] | None = None
         self._units_changed: bool = False
         # hash -> ts of the reviewed entry this process deliberately replaced (overwrite_reviewed / reset)
@@ -97,8 +114,17 @@ class TranslationMemory:
         if not isinstance(data, dict) or not isinstance(data.get("entries", {}), dict) \
                 or not isinstance(data.get("units", {}), dict):
             raise ValueError(f"{self.path} is not a translation memory file")
+        entries = data.get("entries", {})
+        version = data.get("version")
+        if isinstance(version, bool) or not isinstance(version, int) or version < FORMAT_VERSION:
+            counted = 0
+            for e in entries.values():
+                if isinstance(e, dict):
+                    _count(e)
+                    counted += 1
+            self.migrated = counted
         self._mtime = self._stamp()
-        return data.get("entries", {}), data.get("units", {})
+        return entries, data.get("units", {})
 
     def _stamp(self) -> tuple[int, int]:
         st = os.stat(self.path)
@@ -162,8 +188,8 @@ class TranslationMemory:
     # ------------------------------------------------------------ storage
     def save(self) -> bool:
         merged = self._merge_from_disk()
-        atomic_write_json(self.path, {"version": 1, "lang": self.lang, "entries": self.entries, "units": self.units},
-                          indent=0)
+        atomic_write_json(self.path, {"version": FORMAT_VERSION, "lang": self.lang,
+                                      "entries": self.entries, "units": self.units}, indent=0)
         self._mtime = self._stamp()
         self._units_changed = False
         return merged
@@ -187,7 +213,10 @@ class TranslationMemory:
         result is refused/failed: the refusal is recorded, status and text stay. A replaced
         translation is kept as ``previous``."""
         h = text_hash(source)
+        created = h not in self.entries
         e = self.entries.setdefault(h, {"src": source})
+        if created or "src_chars" not in e:
+            _count(e)
         old_status = e.get("status")
         if old_status == REVIEWED and status != REVIEWED and not overwrite_reviewed:
             return                                   # never overwrite human work
@@ -224,6 +253,7 @@ class TranslationMemory:
                 e.pop(k, None)
             e["model"], e["provider"] = model or e.get("model", ""), provider or ""
         e.update(status=status, ts=time.time())
+        _count(e)
         self.rev += 1
 
     def review(self, source: str, dst: str) -> None:
@@ -236,6 +266,7 @@ class TranslationMemory:
         e.update(dst=dst, status=REVIEWED, model=HUMAN, provider="", ts=time.time())
         for k in ("backfilled", "revalidated", "reused_from"):
             e.pop(k, None)
+        _count(e)
         self.rev += 1
 
     def reset(self, source: str) -> None:
@@ -246,11 +277,32 @@ class TranslationMemory:
             return
         if e.get("status") == REVIEWED:
             self._overwrote[h] = e.get("ts", 0)      # deliberate: the reset beats that review in a merge
-        if e.get("dst"):
-            e["suggestion"] = e.pop("dst")
+        dst = e.pop("dst", None)
+        if dst:
+            e["suggestion"] = dst
         for k in ("refused_by", "model", "provider", "backfilled", "revalidated", "reused_from"):
             e.pop(k, None)
         e.update(status=OPEN, ts=time.time())
+        _count(e)
+        self.rev += 1
+
+    def set_max_chars(self, source: str, value: int | None) -> None:
+        """Store or clear (None / <= 0) a manual character limit without changing status or ts."""
+        h = text_hash(source)
+        valid = value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+        e = self.entries.get(h)
+        if e is None:
+            if valid is None:
+                return
+            e = self.entries[h] = {"src": source, "status": OPEN, "max_chars": valid}
+            _count(e)
+            self.rev += 1
+            return
+        if valid is not None:
+            e["max_chars"] = valid
+        else:
+            e.pop("max_chars", None)
+        _count(e)
         self.rev += 1
 
     # ----------------------------------------------------------- sync/scan
@@ -265,8 +317,10 @@ class TranslationMemory:
             h, prev = u.hash, self.units.get(u.uid)
             if prev and prev != h and h not in self.entries:
                 old = self.entries.get(prev, {})
-                self.entries[h] = {"src": u.source, "status": STALE, "suggestion": old.get("dst", ""),
-                                   "ts": time.time()}
+                entry = {"src": u.source, "status": STALE, "suggestion": old.get("dst", ""),
+                         "ts": time.time()}
+                _count(entry)
+                self.entries[h] = entry
                 stale += 1
             if prev != h:
                 self.units[u.uid] = h
@@ -378,6 +432,7 @@ class TranslationMemory:
                      ts=time.time())
             e.pop("backfilled", None)
             e.pop("reused_from", None)
+            _count(e)
             n += 1
         if n:
             self.rev += 1
@@ -394,6 +449,7 @@ class TranslationMemory:
         e.update(dst=dst, status=TRANSLATED, model=REUSE, provider="", reused_from=reused_from, ts=time.time())
         for k in ("backfilled", "revalidated"):
             e.pop(k, None)
+        _count(e)
         self.rev += 1
         return True
 

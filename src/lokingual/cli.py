@@ -14,7 +14,7 @@ from .core.errors import LokingualError
 from .core.exchange import FORMAT as EXCHANGE_FORMAT
 from .core.llm import AuthError, OpenAICompatible, ProviderError
 from .core.memory import REVIEWED, STATUSES, TODO, TRANSLATED, Selection
-from .core.workspace import LANG_NAMES, Workspace, WorkspaceError
+from .core.workspace import _CFG, LANG_NAMES, Workspace, WorkspaceError
 from .plugins import load_plugins
 
 
@@ -129,18 +129,25 @@ def cmd_translate(cfg, a):
     ws = Workspace(cfg, a.game)
     sel = selection_from_args(a, cfg)
     name = ws.provider_info(provider).name
-    n, batches, avg, _ = ws.batch_plan(sel, name, a.tokens)
+    if getattr(a, "no_length_limit", False):
+        length_percent: int | None | object = None
+    elif getattr(a, "max_length_percent", None) is not None:
+        length_percent = a.max_length_percent
+    else:
+        length_percent = _CFG
+    n, batches, avg, _ = ws.batch_plan(sel, name, a.tokens, length_percent=length_percent)
     if n:
         print(f"{n} texts -> ~{batches} batches of ~{avg:g} texts")
     try:
-        st = ws.translate(name, sel, max_batches=a.max, batch_tokens=a.tokens)
+        st = ws.translate(name, sel, max_batches=a.max, batch_tokens=a.tokens, length_percent=length_percent)
     except AuthError as e:
         extra = f"\nKeyring error: {secrets.last_error}" if secrets.last_error else ""
         raise WorkspaceError(f"{e}{extra}\nSet the key: lokingual key set {name}") from None
     except ProviderError as e:
         raise WorkspaceError(str(e)) from None
+    over = f", {st.too_long} too long (over their length limit)" if st.too_long else ""
     print(f"Done: {st.ok} translated, {st.refused} refused, {st.failed} failed in {st.batches} batches; "
-          f"tokens {st.usage.prompt_tokens}+{st.usage.completion_tokens}.")
+          f"tokens {st.usage.prompt_tokens}+{st.usage.completion_tokens}{over}.")
     if st.refused_texts:
         others = [n for n in cfg.provider_names() if n != name]
         hint = f" (e.g. {', '.join(others[:3])})" if others else ""
@@ -368,6 +375,11 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--mods", help="comma separated package names or folder names")
     x.add_argument("--max", type=int, help="maximum number of batches (for testing)")
     x.add_argument("--tokens", type=int, help="input token budget per batch")
+    g = x.add_mutually_exclusive_group()
+    g.add_argument("--max-length-percent", type=int, metavar="N",
+                   help="maximum translation length as source + N %% (overrides config)")
+    g.add_argument("--no-length-limit", action="store_true",
+                   help="do not set a maximum translation length for this run")
     x.add_argument("--build", "--deploy", dest="build", action="store_true", help="deploy afterwards")
     x = s.add_parser("build", aliases=["deploy"], help="write/deploy the translation")
     x.add_argument("game")

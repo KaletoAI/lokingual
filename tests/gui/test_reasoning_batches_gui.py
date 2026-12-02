@@ -192,8 +192,8 @@ def thinking_llm(monkeypatch):
 
     def chat(self, model, system, user):
         calls.append(user)
-        lines = [line.split("\t", 1) for line in user.splitlines() if "\t" in line]
-        return "\n".join(f"{i}\tDE {t}" for i, t in lines), Usage(10, 12, 8)
+        lines = [line.split("\t") for line in user.splitlines() if "\t" in line]
+        return "\n".join(f"{i}\tDE {t}" for i, *_, t in lines), Usage(10, 12, 8)
     monkeypatch.setattr(OpenAICompatible, "chat", chat)
     return calls
 

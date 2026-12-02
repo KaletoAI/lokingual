@@ -50,6 +50,8 @@ def data_dir() -> str:
 DEFAULTS = {
     "target_language": "de",
     "batch_tokens": 2000,
+    "length_limit": True,       # send max translation length (source + length_percent %) per string
+    "length_percent": 30,
     "theme": "system",
     # name -> {"url": str, "model": str, "price": {"in": float, "out": float} (USD per 1M tokens, optional),
     #          "context": int (optional)}. One provider = one model; the API key lives in the keyring

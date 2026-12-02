@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from . import masking, refusal
+from .length import is_too_long
 from .llm import AuthError, BadRequest, ContentBlocked, OpenAICompatible, ProviderError, Usage
 from .memory import BLOCKED_PREFIX, FAILED, REFUSED, TRANSLATED, Selection, TranslationMemory
 from .rules import RuleIndex
@@ -19,6 +20,15 @@ PROMPT = ("Translate texts from game mods ({audience}) into {language}. "
           "Keep lowercase starts lowercase. Lines starting with # are context only "
           "(translations of [terms] used in the texts, similar texts translated before): use them for "
           "consistent wording, never output them.")
+PROMPT_LIMITS = ("Translate texts from game mods ({audience}) into {language}. "
+                 "Input: one line per text, ID<TAB>MAX<TAB>text. MAX is the maximum number of characters "
+                 "the translation may have: keep it within MAX (use shorter wording or common abbreviations "
+                 "if needed, but never drop placeholders, [] or {{}} parts, \\n or <br>). "
+                 "Reply ONLY with lines ID<TAB>translation (do not repeat MAX), no other words. "
+                 "Keep everything inside [] and {{}}, every \\n and every <br> exactly. "
+                 "Keep lowercase starts lowercase. Lines starting with # are context only "
+                 "(translations of [terms] used in the texts, similar texts translated before): use them for "
+                 "consistent wording, never output them.")
 CONTEXT_HEAD = "# Terms already translated (context only, do not output this line): "
 SIMILAR_HEAD = "# Similar translated (context only, do not output this line): "
 CONTEXT_CHARS = 600            # budget of all context lines of a batch (terms first, then similar texts)
@@ -65,7 +75,8 @@ def batch_payload(batch: "Batch", rules, memory, similar=None, target: str = "")
 def _split_blocked(batch: "Batch", error: Exception, provider, model: str, system: str, rules, memory,
                    provider_name: str, include_reviewed: bool, outcomes: dict, log,
                    similar=None, target: str = "",
-                   should_stop: Callable[[], bool] = lambda: False) -> tuple[int, int, int, Usage]:
+                   should_stop: Callable[[], bool] = lambda: False,
+                   too_long: set | None = None) -> tuple[int, int, int, Usage]:
     """A content filter blocked the whole batch, usually because of one or a few texts. Halve
     it until the blocked texts stand alone: those become REFUSED (a refusal by this model),
     the others are translated normally."""
@@ -89,7 +100,8 @@ def _split_blocked(batch: "Batch", error: Exception, provider, model: str, syste
             if should_stop():
                 stopped = True
                 break
-            sub = Batch(part)
+            sub_limits = {i: batch.limits[i] for i, *_ in part if i in batch.limits} if batch.limits else None
+            sub = Batch(part, sub_limits or None)
             try:
                 answer, usage = provider.chat(model, system, batch_payload(sub, rules, memory, similar, target))
             except ContentBlocked as e:
@@ -101,7 +113,8 @@ def _split_blocked(batch: "Batch", error: Exception, provider, model: str, syste
             except ProviderError as e:
                 log(f"    part of the batch failed: {e} – skipped, will be retried next run")
                 continue
-            o, r, b = apply_response(sub, answer, memory, model, provider_name, include_reviewed, outcomes)
+            o, r, b = apply_response(sub, answer, memory, model, provider_name, include_reviewed, outcomes,
+                                     too_long=too_long)
             ok, ref, bad = ok + o, ref + r, bad + b
             total.prompt_tokens += usage.prompt_tokens
             total.completion_tokens += usage.completion_tokens
@@ -113,14 +126,19 @@ def _split_blocked(batch: "Batch", error: Exception, provider, model: str, syste
 @dataclass
 class Batch:
     items: list[tuple[str, str, str, dict]]          # (id, source, masked, inverse)
+    limits: dict[str, int] | None = None             # id -> max chars
 
     def payload(self, context: str = "", similar: str = "") -> str:
         """The user message: optional context lines (terms, then similar translated texts; not
-        items), then ID<TAB>text lines."""
+        items), then ID<TAB>text (or ID<TAB>MAX<TAB>text) lines."""
         lines = [f"{CONTEXT_HEAD}{masking.to_line(context)}"] if context else []
         if similar:
             lines.append(masking.to_line(similar))
-        lines += [f"{i}\t{m}" for i, _, m, _ in self.items]
+        limits = self.limits
+        if limits:
+            lines += [f"{i}\t{limits[i]}\t{m}" if i in limits else f"{i}\t{m}" for i, _, m, _ in self.items]
+        else:
+            lines += [f"{i}\t{m}" for i, _, m, _ in self.items]
         return "\n".join(lines)
 
     @property
@@ -140,6 +158,8 @@ class RunStats:
     refused_texts: list = field(default_factory=list)   # unique source texts refused in this run
     failed_texts: list = field(default_factory=list)    # unique source texts that failed in this run
     provider: str = ""
+    too_long: int = 0
+    too_long_texts: list = field(default_factory=list)  # unique source texts exceeding their length limit
 
 
 def check_line(source: str, translation: str) -> str | None:
@@ -150,16 +170,21 @@ def check_line(source: str, translation: str) -> str | None:
     return problem
 
 
+def _valid_limit(value: int | None) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
 def plan_batches(texts: list[str], token_budget: int, rules: RuleIndex | None = None,
-                 memory: TranslationMemory | None = None) -> list[Batch]:
+                 memory: TranslationMemory | None = None,
+                 max_chars: Callable[[str], int | None] | None = None) -> list[Batch]:
     """Batches of a run. With ``rules`` the texts are ordered so that grammar building blocks
     come first and texts using still untranslated building blocks of the same run come in later
     batches (never in the same batch as those blocks)."""
     if not rules or memory is None:
-        return make_batches(texts, token_budget)
+        return make_batches(texts, token_budget, max_chars)
     out: list[Batch] = []
     for level in rules.plan(texts, memory):
-        out += make_batches(level, token_budget)
+        out += make_batches(level, token_budget, max_chars)
     return out
 
 
@@ -169,8 +194,9 @@ def text_cost(text: str) -> int:
 
 
 def count_batches(texts: list[str], token_budget: int, rules: RuleIndex | None = None,
-                  memory: TranslationMemory | None = None, cost=text_cost) -> int:
-    """len(plan_batches(texts, token_budget, rules, memory)) without building the batches;
+                  memory: TranslationMemory | None = None, cost=text_cost,
+                  max_chars: Callable[[str], int | None] | None = None) -> int:
+    """len(plan_batches(texts, token_budget, rules, memory, max_chars)) without building the batches;
     ``cost(text)`` may be a cached text_cost."""
     levels = rules.plan(texts, memory) if rules and memory is not None else [texts]
     total = 0
@@ -178,6 +204,8 @@ def count_batches(texts: list[str], token_budget: int, rules: RuleIndex | None =
         n, cur = 0, False
         for text in level:
             t = cost(text)
+            if max_chars is not None and _valid_limit(max_chars(text)) is not None:
+                t += 2
             if cur and n + t > token_budget:
                 total += 1
                 n = 0
@@ -187,29 +215,41 @@ def count_batches(texts: list[str], token_budget: int, rules: RuleIndex | None =
     return total
 
 
-def make_batches(texts: list[str], token_budget: int) -> list[Batch]:
-    out, cur, n = [], [], 0
+def make_batches(texts: list[str], token_budget: int,
+                 max_chars: Callable[[str], int | None] | None = None) -> list[Batch]:
+    out, cur, limits, n = [], [], {}, 0
     for text in texts:
         masked, inv = masking.mask(text)
         masked = masking.to_line(masked)
-        t = estimate_tokens(masked) + 3
+        lim = _valid_limit(max_chars(text)) if max_chars is not None else None
+        t = estimate_tokens(masked) + (5 if lim is not None else 3)
         if cur and n + t > token_budget:
-            out.append(Batch(cur))
-            cur, n = [], 0
-        cur.append((format(len(cur), "x"), text, masked, inv))
+            out.append(Batch(cur, limits or None))
+            cur, limits, n = [], {}, 0
+        item_id = format(len(cur), "x")
+        cur.append((item_id, text, masked, inv))
+        if lim is not None:
+            limits[item_id] = lim
         n += t
     if cur:
-        out.append(Batch(cur))
+        out.append(Batch(cur, limits or None))
     return out
 
 
+def _strip_echoed_max(raw: str, limit: int) -> str:
+    m = re.match(rf"^\s*{limit}\t(.*)$", raw, re.DOTALL)
+    return m.group(1).lstrip() if m else raw
+
+
 def apply_response(batch: Batch, response: str, memory: TranslationMemory, model: str, provider: str = "",
-                   overwrite_reviewed: bool = False, outcomes: dict | None = None) -> tuple[int, int, int]:
+                   overwrite_reviewed: bool = False, outcomes: dict | None = None,
+                   too_long: set | None = None) -> tuple[int, int, int]:
     """Parse an answer into the memory. Returns (ok, refused, failed). ``outcomes`` (if given)
     receives source -> "translated" / "refused" / "failed" for every text of the batch."""
     kw = {"provider": provider, "overwrite_reviewed": overwrite_reviewed}
     outcomes = {} if outcomes is None else outcomes
     expected = {i.lower(): (src, inv) for i, src, _, inv in batch.items}
+    limits = {k.lower(): v for k, v in batch.limits.items()} if batch.limits else {}
     parsed: dict[str, str] = {}
     lines = [line.strip("` ") for line in response.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
     for pat in (_STRICT_LINE, _LINE):
@@ -233,7 +273,11 @@ def apply_response(batch: Batch, response: str, memory: TranslationMemory, model
             outcomes[src] = FAILED
             bad += 1
             continue
-        dst = masking.from_line(masking.unmask(parsed[i], inv), src)
+        raw = parsed[i]
+        lim = _valid_limit(limits.get(i))
+        if lim is not None:
+            raw = _strip_echoed_max(raw, lim)
+        dst = masking.from_line(masking.unmask(raw, inv), src)
         problem = check_line(src, dst)
         if problem == "refused":
             memory.set(src, dst, REFUSED, model, **kw)
@@ -246,6 +290,8 @@ def apply_response(batch: Batch, response: str, memory: TranslationMemory, model
         else:
             memory.set(src, dst, TRANSLATED, model, **kw)
             outcomes[src] = TRANSLATED
+            if too_long is not None and is_too_long(dst, lim):
+                too_long.add(src)
             ok += 1
     return ok, ref, bad
 
@@ -256,7 +302,8 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
               should_stop: Callable[[], bool] = lambda: False, max_tokens: int | None = None,
               on_batch: Callable[[RunStats, int, int, str], None] | None = None,
               selection: Selection | None = None, provider_name: str = "",
-              rules: RuleIndex | None = None, similar: Callable | None = None, target: str = "") -> RunStats:
+              rules: RuleIndex | None = None, similar: Callable | None = None, target: str = "",
+              max_chars: Callable[[str], int | None] | None = None) -> RunStats:
     """Translate the texts ``selection`` picks (default: open/failed/stale/refused). With several
     ``models`` each one gets what the previous ones refused (fallback chain; GUI/CLI pass one).
     Results are recorded with ``model`` and ``provider_name``.
@@ -269,17 +316,21 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
     sentences that use them and adds their current translations as a context line.
     ``similar(source) -> reuse.Match | None`` adds up to MAX_SIMILAR similar translated texts per
     batch as a second context line ("EN: … => ``target``: …")."""
-    system = PROMPT.format(language=language, audience=audience)
+    prompt = PROMPT_LIMITS if max_chars is not None else PROMPT
+    system = prompt.format(language=language, audience=audience)
     stats = RunStats(provider=provider_name)
     selection = selection or Selection()
     units = list(units)
     if rules is None:
         rules = RuleIndex(units)
     outcomes: dict[str, str] = {}
+    too_long_set: set[str] = set()
 
     def finish() -> RunStats:
         stats.refused_texts = [s for s, o in outcomes.items() if o == REFUSED]
         stats.failed_texts = [s for s, o in outcomes.items() if o == FAILED]
+        stats.too_long_texts = [s for s, o in outcomes.items() if o == TRANSLATED and s in too_long_set]
+        stats.too_long = len(stats.too_long_texts)
         return stats
 
     for i, model in enumerate(models):
@@ -288,7 +339,7 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
             texts = [t for t in texts if outcomes.get(t) == REFUSED]
         if not texts:
             continue
-        plan = plan_batches(texts, token_budget, rules, memory)
+        plan = plan_batches(texts, token_budget, rules, memory, max_chars)
         batches = plan
         if max_batches is not None:
             batches = plan[:max(0, max_batches - stats.batches)]
@@ -304,10 +355,11 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
                 stats.budget_reached = True
                 memory.save()
                 return finish()
+            batch_over: set[str] = set()
             try:
                 answer, usage = provider.chat(model, system, batch_payload(b, rules, memory, similar, target))
                 ok, ref, bad = apply_response(b, answer, memory, model, provider_name,
-                                              selection.include_reviewed, outcomes)
+                                              selection.include_reviewed, outcomes, too_long=batch_over)
             except (AuthError, BadRequest):
                 memory.save()
                 raise
@@ -317,7 +369,7 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
                 try:
                     ok, ref, bad, usage = _split_blocked(b, e, provider, model, system, rules, memory,
                                                          provider_name, selection.include_reviewed, outcomes, log,
-                                                         similar, target, should_stop)
+                                                         similar, target, should_stop, too_long=batch_over)
                 except BaseException:
                     memory.save()
                     raise
@@ -327,7 +379,10 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
                     on_batch(stats, n, len(batches), model)
                 continue
             memory.save()
+            too_long_set.update(batch_over)
+            over = len(batch_over)
             stats.ok, stats.refused, stats.failed = stats.ok + ok, stats.refused + ref, stats.failed + bad
+            stats.too_long = len(too_long_set)
             stats.batches += 1
             stats.usage.prompt_tokens += usage.prompt_tokens
             stats.usage.completion_tokens += usage.completion_tokens
@@ -335,8 +390,9 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
             m = stats.by_model.setdefault(model, [0, 0])
             m[0] += usage.prompt_tokens
             m[1] += usage.completion_tokens
-            log(f"  batch {n}/{len(plan)}: {ok} ok, {ref} refused, {bad} failed "
-                f"(tokens {usage.prompt_tokens}+{usage.completion_tokens}"
+            log(f"  batch {n}/{len(plan)}: {ok} ok, {ref} refused, {bad} failed"
+                + (f", {over} too long" if over else "")
+                + f" (tokens {usage.prompt_tokens}+{usage.completion_tokens}"
                 + (f", of which {usage.reasoning_tokens} reasoning" if usage.reasoning_tokens else "") + ")")
             if on_batch:
                 on_batch(stats, n, len(batches), model)

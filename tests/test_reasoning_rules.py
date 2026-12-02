@@ -224,7 +224,7 @@ def env(tmp_path, monkeypatch):
         out = []
         for line in user.splitlines():
             if "\t" in line:
-                i, t = line.split("\t", 1)
+                i, *_, t = line.split("\t")
                 out.append(f"{i}\tDE {t}")
         return "\n".join(out), Usage(10, 12)
     monkeypatch.setattr(OpenAICompatible, "chat", chat)
