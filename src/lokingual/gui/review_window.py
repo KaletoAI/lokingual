@@ -8,29 +8,54 @@ from typing import Any
 
 from PySide6.QtCore import (QAbstractTableModel, QEvent, QItemSelectionModel, QModelIndex, QObject,
                             QPersistentModelIndex, QSize, QSortFilterProxyModel, Qt, QTimer, Signal)
-from PySide6.QtGui import (QAction, QBrush, QHelpEvent, QKeyEvent, QKeySequence, QShortcut, QTextLayout,
+from PySide6.QtGui import (QAction, QBrush, QColor, QHelpEvent, QKeyEvent, QKeySequence, QShortcut, QTextLayout,
                            QTextOption)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFormLayout, QFrame, QHBoxLayout,
                                QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
-                               QPushButton, QScrollArea, QSizePolicy, QSplitter, QTableView, QToolTip,
+                               QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QTableView, QToolTip,
                                QVBoxLayout, QWidget)
 
 from ..core.config import short_model
+from ..core.length import DEFAULT_PERCENT, count_chars, is_too_long, limit_for
 from ..core.masking import placeholders, placeholders_ok
 from ..core.memory import DONE, LEGACY, REUSE, STATUSES
 from ..core.units import text_hash
 from ..core.workspace import Workspace, WorkspaceError
 from .icons import icon
-from .theme import set_role, status_colors
+from .theme import DARK, LIGHT, current_tokens, set_role, status_colors
 from .util import NO_MODEL, FitScrollBody, available_screen_geometry, model_label
 from .widgets import CompactEdit
 from .workers import Job
 
-COLUMNS = ("Status", "Source", "Translation", "Model", "Packages")
-COL_STATUS, COL_SOURCE, COL_TRANSLATION, COL_MODEL, COL_PACKAGES = range(len(COLUMNS))
+COLUMNS = ("Status", "Source", "Translation", "Src chars", "Tr chars", "Model", "Packages")
+(
+    COL_STATUS,
+    COL_SOURCE,
+    COL_TRANSLATION,
+    COL_SRC_CHARS,
+    COL_DST_CHARS,
+    COL_MODEL,
+    COL_PACKAGES,
+) = range(len(COLUMNS))
+HEADER_TOOLTIPS = {
+    COL_SRC_CHARS: "Characters of the source text",
+    COL_DST_CHARS: "Characters of the translation (red: longer than its limit)",
+}
 ALL = "All"
 ATTENTION = "attention"                              # status filter: failed + refused (needs a decision)
 ATTENTION_STATUSES = ("failed", "refused")
+TOO_LONG = "too_long"                                # status filter: translations over their character limit
+SCOPE_BOTH = "both"
+SCOPE_SOURCE = "source"
+SCOPE_TRANSLATION = "translation"
+SEARCH_SCOPES = (
+    (SCOPE_BOTH, "Source + translation", "Search source and translation…",
+     "Search source and translation (Ctrl+F)"),
+    (SCOPE_SOURCE, "Source", "Search source…", "Search source (Ctrl+F)"),
+    (SCOPE_TRANSLATION, "Translation", "Search translation…", "Search translation (Ctrl+F)"),
+)
+SEARCH_SCOPE_KEY = "review/search_scope"
+MANUAL_LIMIT_MIN, MANUAL_LIMIT_MAX = 1, 100_000
 ALL_PACKAGES = "All packages"
 ALL_MODELS = None                                  # model filter: any model
 ROW_ROLE = Qt.ItemDataRole.UserRole + 1
@@ -59,17 +84,48 @@ def row_model(r: dict) -> str:
     return NO_MODEL if m == LEGACY else m
 
 
+_ERROR_BRUSHES = {LIGHT: QBrush(QColor(LIGHT.error)), DARK: QBrush(QColor(DARK.error))}
+
+
+def _error_brush() -> QBrush:
+    t = current_tokens()
+    return _ERROR_BRUSHES.get(t) or QBrush(QColor(t.error))
+
+
+def _src_chars(r: dict) -> int:
+    sc = r.get("src_chars")
+    if sc is None:
+        sc = r["src_chars"] = count_chars(r.get("source"))
+    return sc
+
+
+def _dst_chars(r: dict) -> int:
+    dc = r.get("dst_chars")
+    if dc is None:
+        dc = r["dst_chars"] = count_chars(r.get("translation") or "")
+    return dc
+
+
+def _manual_limit(r: dict) -> int | None:
+    mc = r.get("max_chars")
+    return mc if isinstance(mc, int) and not isinstance(mc, bool) and mc > 0 else None
+
+
 SYNC_INDEX_MAX = 20_000       # build a reuse index for up to this many translated strings on the GUI thread (~0.4 s)
 
 
 class ReviewModel(QAbstractTableModel):
     """Flat table over the dicts returned by ``Workspace.strings``. Cheap ``data()``
-    plus a lowercase search cache keep it fast for tens of thousands of rows."""
+    plus lowercase search caches keep it fast for tens of thousands of rows."""
 
     def __init__(self, rows: list[dict], parent=None):
         super().__init__(parent)
         self._rows: list[dict] = []
         self._haystack: list[str] | None = None
+        self._src_haystack: list[str] | None = None
+        self._dst_haystack: list[str] | None = None
+        self._length_enabled: bool = True
+        self._length_percent: int = DEFAULT_PERCENT
         self.set_rows(rows)
 
     # ---------------------------------------------------------------- data
@@ -77,29 +133,93 @@ class ReviewModel(QAbstractTableModel):
         self.beginResetModel()
         self._rows = rows
         self._haystack = None
+        self._src_haystack = None
+        self._dst_haystack = None
         self.endResetModel()
+
+    def set_length_rule(self, enabled: bool, percent: int) -> None:
+        clean_on = bool(enabled)
+        clean_pct = max(0, min(500, DEFAULT_PERCENT if isinstance(percent, bool) else int(percent)))
+        if (clean_on, clean_pct) == (self._length_enabled, self._length_percent):
+            return
+        self._length_enabled = clean_on
+        self._length_percent = clean_pct
+        if self._rows:
+            self.dataChanged.emit(self.index(0, COL_DST_CHARS), self.index(len(self._rows) - 1, COL_DST_CHARS))
+
+    def row_limit(self, row: dict | int) -> int | None:
+        r = row if isinstance(row, dict) else self._rows[row]
+        mc = _manual_limit(r)
+        if mc is not None:
+            return mc
+        if not self._length_enabled:
+            return None
+        return max(1, (_src_chars(r) * (100 + self._length_percent) + 99) // 100)
+
+    def too_long(self, row: dict | int) -> bool:
+        r = row if isinstance(row, dict) else self._rows[row]
+        if not r.get("translation"):
+            return False
+        limit = self.row_limit(r)
+        return limit is not None and _dst_chars(r) > limit
 
     @staticmethod
     def _hay(row: dict) -> str:
         return (row["source"] + "\n" + (row.get("translation") or "")).lower()
 
-    def _ensure_haystack(self) -> list[str]:
+    @staticmethod
+    def _src_hay(row: dict) -> str:
+        return row["source"].lower()
+
+    @staticmethod
+    def _dst_hay(row: dict) -> str:
+        return (row.get("translation") or "").lower()
+
+    def _ensure_haystack(self, scope: str = SCOPE_BOTH) -> list[str]:
+        if scope == SCOPE_SOURCE:
+            hay = self._src_haystack
+            if hay is None:
+                hay = [self._src_hay(r) for r in self._rows]
+                self._src_haystack = hay
+            return hay
+        if scope == SCOPE_TRANSLATION:
+            hay = self._dst_haystack
+            if hay is None:
+                hay = [self._dst_hay(r) for r in self._rows]
+                self._dst_haystack = hay
+            return hay
         hay = self._haystack
         if hay is None:
             hay = [self._hay(r) for r in self._rows]
             self._haystack = hay
         return hay
 
+    def _haystack_for(self, scope: str) -> list[str] | None:
+        if scope == SCOPE_SOURCE:
+            return self._src_haystack
+        if scope == SCOPE_TRANSLATION:
+            return self._dst_haystack
+        return self._haystack
+
     def row_dict(self, row: int) -> dict:
         return self._rows[row]
 
-    def haystack(self, row: int) -> str:
-        return self._ensure_haystack()[row]
+    def haystack(self, row: int, scope: str = SCOPE_BOTH) -> str:
+        return self._ensure_haystack(scope)[row]
 
     def update_row(self, row: int, **changes: Any) -> None:
-        self._rows[row].update(changes)
+        if "source" in changes and "src_chars" not in changes:
+            changes["src_chars"] = count_chars(changes["source"])
+        if "translation" in changes and "dst_chars" not in changes:
+            changes["dst_chars"] = count_chars(changes["translation"])
+        r = self._rows[row]
+        r.update(changes)
         if self._haystack is not None:
-            self._haystack[row] = self._hay(self._rows[row])
+            self._haystack[row] = self._hay(r)
+        if self._src_haystack is not None:
+            self._src_haystack[row] = self._src_hay(r)
+        if self._dst_haystack is not None:
+            self._dst_haystack[row] = self._dst_hay(r)
         self.dataChanged.emit(self.index(row, 0), self.index(row, len(COLUMNS) - 1))
 
     def packages(self) -> list[str]:
@@ -122,8 +242,11 @@ class ReviewModel(QAbstractTableModel):
         return 0 if parent.isValid() else len(COLUMNS)
 
     def headerData(self, section: int, orientation: Qt.Orientation, role: int = Qt.ItemDataRole.DisplayRole):
-        if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
-            return COLUMNS[section]
+        if orientation == Qt.Orientation.Horizontal:
+            if role == Qt.ItemDataRole.DisplayRole:
+                return COLUMNS[section]
+            if role == Qt.ItemDataRole.ToolTipRole:
+                return HEADER_TOOLTIPS.get(section)
         return None
 
     def data(self, index: QModelIndex | QPersistentModelIndex, role: int = Qt.ItemDataRole.DisplayRole):
@@ -132,10 +255,17 @@ class ReviewModel(QAbstractTableModel):
         r, c = self._rows[index.row()], index.column()
         if role == Qt.ItemDataRole.DisplayRole:
             return self._display(r, c)
-        if role == Qt.ItemDataRole.ToolTipRole and c in (COL_SOURCE, COL_TRANSLATION):
-            return r["source"] if c == COL_SOURCE else r.get("translation", "")
-        if role == Qt.ItemDataRole.ToolTipRole and c == COL_MODEL:
-            return model_info(r) if r["status"] in DONE else f"No translation. Last attempt: {attempt_info(r)}"
+        if role == Qt.ItemDataRole.TextAlignmentRole and c in (COL_SRC_CHARS, COL_DST_CHARS):
+            return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        if role == Qt.ItemDataRole.ForegroundRole and c == COL_DST_CHARS:
+            return _error_brush() if self.too_long(r) else None
+        if role == Qt.ItemDataRole.ToolTipRole:
+            if c in (COL_SOURCE, COL_TRANSLATION):
+                return r["source"] if c == COL_SOURCE else r.get("translation", "")
+            if c == COL_DST_CHARS:
+                return self._dst_chars_tooltip(r)
+            if c == COL_MODEL:
+                return model_info(r) if r["status"] in DONE else f"No translation. Last attempt: {attempt_info(r)}"
         if role in (Qt.ItemDataRole.BackgroundRole, Qt.ItemDataRole.ForegroundRole) and c == COL_STATUS:
             bg, fg = status_colors(r["status"])
             return QBrush(bg if role == Qt.ItemDataRole.BackgroundRole else fg)
@@ -143,14 +273,30 @@ class ReviewModel(QAbstractTableModel):
             return r
         return None
 
+    def _dst_chars_tooltip(self, r: dict) -> str | None:
+        if not r.get("translation"):
+            return None
+        dc = _dst_chars(r)
+        limit = self.row_limit(r)
+        if limit is None:
+            unit = "character" if dc == 1 else "characters"
+            return f"{dc} {unit} (no limit)"
+        unit = "character" if limit == 1 else "characters"
+        rule = "manual limit" if _manual_limit(r) is not None else f"source + {self._length_percent} %"
+        return f"{dc} of max {limit} {unit} ({rule})"
+
     @staticmethod
-    def _display(r: dict, c: int) -> str:
+    def _display(r: dict, c: int) -> str | int | None:
         if c == COL_STATUS:
             return r["status"]
         if c == COL_SOURCE:
             return _one_line(r["source"])
         if c == COL_TRANSLATION:
             return _one_line(r.get("translation") or "")
+        if c == COL_SRC_CHARS:
+            return _src_chars(r)
+        if c == COL_DST_CHARS:
+            return _dst_chars(r) if r.get("translation") else None
         if c == COL_MODEL:                      # the maker of the current translation only
             if r["status"] not in DONE:
                 return ""
@@ -225,11 +371,12 @@ def keyword_at(text: str, column: int) -> str | None:
 
 
 class ReviewFilter(QSortFilterProxyModel):
-    """Status / text / package / model filter on a ReviewModel."""
+    """Status / text / scope / package / model filter on a ReviewModel."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._status, self._text, self._package = ALL, "", ""
+        self._scope = SCOPE_BOTH
         self._model: str | None = ALL_MODELS
         self.setDynamicSortFilter(True)
 
@@ -244,12 +391,22 @@ class ReviewFilter(QSortFilterProxyModel):
         self._status = status
         self.endFilterChange()
 
+    def set_scope(self, scope: str) -> None:
+        clean = scope if scope in (SCOPE_BOTH, SCOPE_SOURCE, SCOPE_TRANSLATION) else SCOPE_BOTH
+        if self._text:
+            model = self.sourceModel()
+            if isinstance(model, ReviewModel):
+                model._ensure_haystack(clean)
+        self.beginFilterChange()
+        self._scope = clean
+        self.endFilterChange()
+
     def set_text(self, text: str) -> None:
         needle = text.strip().lower()
         if needle:
             model = self.sourceModel()
             if isinstance(model, ReviewModel):
-                model._ensure_haystack()
+                model._ensure_haystack(self._scope)
         self.beginFilterChange()
         self._text = needle
         self.endFilterChange()
@@ -259,16 +416,36 @@ class ReviewFilter(QSortFilterProxyModel):
         self._package = package if literal else ("" if package == ALL_PACKAGES else package)
         self.endFilterChange()
 
+    def lessThan(
+        self,
+        source_left: QModelIndex | QPersistentModelIndex,
+        source_right: QModelIndex | QPersistentModelIndex,
+    ) -> bool:
+        col = source_left.column()
+        if col in (COL_SRC_CHARS, COL_DST_CHARS):
+            model: ReviewModel = self.sourceModel()  # type: ignore[assignment]
+            left = model.row_dict(source_left.row())
+            right = model.row_dict(source_right.row())
+            if col == COL_SRC_CHARS:
+                return _src_chars(left) < _src_chars(right)
+            l_val = _dst_chars(left) if left.get("translation") else 0
+            r_val = _dst_chars(right) if right.get("translation") else 0
+            return l_val < r_val
+        return super().lessThan(source_left, source_right)
+
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex | QPersistentModelIndex) -> bool:
         model: ReviewModel = self.sourceModel()  # type: ignore[assignment]
         if self._status == ALL and not self._package and self._model is None:     # search only (fast path)
             if not self._text:
                 return True
-            hay = model._haystack
-            return self._text in (hay[source_row] if hay is not None else model.haystack(source_row))
+            hay = model._haystack_for(self._scope)
+            return self._text in (hay[source_row] if hay is not None else model.haystack(source_row, self._scope))
         r = model.row_dict(source_row)
         if self._status == ATTENTION:
             if r["status"] not in ATTENTION_STATUSES:
+                return False
+        elif self._status == TOO_LONG:
+            if not model.too_long(r):
                 return False
         elif self._status != ALL and r["status"] != self._status:
             return False
@@ -276,7 +453,7 @@ class ReviewFilter(QSortFilterProxyModel):
             return False
         if self._model is not None and (r["status"] not in DONE or row_model(r) != self._model):
             return False
-        return not self._text or self._text in model.haystack(source_row)
+        return not self._text or self._text in model.haystack(source_row, self._scope)
 
 
 class _ClampedLabel(QLabel):
@@ -419,6 +596,7 @@ class ReviewWindow(QWidget):
 
     changed = Signal()
     retranslate_requested = Signal(list)           # source texts to re-translate (opens the Translate dialog)
+    retranslate_limited = Signal(str, int)         # (source, max_chars) for manual-limit re-translation
 
     def __init__(
         self,
@@ -436,6 +614,7 @@ class ReviewWindow(QWidget):
         # similar translated strings are looked up per shown row (all 100k at once take long)
         rows = workspace.strings(packages, similar=False)
         self.model = ReviewModel(rows, self)
+        self.model.set_length_rule(*workspace.length_settings())
         self._similar_lookup = None                # Workspace.similar_snapshot, made on first use
         self._similar_job: Job | None = None       # builds a large reuse index off the GUI thread
         self._similar_checked: set[int] = set()    # source rows looked up already
@@ -550,13 +729,16 @@ class ReviewWindow(QWidget):
             self.prev_row()
 
     def _build_filters(self) -> QVBoxLayout:
-        """Search (+ count) on top, the Status/Model/Package filters below – fits narrow windows."""
+        """Search (+ scope + count) on top, the Status/Model/Package filters below – fits narrow windows."""
         row = QHBoxLayout()
         self.status_combo = QComboBox(self)
         self.status_combo.addItem(ALL, ALL)
         self.status_combo.addItem("Failed + refused", ATTENTION)
         self.status_combo.setItemData(1, "Strings the model could not translate or refused – "
                                          "fix them by hand or re-translate them", Qt.ItemDataRole.ToolTipRole)
+        self.status_combo.addItem("Too long", TOO_LONG)
+        self.status_combo.setItemData(2, "Translations longer than their character limit",
+                                      Qt.ItemDataRole.ToolTipRole)
         for status in STATUSES:
             self.status_combo.addItem(status.capitalize(), status)
         self.status_combo.currentIndexChanged.connect(
@@ -569,6 +751,19 @@ class ReviewWindow(QWidget):
         self.search_edit.setMinimumWidth(160)
         self.search_edit.textChanged.connect(self._on_filter_text)
         self._search_timer = QTimer(self, singleShot=True, interval=SEARCH_DELAY_MS, timeout=self._apply_search)
+        self.scope_combo = QComboBox(self)
+        self.scope_combo.setToolTip("Where to search: source text, translation, or both")
+        for scope_val, scope_label, _ph, _tip in SEARCH_SCOPES:
+            self.scope_combo.addItem(scope_label, scope_val)
+        saved_scope = self._read_saved_search_scope()
+        scope_idx = self.scope_combo.findData(saved_scope)
+        if scope_idx >= 0:
+            self.scope_combo.setCurrentIndex(scope_idx)
+        self.proxy.set_scope(saved_scope)
+        self._update_search_scope_ui(saved_scope)
+        self.scope_combo.currentIndexChanged.connect(
+            lambda _i: self._on_filter_scope(self.scope_combo.currentData() or SCOPE_BOTH)
+        )
         self.package_combo = QComboBox(self)
         self.package_combo.currentIndexChanged.connect(
             lambda _i: self._on_filter_package(self.package_combo.currentData()))
@@ -583,6 +778,7 @@ class ReviewWindow(QWidget):
         search_row = QHBoxLayout()
         search_row.addWidget(QLabel("Search:", self))
         search_row.addWidget(self.search_edit, 1)
+        search_row.addWidget(self.scope_combo)
         search_row.addWidget(self.count_label)
         for label, w in (("Status:", self.status_combo), ("Model:", self.model_combo),
                          ("Package:", self.package_combo)):
@@ -611,7 +807,14 @@ class ReviewWindow(QWidget):
         self.table.verticalHeader().setDefaultSectionSize(22)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        for col, width in ((COL_STATUS, 90), (COL_SOURCE, 380), (COL_TRANSLATION, 380), (COL_MODEL, 120)):
+        for col, width in (
+            (COL_STATUS, 90),
+            (COL_SOURCE, 380),
+            (COL_TRANSLATION, 380),
+            (COL_SRC_CHARS, 70),
+            (COL_DST_CHARS, 70),
+            (COL_MODEL, 120),
+        ):
             self.table.setColumnWidth(col, width)
         header.setStretchLastSection(True)
         self.table.selectionModel().currentRowChanged.connect(self._on_current_changed)
@@ -626,8 +829,38 @@ class ReviewWindow(QWidget):
         self.translation_edit = CompactEdit(5, box)
         self.translation_edit.setPlaceholderText("Translation")
         self.translation_edit.installEventFilter(self)
+        self.translation_edit.textChanged.connect(self._update_length_line)
         for edit in (self.source_edit, self.translation_edit):
             edit.viewport().installEventFilter(self)       # tooltips with the values of [keywords]
+        self.length_label = QLabel(box)
+        self.length_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.length_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.length_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.length_label.setMinimumWidth(80)
+        set_role(self.length_label, "muted")
+        self.max_chars_label = QLabel("Max:", box)
+        self.limit_spin = QSpinBox(box)
+        self.limit_spin.setRange(MANUAL_LIMIT_MIN, MANUAL_LIMIT_MAX)
+        self.limit_spin.setSuffix(" chars")
+        self.limit_spin.setToolTip("Maximum number of characters for re-translating this string")
+        self.clear_limit_btn = QPushButton("Clear limit", box)
+        self.clear_limit_btn.setToolTip(
+            "Remove the manual character limit for this string and use the general length rule again"
+        )
+        self.clear_limit_btn.clicked.connect(self.clear_manual_limit)
+        self.clear_limit_btn.hide()
+        self.retranslate_limit_btn = QPushButton("Re-translate with limit…", box)
+        self.retranslate_limit_btn.setToolTip(
+            "Translate this string again; the model gets this maximum number of characters"
+        )
+        self.retranslate_limit_btn.clicked.connect(self.retranslate_with_limit)
+        length_row = QHBoxLayout()
+        length_row.setContentsMargins(0, 0, 0, 0)
+        length_row.addWidget(self.length_label, 1)
+        length_row.addWidget(self.max_chars_label)
+        length_row.addWidget(self.limit_spin)
+        length_row.addWidget(self.clear_limit_btn)
+        length_row.addWidget(self.retranslate_limit_btn)
         self.context_label = self._info_label(box)
         self.refused_label = self._info_label(box)
         self.model_info_label = self._info_label(box)
@@ -642,6 +875,7 @@ class ReviewWindow(QWidget):
         form = QFormLayout()
         form.addRow("Source:", self.source_edit)
         form.addRow("Translation:", self.translation_edit)
+        form.addRow("Length:", length_row)
         form.addRow("Context:", self.context_label)
         form.addRow("Rule words:", self.rule_words_label)
         self._editor_form = form
@@ -808,6 +1042,31 @@ class ReviewWindow(QWidget):
         self.package_combo.blockSignals(False)
 
     # -------------------------------------------------------------- filters
+    @staticmethod
+    def _read_saved_search_scope() -> str:
+        from . import main_window as _mw
+        raw = _mw.qsettings().value(SEARCH_SCOPE_KEY)
+        return raw if isinstance(raw, str) and raw in (SCOPE_BOTH, SCOPE_SOURCE, SCOPE_TRANSLATION) else SCOPE_BOTH
+
+    def _update_search_scope_ui(self, scope: str) -> None:
+        for val, _label, placeholder, tip in SEARCH_SCOPES:
+            if val == scope:
+                self.search_edit.setPlaceholderText(placeholder)
+                self.search_edit.setToolTip(tip)
+                return
+
+    def _on_filter_scope(self, scope: str) -> None:
+        clean = scope if scope in (SCOPE_BOTH, SCOPE_SOURCE, SCOPE_TRANSLATION) else SCOPE_BOTH
+        self._update_search_scope_ui(clean)
+        from . import main_window as _mw
+        s = _mw.qsettings()
+        s.setValue(SEARCH_SCOPE_KEY, clean)
+        s.sync()
+        if self._search_timer.isActive():
+            self._search_timer.stop()
+            self.proxy.set_text(self.search_edit.text())
+        self._apply_filter(self.proxy.set_scope, clean)
+
     def _on_filter_status(self, status: str) -> None:
         self._apply_filter(self.proxy.set_status, status)
 
@@ -1170,8 +1429,11 @@ class ReviewWindow(QWidget):
         self.translation_edit.setPlainText((r.get("translation") or "") if r else "")
         self._baseline = self.translation_edit.toPlainText()
         self._show_info(r)
-        for b in (self.save_btn, self.reset_btn, self.next_btn, self.translation_edit, self.retranslate_btn,
-                  self.save_action, self.next_action, self.prev_action):
+        for b in (
+            self.save_btn, self.reset_btn, self.next_btn, self.translation_edit, self.retranslate_btn,
+            self.limit_spin, self.retranslate_limit_btn,
+            self.save_action, self.next_action, self.prev_action,
+        ):
             b.setEnabled(r is not None)
         self.fit_editor_pane()
 
@@ -1221,7 +1483,9 @@ class ReviewWindow(QWidget):
             self.fit_editor_pane()
 
     def _show_info(self, r: dict | None) -> None:
+        raw_r = r if r else None
         r = r or {}
+        self._update_length_controls(raw_r)
         self.context_label.setText(context_text(r))
         self.refused_label.setText(", ".join(r.get("refused_by") or []) or "–")
         self.model_info_label.setText(model_info(r) if r else "–")
@@ -1442,13 +1706,110 @@ class ReviewWindow(QWidget):
             self._syncing = False
         self._update_count()
 
+    def _update_length_controls(self, r: dict | None) -> None:
+        mc = _manual_limit(r) if r else None
+        has_manual = mc is not None
+        self.clear_limit_btn.setVisible(has_manual)
+        self.clear_limit_btn.setEnabled(has_manual)
+        if r:
+            if mc is not None:
+                prefill = max(MANUAL_LIMIT_MIN, min(MANUAL_LIMIT_MAX, mc))
+            else:
+                enabled, pct = self.ws.length_settings()
+                prefill = max(
+                    MANUAL_LIMIT_MIN,
+                    min(MANUAL_LIMIT_MAX, limit_for(r["source"], pct if enabled else DEFAULT_PERCENT)),
+                )
+            self.limit_spin.setValue(prefill)
+        self._update_length_line()
+
+    def _update_length_line(self) -> None:
+        r = self.current_row()
+        if r is None:
+            self.length_label.setText("–")
+            if self.length_label.property("role") != "muted":
+                set_role(self.length_label, "muted")
+            return
+        src_len = _src_chars(r)
+        text = self.translation_edit.toPlainText()
+        dst_len = count_chars(text)
+        limit = self.model.row_limit(r)
+        if limit is None:
+            self.length_label.setText(f"Source {src_len} · Translation {dst_len} · no limit")
+            role = "muted"
+        else:
+            manual_tag = " (manual)" if _manual_limit(r) is not None else ""
+            self.length_label.setText(f"Source {src_len} · Translation {dst_len} / max {limit}{manual_tag}")
+            role = "error" if is_too_long(text, limit) else "muted"
+        if self.length_label.property("role") != role:
+            set_role(self.length_label, role)
+
+    def clear_manual_limit(self) -> bool:
+        """Clear the stored manual character limit of the current string and fall back to the general rule."""
+        r = self.current_row()
+        if r is None or _manual_limit(r) is None:
+            return False
+        row = self._current
+        assert row is not None
+        source = r["source"]
+        was_dirty = self.is_dirty()
+        nxt = self._next_source()
+        status = self.ws.memory.status(source)
+        packages = list(r.get("packages") or ())
+        snap = self._snapshot_entry(source, r.get("hash") or "")
+        self.ws.memory.set_max_chars(source, None)
+        try:
+            merged = bool(self.ws.memory.save())
+        except (OSError, ValueError) as e:
+            self._restore_entry(snap)
+            QMessageBox.critical(
+                self, "Could not save",
+                f"The translation memory could not be saved: {e}\n\nYour change is kept in this window; try again.")
+            return False
+        self._last_row_change = None if merged else (source, status, status, packages)
+        try:
+            if was_dirty:
+                old_proxy_row = self._proxy_of(row)
+                h = r.get("hash") or text_hash(source)
+                entry = self.ws.memory.entries.get(h)
+                if entry:
+                    self._no_entry.discard(row)
+                else:
+                    self._no_entry.add(row)
+                self._syncing = True
+                try:
+                    self.model.update_row(row, **row_fields(entry or {}, source, r))
+                finally:
+                    self._syncing = False
+                proxy_row = self._proxy_of(row)
+                self._set_current_index(proxy_row)
+                if proxy_row < 0:
+                    self._next_target = nxt
+                    if old_proxy_row >= 0:
+                        self._next_hint = old_proxy_row
+                self._update_length_controls(self.current_row())
+                self._update_count()
+                self.changed.emit()
+            else:
+                self._refresh_current(nxt)
+        finally:
+            self._last_row_change = None
+        if merged:
+            self._sync_rows_from_memory()
+        return True
+
     def reload_from_memory(self) -> None:
         """After a translation run: show the new memory state in all rows (unsaved edits stay)."""
+        old_rule = (self.model._length_enabled, self.model._length_percent)
+        self.model.set_length_rule(*self.ws.length_settings())
+        rule_changed = (self.model._length_enabled, self.model._length_percent) != old_rule
         self._rule_cache.clear()                   # translations of rule words may have changed
         if self._similar_job is None or not self._similar_job.is_running():
             self._similar_lookup = None
             self._similar_checked.clear()
         self._sync_rows_from_memory()
+        if rule_changed and self.proxy._status == TOO_LONG:
+            self.proxy.set_status(self.proxy._status)
         if self._current is not None and not self.is_dirty():
             cur = self.model.row_dict(self._current)
             h = cur.get("hash") or text_hash(cur["source"])
@@ -1464,7 +1825,10 @@ class ReviewWindow(QWidget):
             finally:
                 self._syncing = False
             row, self._current = self._current, None
+            self._set_current_index(self._proxy_of(row))
             self._show_row(row)
+        elif self._current is not None:
+            self._update_length_line()
         self._fill_models()
         self._update_count()
 
@@ -1488,6 +1852,15 @@ class ReviewWindow(QWidget):
     def retranslate_shown(self) -> None:
         self._flush_search()
         self._request_retranslate(self.shown_sources())
+
+    def retranslate_with_limit(self) -> None:
+        r = self.current_row()
+        if r is None:
+            return
+        source, limit = r["source"], self.limit_spin.value()
+        if not self._resolve_unsaved():
+            return
+        self.retranslate_limited.emit(source, limit)
 
     def _request_retranslate(self, texts: list[str]) -> None:
         if not texts or not self._resolve_unsaved():

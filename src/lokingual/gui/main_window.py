@@ -912,7 +912,12 @@ class MainWindow(QMainWindow):
         if dialog in self._dialogs:
             self._dialogs.remove(dialog)
 
-    def open_translate(self, texts: list[str] | None = None, packages: list[str] | None = None) -> QWidget | None:
+    def open_translate(
+        self,
+        texts: list[str] | None = None,
+        packages: list[str] | None = None,
+        max_chars: dict[str, int] | None = None,
+    ) -> QWidget | None:
         """Translate dialog for the selected packages; `texts` limits it to these strings (review window)."""
         if self.workspace is None or self.is_busy():
             return None
@@ -920,10 +925,12 @@ class MainWindow(QMainWindow):
             return None
         from .translate_dialog import TranslateDialog
         packages = self.selected_packages() if packages is None else packages
-        if texts is None:
-            dialog = TranslateDialog(self.workspace, packages, self)
-        else:
-            dialog = TranslateDialog(self.workspace, packages, self, texts=texts)
+        kwargs: dict[str, Any] = {}
+        if texts is not None:
+            kwargs["texts"] = texts
+        if max_chars is not None:
+            kwargs["max_chars"] = max_chars
+        dialog = TranslateDialog(self.workspace, packages, self, **kwargs)
         dialog.translated.connect(lambda: self.refresh())
         dialog.translated.connect(self._sync_review)
         dialog.finished.connect(lambda _result: (self._forget(dialog), dialog.deleteLater()))
@@ -939,6 +946,11 @@ class MainWindow(QMainWindow):
         review = self._review
         packages = getattr(review, "packages", None)
         self.open_translate(texts=list(texts), packages=packages or None)
+
+    def _retranslate_limited_from_review(self, source: str, limit: int) -> None:
+        review = self._review
+        packages = getattr(review, "packages", None)
+        self.open_translate(texts=[source], packages=packages or None, max_chars={source: int(limit)})
 
     def _sync_review(self) -> None:
         review = self._review
@@ -1031,6 +1043,8 @@ class MainWindow(QMainWindow):
         window.changed.connect(self._on_review_changed)
         if hasattr(window, "retranslate_requested"):
             window.retranslate_requested.connect(self._retranslate_from_review)
+        if hasattr(window, "retranslate_limited"):
+            window.retranslate_limited.connect(self._retranslate_limited_from_review)
         window.destroyed.connect(self._review_closed)
         self._review_page_layout.addWidget(window)
         self._review = window
@@ -1121,6 +1135,7 @@ class MainWindow(QMainWindow):
         for sig_name, slot in (
             ("changed", self._on_review_changed),
             ("retranslate_requested", self._retranslate_from_review),
+            ("retranslate_limited", self._retranslate_limited_from_review),
             ("destroyed", self._review_closed),
         ):
             sig = getattr(review, sig_name, None)
