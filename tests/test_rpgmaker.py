@@ -1244,3 +1244,227 @@ def test_find_installs(tmp_path):
     assert p.find_installs(str(top), max_depth=0) == []
     assert p.find_installs(str(exe_dir), max_depth=0)[0].path == os.path.realpath(str(mv_root))
     assert p.find_installs(str(tmp_path / "missing")) == []
+
+
+# ------------------------------------------- 7. context lines & source language
+from lokingual.plugins.rpgmaker.codes import context_line, plain_text  # noqa: E402
+
+
+def test_plain_text_and_context_line():
+    raw = r"\n<\c[30]Анна\c[0]>\fi«Текст»"
+    assert plain_text(raw) == ("Анна", "«Текст»")
+    assert context_line(raw) == "Анна: «Текст»"
+    assert plain_text(r"\nr<???>\C[2]Кто здесь?\C[0]") == ("???", "Кто здесь?")
+    assert context_line(r"\nc<???>Кто здесь?") == "???: Кто здесь?"
+    assert plain_text(r"\V[1001] монет \N[3]\.\|получено\!") == ("", "монет получено")
+    assert context_line("Первая  строка\nвторая\n\n  третья ") == "Первая строка вторая третья"
+    assert context_line(r"\C[2]\fi\pop[a1]\{\}\\\^") == ""
+    assert plain_text(r"\n<Анна>\C[0]") == ("Анна", "")
+    assert context_line(r"\n<Анна>\C[0]") == ""
+    assert context_line("") == ""
+    # Fallback speaker only without a name-window code
+    assert context_line("Привет", speaker=r"\C[1]Борис") == "Борис: Привет"
+    assert context_line(r"\n<Анна>Привет", speaker="Борис") == "Анна: Привет"
+
+    long_raw = r"\n<Анна>" + "слово " * 60
+    line = context_line(long_raw)
+    assert len(line) == 160 and line.endswith("…") and line.startswith("Анна: ")
+    spk, text = plain_text(long_raw)
+    assert spk == "Анна" and len("Анна: " + text) == 160
+    no_spk = context_line("x" * 200)
+    assert len(no_spk) == 160 and no_spk == "x" * 159 + "…"
+    assert context_line("x" * 160) == "x" * 160
+    assert len(context_line("y" * 50, limit=20)) == 20
+
+
+def _make_plain_mv_game(tmp_path, map_list: list, *, name: str = "PlainMV"):
+    """Minimal MV game without SRD and a single map event with ``map_list``."""
+    root = tmp_path / name
+    (root / "js").mkdir(parents=True)
+    (root / "data").mkdir(parents=True)
+    (root / "js" / "rpg_core.js").write_text("// rpg_core.js v1.6.0\n", encoding="utf-8")
+    (root / "js" / "plugins.js").write_text("var $plugins =\n[\n];\n", encoding="utf-8")
+    _write_json(root / "data" / "System.json", {"gameTitle": "Plain"})
+    _write_json(root / "data" / "Map001.json", {
+        "events": [None, {"id": 1, "pages": [{"list": map_list}]}],
+    })
+    return root
+
+
+def _cmd(code: int, *params) -> dict:
+    return {"code": code, "indent": 0, "parameters": list(params)}
+
+
+def test_context_for_choices_and_messages(tmp_path):
+    root = _make_plain_mv_game(tmp_path, [
+        _cmd(102, ["Сразу", "Потом"], -1, -1, 2, 0),                    # i0: no previous message
+        _cmd(101, "", 0, 0, 2),                                          # i1
+        _cmd(401, r"\n<\c[30]Мира\c[0]>\fi«Куда же идти дальше...»"),
+        _cmd(102, ["Вперёд!", "Направо!", "Налево!"], -1, -1, 2, 0),    # i3
+        _cmd(402, 0, "Вперёд!"),
+        _cmd(102, ["Да", "Нет"], -1, -1, 2, 0),                          # i5: other 102 in between
+        _cmd(404),
+        _cmd(230, 60),
+        _cmd(105, 2, False),                                             # i8
+        _cmd(405, r"\C[2]Хроника\C[0] старых"),
+        _cmd(405, "времён"),
+        _cmd(121, 1, 1, 0),
+        _cmd(102, ["Читать", "Уйти"], -1, -1, 2, 0),                     # i12: after scroll + other cmd
+        _cmd(101, "", 0, 0, 2),                                          # i13
+        _cmd(401, "Конец."),
+    ])
+    p = RpgMakerPlugin()
+    inst = p.detect({"game_path": str(root)})[0]
+    units = {u.key: u for u in p.extract(inst, p.list_mods(inst, {})[0], {})}
+    pre = "Map001.json/e1/p0"
+    assert "context" not in units[f"{pre}/i0/c0"].extra
+    assert "context" not in units[f"{pre}/i1"].extra  # first message of the list
+    for c in range(3):
+        assert units[f"{pre}/i3/c{c}"].extra["context"] == "Мира: «Куда же идти дальше...»"
+    assert "context" not in units[f"{pre}/i5/c0"].extra
+    assert units[f"{pre}/i8"].extra["context"] == "Мира: «Куда же идти дальше...»"
+    assert units[f"{pre}/i12/c1"].extra["context"] == "Хроника старых времён"
+    assert units[f"{pre}/i13"].extra["context"] == "Хроника старых времён"
+    # Context is information only
+    assert units[f"{pre}/i3/c0"].source == "Вперёд!"
+    assert units[f"{pre}/i3/c0"].key == f"{pre}/i3/c0"
+
+
+def test_context_mz_speaker_and_english_source(tmp_path):
+    mz_root = make_mz_inplace_game(tmp_path)
+    p = RpgMakerPlugin()
+    inst = p.detect({"game_path": str(mz_root)})[0]
+    units = {u.key: u for u in p.extract(inst, p.list_mods(inst, {})[0], {})}
+    pre = "Map001.json/e1/p0"
+    assert units[f"{pre}/i3/c0"].extra["context"] == "Captain: First line. Second line."
+    assert "context" not in units[f"{pre}/i5/c0"].extra
+    assert units[f"{pre}/i8"].extra["context"] == "Captain: First line. Second line."
+    assert units[f"{pre}/i12"].extra["context"] == "Great!"
+    assert "context" not in units[f"{pre}/i0/speaker"].extra
+
+    exe_dir, _ = make_mv_srd_game(tmp_path)
+    inst2 = p.detect({"game_path": str(exe_dir)})[0]
+    dlg_mod = p.list_mods(inst2, {})[0]
+    orig = {u.key: u for u in p.extract(inst2, dlg_mod, {})}
+    assert orig["Map001.json/e1/p0/i3/c0"].extra["context"] == "z1 z2"
+    assert orig["Map001.json/e1/p0/i5"].extra["context"] == "z1 z2"
+    assert orig["Map001.json/e1/p0/i9"].extra["context"] == "Привет, путник!"
+    en = {u.key: u for u in p.extract(inst2, dlg_mod, {"source_language": "English"})}
+    assert en["Map001.json/e1/p0/i3/c0"].source == "Yes"
+    assert en["Map001.json/e1/p0/i3/c0"].extra["context"] == "line1 line2"
+    assert en["Map001.json/e1/p0/i3/c1"].extra["context"] == "line1 line2"
+    assert en["Map001.json/e1/p0/i5"].extra["context"] == "line1 line2"
+    assert "context" not in en["Map001.json/e1/p0/i0"].extra
+
+
+def test_context_textstore_quests_database(tmp_path):
+    exe_dir, _ = make_mv_srd_game(tmp_path)
+    p = RpgMakerPlugin()
+    inst = p.detect({"game_path": str(exe_dir)})[0]
+    mods = {m.mod_id: m for m in p.list_mods(inst, {})}
+
+    ts = {u.key: u for u in p.extract(inst, mods["textstore"], {})}
+    assert "context" not in ts["TextStore/text/line_1"].extra
+    assert ts["TextStore/text/line_only_ru"].extra["context"] == "Привет, мир! Громко и 'цитата' Да слитно q"
+    assert "context" not in ts["TextStore/choice/choice_1"].extra
+    assert "context" not in ts["TextStore/system/sys_1"].extra
+
+    q = {u.key: u for u in p.extract(inst, mods["quests"], {})}
+    assert "context" not in q["Quests/cat/0"].extra
+    assert "context" not in q["Quests/10/name"].extra
+    assert q["Quests/10/desc"].extra["context"] == "Утренние заботы"
+    assert q["Quests/10/step0"].extra["context"] == "Утренние заботы"
+    assert q["Quests/10/step1"].extra["context"] == "Утренние заботы"
+    assert q["Quests/20/step0"].extra["context"] == "Редкая трава"
+    q_en = {u.key: u for u in p.extract(inst, mods["quests"], {"source_language": "English"})}
+    assert q_en["Quests/10/desc"].extra["context"] == "Morning chores"
+    assert q_en["Quests/20/desc"].extra["context"] == "Редкая трава"
+
+    db = {u.key: u for u in p.extract(inst, mods["database"], {})}
+    assert db["Actors.json/1/profile"].extra["context"] == "Алиса"
+    assert "context" not in db["Actors.json/1/name"].extra
+    assert "context" not in db["Actors.json/1/nickname"].extra
+    assert db["Items.json/1/description"].extra["context"] == "Хлеб"
+    assert db["Skills.json/1/message1"].extra["context"] == "Искра"
+    assert "context" not in db["System.json/terms.basic/0"].extra
+    db_en = {u.key: u for u in p.extract(inst, mods["database"], {"source_language": "English"})}
+    assert db_en["Items.json/1/description"].extra["context"] == "Bread"
+
+    iface = p.extract(inst, mods["interface"], {})
+    assert all("context" not in u.extra for u in iface)
+
+
+def test_source_language_english_name(tmp_path):
+    exe_dir, _ = make_mv_srd_game(tmp_path / "srd")
+    p = RpgMakerPlugin()
+    inst = p.detect({"game_path": str(exe_dir)})[0]
+    assert p.source_language(inst, {}) == "Russian"
+    assert p.source_language(inst, {"source_language": "English"}) == "English"
+    with pytest.raises(ValueError, match="English"):
+        p.source_language(inst, {"source_language": "Klingon"})
+
+    cyr_root = _make_plain_mv_game(tmp_path, [
+        _cmd(101, "", 0, 0, 2),
+        _cmd(401, r"\n<\C[2]Ivan\C[0]>Добрый вечер, OK?"),
+        _cmd(105, 2, False),
+        _cmd(405, "Старая история о лесе"),
+    ], name="Cyr")
+    inst_cyr = p.detect({"game_path": str(cyr_root)})[0]
+    assert source_languages(inst_cyr) == ["Original"]
+    assert p.source_language(inst_cyr, {}) == "Russian"
+
+    ja_root = _make_plain_mv_game(tmp_path, [
+        _cmd(101, "", 0, 0, 2),
+        _cmd(401, r"\C[3]勇者\C[0]よ、よく来たな。"),
+    ], name="Ja")
+    assert p.source_language(p.detect({"game_path": str(ja_root)})[0], {}) == "Japanese"
+
+    zh_root = _make_plain_mv_game(tmp_path, [_cmd(101, "", 0, 0, 2), _cmd(401, "勇者来了")], name="Zh")
+    assert p.source_language(p.detect({"game_path": str(zh_root)})[0], {}) == "Chinese"
+
+    ko_root = _make_plain_mv_game(tmp_path, [_cmd(101, "", 0, 0, 2), _cmd(401, "안녕하세요 용사님")], name="Ko")
+    assert p.source_language(p.detect({"game_path": str(ko_root)})[0], {}) == "Korean"
+
+    mz_root = make_mz_inplace_game(tmp_path / "mz")
+    inst_mz = p.detect({"game_path": str(mz_root)})[0]
+    assert p.source_language(inst_mz, {}) == ""
+    with pytest.raises(ValueError):
+        p.source_language(inst_mz, {"source_language": "Klingon"})
+
+    # Cached per install path + chosen language
+    (cyr_root / "data" / "Map001.json").unlink()
+    assert p.source_language(inst_cyr, {}) == "Russian"
+
+
+@pytest.mark.parametrize("native, english", [
+    ("Русский", "Russian"), (" russian ", "Russian"), ("English", "English"), ("Deutsch", "German"),
+    ("German", "German"), ("Français", "French"), ("Español", "Spanish"), ("Italiano", "Italian"),
+    ("Polski", "Polish"), ("Português", "Portuguese"), ("Português (Brasil)", "Portuguese"),
+    ("日本語", "Japanese"), ("한국어", "Korean"), ("中文", "Chinese"), ("简体中文", "Chinese"),
+    ("繁體中文", "Chinese"), ("Українська", "Ukrainian"), ("Türkçe", "Turkish"), ("Čeština", "Czech"),
+    ("Nederlands", "Dutch"), ("Svenska", "Swedish"), ("Tiếng Việt", "Vietnamese"), ("ไทย", "Thai"),
+    ("Bahasa Indonesia", "Indonesian"), ("Indonesia", "Indonesian"), ("Klingon", ""), ("Original", ""),
+])
+def test_english_language_name_table(native: str, english: str):
+    from lokingual.plugins.rpgmaker import LANGUAGES, _english_language_name
+
+    assert _english_language_name(native) == english
+    assert all(_english_language_name(v) for v in LANGUAGES.values())
+
+
+def test_choice_source_falls_back_to_srd_custom_table(tmp_path):
+    """Some games keep a choice's translation only in SRD's custom table (applied when the
+    choice window draws the text); English as source language must find it there."""
+    _exe_dir, root = make_mv_srd_game(tmp_path)
+    tpath = root / "data" / "Translations.json"
+    trans = json.loads(tpath.read_text(encoding="utf-8"))
+    trans["custom"].setdefault("English", {})["Нет"] = "No"
+    _write_json(tpath, trans)
+    p = RpgMakerPlugin()
+    inst = p.detect({"game_path": str(root)})[0]
+    settings = {"source_language": "English"}
+    mods = {m.mod_id: m for m in p.list_mods(inst, settings)}
+    choices = {u.extra["srd"]: u for u in p.extract(inst, mods["dialogue"], settings) if u.kind == "choice"}
+    assert choices["Да"].source == "Yes"                       # cmd table wins
+    assert choices["Нет"].source == "No"                       # custom table fallback
+    assert choices["Нет"].extra["source_lang"] == "English"

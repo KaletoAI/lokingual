@@ -81,6 +81,55 @@ def is_translatable(source: str) -> bool:
     return _core_is_translatable(normalised)
 
 
+# Name-window codes (YEP_MessageCore): \n<Name>, \nc<Name>, \nr<Name>; the name may contain codes.
+_NAMEBOX_RE = re.compile(r"\\n[cr]?<([^<>\r\n]*)>", re.IGNORECASE)
+_STRIP_CODE_RE = re.compile(
+    r"\\[A-Za-z]+(?:\[[^\[\]\r\n]*\])?"     # \Letters or \Letters[...]
+    r"|\\[.|!><^${}\\]"                     # \. \| \! \> \< \^ \$ \{ \} \\
+)
+_WS_RE = re.compile(r"\s+")
+
+
+def _strip_codes(text: str) -> str:
+    return _WS_RE.sub(" ", _STRIP_CODE_RE.sub("", text)).strip()
+
+
+def plain_text(raw: str, limit: int = 160, *, speaker: str = "") -> tuple[str, str]:
+    """Return ``(speaker, text)`` of a raw RPG Maker text without control codes.
+
+    The speaker comes from the first name-window code (``\\n<…>``, ``\\nc<…>``, ``\\nr<…>``);
+    if there is none, the optional ``speaker`` fallback (e.g. MZ's speaker name) is used.
+    ``text`` is shortened with ``…`` so that ``speaker + ": " + text`` (or ``text`` alone)
+    has at most ``limit`` characters.
+    """
+    if not isinstance(raw, str):
+        raw = ""
+    m = _NAMEBOX_RE.search(raw)
+    spk = _strip_codes(m.group(1)) if m else ""
+    if not spk and not m:
+        spk = _strip_codes(speaker or "")
+    text = _strip_codes(_NAMEBOX_RE.sub(" ", raw))
+    if not text:
+        return spk, ""
+    limit = max(1, int(limit))
+    prefix = f"{spk}: " if spk else ""
+    if len(prefix) + 1 >= limit:
+        spk, prefix = "", ""
+    avail = limit - len(prefix)
+    if len(text) > avail:
+        text = text[: max(0, avail - 1)].rstrip() + "…"
+    return spk, text
+
+
+def context_line(raw: str, limit: int = 160, *, speaker: str = "") -> str:
+    """``"Speaker: text"`` (or just ``text``) as plain text, at most ``limit`` characters;
+    empty when no text remains after removing control codes."""
+    spk, text = plain_text(raw, limit, speaker=speaker)
+    if not text:
+        return ""
+    return f"{spk}: {text}" if spk else text
+
+
 def looks_like_script(text: str) -> bool:
     """True for JavaScript the game evaluates rather than shows (``$gameSwitches.value(3)``,
     ``hide_choice(3, "...")``); translating it would break the game."""

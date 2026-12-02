@@ -14,7 +14,7 @@ from ...core.fsutil import atomic_write_json, atomic_write_text
 from ...core.memory import TranslationMemory
 from ...core.units import ModInfo, TextUnit
 from ..base import BuildResult, GameInstall, GamePlugin, inside
-from .codes import decode, encode, is_translatable, looks_like_script
+from .codes import context_line, decode, encode, is_translatable, looks_like_script
 from .srd import (
     SrdConfig,
     active_plugins,
@@ -53,6 +53,33 @@ LANGUAGES: dict[str, str] = {
     "uk": "Українська",
     "sv": "Svenska",
 }
+
+# Native and English language names -> English name (keys are casefolded).
+_ENGLISH_LANGUAGE_NAMES: dict[str, str] = {
+    k.casefold(): v
+    for k, v in {
+        "Русский": "Russian", "Russian": "Russian",
+        "English": "English",
+        "Deutsch": "German", "German": "German",
+        "Français": "French", "French": "French",
+        "Español": "Spanish", "Spanish": "Spanish",
+        "Italiano": "Italian", "Italian": "Italian",
+        "Polski": "Polish", "Polish": "Polish",
+        "Português": "Portuguese", "Português (Brasil)": "Portuguese", "Portuguese": "Portuguese",
+        "日本語": "Japanese", "Japanese": "Japanese",
+        "한국어": "Korean", "Korean": "Korean",
+        "中文": "Chinese", "简体中文": "Chinese", "繁體中文": "Chinese", "Chinese": "Chinese",
+        "Українська": "Ukrainian", "Ukrainian": "Ukrainian",
+        "Türkçe": "Turkish", "Turkish": "Turkish",
+        "Čeština": "Czech", "Czech": "Czech",
+        "Nederlands": "Dutch", "Dutch": "Dutch",
+        "Svenska": "Swedish", "Swedish": "Swedish",
+        "Tiếng Việt": "Vietnamese", "Vietnamese": "Vietnamese",
+        "ไทย": "Thai", "Thai": "Thai",
+        "Bahasa Indonesia": "Indonesian", "Indonesia": "Indonesian", "Indonesian": "Indonesian",
+    }.items()
+}
+_SCRIPT_SAMPLE_MESSAGES = 200
 
 ORIG_DIR_NAME = "lokingual_original"
 MANIFEST_NAME = "manifest.json"
@@ -433,6 +460,93 @@ def _resolve_source_language(install: GameInstall, settings: dict | None) -> tup
     return cfg.source_language, chosen, has_en_ref
 
 
+def _english_language_name(name: str) -> str:
+    """English name for a native/English language name, ``""`` if unknown."""
+    return _ENGLISH_LANGUAGE_NAMES.get(str(name or "").strip().casefold(), "")
+
+
+def _sample_dialogue_texts(root: str, limit: int = _SCRIPT_SAMPLE_MESSAGES) -> list[str]:
+    """Up to ``limit`` original message/scroll texts (401/405 lines joined) from maps and common events."""
+    texts: list[str] = []
+
+    def scan(cmd_list) -> None:
+        if not isinstance(cmd_list, list):
+            return
+        n = len(cmd_list)
+        ci = 0
+        while ci < n and len(texts) < limit:
+            cmd = cmd_list[ci]
+            code = cmd.get("code") if isinstance(cmd, dict) else None
+            if code in (101, 105):
+                line_code = 401 if code == 101 else 405
+                lines: list[str] = []
+                ci += 1
+                while ci < n and isinstance(cmd_list[ci], dict) and cmd_list[ci].get("code") == line_code:
+                    p = cmd_list[ci].get("parameters")
+                    if isinstance(p, list) and p and isinstance(p[0], str):
+                        lines.append(p[0])
+                    ci += 1
+                joined = "\n".join(lines)
+                if joined.strip():
+                    texts.append(joined)
+                continue
+            ci += 1
+
+    for fname in _map_files(root):
+        if len(texts) >= limit:
+            return texts
+        try:
+            data = _read_json(root, f"data/{fname}")
+        except (OSError, ValueError):
+            continue
+        events = data.get("events") if isinstance(data, dict) else None
+        for ev in events if isinstance(events, list) else []:
+            pages = ev.get("pages") if isinstance(ev, dict) else None
+            for page in pages if isinstance(pages, list) else []:
+                if isinstance(page, dict):
+                    scan(page.get("list"))
+    if len(texts) < limit:
+        try:
+            ce_data = _read_json(root, "data/CommonEvents.json")
+        except (OSError, ValueError):
+            ce_data = None
+        for ce in ce_data if isinstance(ce_data, list) else []:
+            if isinstance(ce, dict):
+                scan(ce.get("list"))
+    return texts[:limit]
+
+
+def _detect_script_language(texts: list[str]) -> str:
+    """Guess the language from the writing system (Latin script is never guessed)."""
+    letters = cyr = kana = hangul = han = 0
+    for raw in texts:
+        for ch in context_line(raw, limit=100000):
+            if not ch.isalpha():
+                continue
+            letters += 1
+            cp = ord(ch)
+            if 0x0400 <= cp <= 0x052F:
+                cyr += 1
+            elif 0x3040 <= cp <= 0x30FF or 0x31F0 <= cp <= 0x31FF or 0xFF66 <= cp <= 0xFF9F:
+                kana += 1
+            elif 0xAC00 <= cp <= 0xD7AF or 0x1100 <= cp <= 0x11FF or 0x3130 <= cp <= 0x318F:
+                hangul += 1
+            elif 0x4E00 <= cp <= 0x9FFF or 0x3400 <= cp <= 0x4DBF or 0xF900 <= cp <= 0xFAFF:
+                han += 1
+    if not letters:
+        return ""
+    if cyr * 2 > letters:
+        return "Russian"
+    if (kana + hangul + han) * 2 > letters:
+        if kana:
+            return "Japanese"
+        if hangul:
+            return "Korean"
+        if han:
+            return "Chinese"
+    return ""
+
+
 def _load_srd_translations(root: str) -> dict[str, dict]:
     raw = _read_optional(root, "data/Translations.json")
     if not raw:
@@ -455,6 +569,18 @@ def _valid_custom_value(val) -> str:
     if isinstance(val, str) and val and not _SLASH_REGEX_RE.match(val):
         return val
     return ""
+
+
+def _choice_lookup(srd_trans: dict, choice: str, lang: str) -> str:
+    """A choice's text in SRD language ``lang``: the ``cmd`` table first, then the ``custom``
+    table, which SRD also applies when the choice window draws the text."""
+    entry = srd_trans.get("cmd", {}).get(choice)
+    if isinstance(entry, dict):
+        val = entry.get(lang)
+        if isinstance(val, str) and val:
+            return val
+    custom = srd_trans.get("custom", {}).get(lang)
+    return _valid_custom_value(custom.get(choice)) if isinstance(custom, dict) else ""
 
 
 def _norm_newlines(text: str) -> str:
@@ -550,9 +676,27 @@ class RpgMakerPlugin(GamePlugin):
 
     def __init__(self) -> None:
         self._settings: dict = {}
+        self._source_language_cache: dict[tuple[str, str], str] = {}
 
     def source_languages(self, install: GameInstall) -> list[str]:
         return source_languages(install)
+
+    def source_language(self, install: GameInstall, settings: dict | None) -> str:
+        """English name of the chosen source language (e.g. ``"Russian"``), ``""`` if unknown.
+
+        Raises ``ValueError`` for an invalid ``source_language`` setting.
+        """
+        _orig_lang, chosen_lang, _ = _resolve_source_language(install, settings)
+        cache_key = (install.path, chosen_lang)
+        cached = self._source_language_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        result = _english_language_name(chosen_lang)
+        if not result and chosen_lang == _orig_lang:
+            # Only the original texts can be sampled; an unknown SRD target language stays "".
+            result = _detect_script_language(_sample_dialogue_texts(install.path))
+        self._source_language_cache[cache_key] = result
+        return result
 
     # ------------------------------------------------------------------ detect
     def detect(self, settings: dict) -> list[GameInstall]:
@@ -706,6 +850,7 @@ class RpgMakerPlugin(GamePlugin):
         alt_lookup=None,
         extra_fields: dict | None = None,
         max_lines: int | None = None,
+        context_text: str = "",
     ) -> TextUnit | None:
         if not orig_text or not orig_text.strip():
             return None
@@ -745,6 +890,8 @@ class RpgMakerPlugin(GamePlugin):
             extra["srd"] = srd_key
         if extra_fields:
             extra.update(extra_fields)
+        if context_text:
+            extra["context"] = context_text
         if max_lines is not None:
             extra["max_lines"] = max_lines
         if has_en_ref:
@@ -779,6 +926,9 @@ class RpgMakerPlugin(GamePlugin):
         msg_table = srd_trans["msg"]
         cmd_table = srd_trans["cmd"]
         n = len(cmd_list)
+        # Plain-text context lines (in the actual source language of the units):
+        prev_msg_ctx = ""  # previous message/scroll, for the next message/scroll
+        choice_ctx = ""    # last message/scroll since the previous 102, for choices
         ci = 0
         while ci < n:
             cmd = cmd_list[ci]
@@ -791,6 +941,7 @@ class RpgMakerPlugin(GamePlugin):
                 params = []
 
             if code == 101:
+                mz_speaker = params[4] if is_mz and len(params) > 4 and isinstance(params[4], str) else ""
                 if is_mz and not srd_active and len(params) > 4 and isinstance(params[4], str):
                     u_spk = self._make_unit(
                         mod_id, "speaker", f"{key_prefix}/i{ci}/speaker", params[4], "name",
@@ -811,8 +962,10 @@ class RpgMakerPlugin(GamePlugin):
                         mod_id, "message", f"{key_prefix}/i{ci}", joined, "dialogue",
                         rel_file, orig_lang, chosen_lang, has_en_ref,
                         srd_key=joined, srd_table=msg_table, max_lines=4,
+                        context_text=prev_msg_ctx,
                     )
                     if u_msg is not None:
+                        prev_msg_ctx = choice_ctx = context_line(decode(u_msg.source), speaker=mz_speaker)
                         yield u_msg
                 ci = end_ci
                 continue
@@ -831,8 +984,10 @@ class RpgMakerPlugin(GamePlugin):
                         mod_id, "scroll", f"{key_prefix}/i{ci}", joined, "dialogue",
                         rel_file, orig_lang, chosen_lang, has_en_ref,
                         srd_key=joined, srd_table=msg_table,
+                        context_text=prev_msg_ctx,
                     )
                     if u_scr is not None:
+                        prev_msg_ctx = choice_ctx = context_line(decode(u_scr.source))
                         yield u_scr
                 ci = end_ci
                 continue
@@ -845,9 +1000,12 @@ class RpgMakerPlugin(GamePlugin):
                             mod_id, "choice", f"{key_prefix}/i{ci}/c{c_idx}", ch, "choice",
                             rel_file, orig_lang, chosen_lang, has_en_ref,
                             srd_key=ch, srd_table=cmd_table,
+                            alt_lookup=lambda lang, ch=ch: _choice_lookup(srd_trans, ch, lang),
+                            context_text=choice_ctx,
                         )
                         if u_ch is not None:
                             yield u_ch
+                choice_ctx = ""
                 ci += 1
                 continue
 
@@ -969,6 +1127,7 @@ class RpgMakerPlugin(GamePlugin):
                     continue
                 note_str = entry.get("note") if isinstance(entry.get("note"), str) else ""
                 notes = parse_notetags(note_str) if need_srd_lookup and note_str else None
+                name_ctx = ""
                 for fld in DB_FIELDS:
                     val = entry.get(fld)
                     if not isinstance(val, str):
@@ -983,8 +1142,11 @@ class RpgMakerPlugin(GamePlugin):
                         mod_id, "db", f"{fname}/{idx}/{fld}", val, ctx,
                         rel, orig_lang, chosen_lang, has_en_ref,
                         notetag_map=notes, notetag_field=fld,
+                        context_text="" if fld in ("name", "nickname") else name_ctx,
                     )
                     if u is not None:
+                        if fld == "name":
+                            name_ctx = context_line(decode(u.source))
                         yield u
 
         # 2. System.json
@@ -1172,6 +1334,7 @@ class RpgMakerPlugin(GamePlugin):
             en_entries = en_objs.get(obj_name, {})
             ctx = "choice" if obj_name == "choice" else ("term" if obj_name == "system" else "dialogue")
             max_ln = 4 if obj_name == "text" else None
+            prev_ts_ctx = ""
             for prop_key, orig_val in entries.items():
                 def lookup_ts(lang_name: str, en_map: dict = en_entries, pk: str = prop_key) -> str:
                     if lang_name == "English":
@@ -1186,8 +1349,10 @@ class RpgMakerPlugin(GamePlugin):
                     alt_lookup=lookup_ts,
                     extra_fields={"object": obj_name, "name": prop_key},
                     max_lines=max_ln,
+                    context_text=prev_ts_ctx,
                 )
                 if u is not None:
+                    prev_ts_ctx = context_line(decode(u.source))
                     yield u
 
     def _iter_quests(self, install: GameInstall, settings: dict | None, mod_id: str = "quests") -> Iterator[TextUnit]:
@@ -1246,6 +1411,7 @@ class RpgMakerPlugin(GamePlugin):
             qid = q["id"]
             en_q = en_by_id.get(qid)
             en_q_dict = en_q if isinstance(en_q, dict) else {}
+            quest_name_ctx = ""
 
             for fld, ctx in (("name", "name"), ("desc", "description")):
                 val = q.get(fld)
@@ -1260,8 +1426,11 @@ class RpgMakerPlugin(GamePlugin):
                     mod_id, "quest", f"Quests/{qid}/{fld}", _norm_newlines(val), ctx,
                     ru_rel, orig_lang, chosen_lang, has_en_ref,
                     alt_lookup=lookup_qfld,
+                    context_text=quest_name_ctx if fld == "desc" else "",
                 )
                 if u is not None:
+                    if fld == "name":
+                        quest_name_ctx = context_line(decode(u.source))
                     yield u
 
             steps = q.get("steps")
@@ -1283,6 +1452,7 @@ class RpgMakerPlugin(GamePlugin):
                         mod_id, "quest", f"Quests/{qid}/step{j}", _norm_newlines(step[0]), "dialogue",
                         ru_rel, orig_lang, chosen_lang, has_en_ref,
                         alt_lookup=lookup_qstep,
+                        context_text=quest_name_ctx,
                     )
                     if u is not None:
                         yield u

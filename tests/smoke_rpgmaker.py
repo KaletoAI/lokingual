@@ -61,6 +61,11 @@ def main(argv: list[str]) -> int:
     print(f"Root:     {inst.path}")
     print(f"Extra:    {inst.extra}")
     print(f"Source languages: {langs}")
+    try:
+        src_en = plugin.source_language(inst, settings)
+    except ValueError as exc:
+        src_en = f"<error: {exc}>"
+    print(f"Source language (English name): {src_en}")
     print()
 
     mods = plugin.list_mods(inst, settings)
@@ -104,6 +109,9 @@ def main(argv: list[str]) -> int:
             flag = "T" if u.translatable else "-"
             slang = u.extra.get("source_lang", "")
             print(f"  [{flag}] ({slang}) {u.key}: {_preview(u.source)}")
+            ctx = u.extra.get("context")
+            if ctx:
+                print(f"        context={_preview(ctx)}")
         print()
 
     return 0
