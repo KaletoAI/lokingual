@@ -333,9 +333,11 @@ class TranslationMemory:
             self.rev += 1
         return stale
 
-    def select(self, units: Iterable[TextUnit], selection: "Selection | None", model: str) -> list[str]:
+    def select(self, units: Iterable[TextUnit], selection: "Selection | None", model: str,
+               skipped: list | None = None) -> list[str]:
         """Unique source texts of ``units`` that ``selection`` sends to ``model``.
-        Units marked ``translatable=False`` are never selected."""
+        Units marked ``translatable=False`` are never selected. When ``skipped`` is given, texts
+        that would match with ``model=""`` but were refused by ``model`` before are appended."""
         selection = selection or Selection()
         src_min, src_max = selection.src_min, selection.src_max
         out, seen = [], set()
@@ -349,8 +351,12 @@ class TranslationMemory:
                 n = count_chars(u.source)
                 if (src_min is not None and n < src_min) or (src_max is not None and n > src_max):
                     continue
-            if selection.matches(self.get(u.source), model):
+            entry = self.get(u.source)
+            if selection.matches(entry, model):
                 out.append(u.source)
+            elif (skipped is not None and model and entry is not None
+                  and model in entry.get("refused_by", ()) and selection.matches(entry, "")):
+                skipped.append(u.source)
         return out
 
     def pending(self, units: Iterable[TextUnit], model: str) -> list[str]:

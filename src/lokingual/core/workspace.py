@@ -293,12 +293,13 @@ class Workspace:
     def _units(self, selection: Selection) -> list[TextUnit]:
         return [u for v in self.select(selection.packages).values() for u in v]
 
-    def strings_for(self, selection: Selection | None = None, provider: str | None = None) -> list[str]:
+    def strings_for(self, selection: Selection | None = None, provider: str | None = None,
+                    skipped: list | None = None) -> list[str]:
         """Unique source texts a run with ``selection`` and ``provider`` would send (without a
         provider, refused strings count regardless of who refused them)."""
         sel = self._selection(selection)
         model = self.provider_info(provider).model if provider is not None else ""
-        return self.memory.select(self._units(sel), sel, model)
+        return self.memory.select(self._units(sel), sel, model, skipped=skipped)
 
     def estimate(self, selection: Selection | None = None, provider: str | None = None,
                  texts: list[str] | None = None) -> tuple[int, int]:

@@ -98,6 +98,12 @@ class TranslateDialog(QDialog):
         self.header.setWordWrap(True)
         self.header.setTextFormat(Qt.TextFormat.RichText)      # every interpolated value is html-escaped
         outer.addWidget(self.header)
+        self.skipped_hint = QLabel()
+        self.skipped_hint.setWordWrap(True)
+        self.skipped_hint.setTextFormat(Qt.TextFormat.PlainText)
+        set_role(self.skipped_hint, "warning")
+        self.skipped_hint.hide()
+        outer.addWidget(self.skipped_hint)
         # the body scrolls on small screens; header and the Start/Stop/Close row stay visible
         body = FitScrollBody()
         lay = QVBoxLayout(body)
@@ -659,16 +665,31 @@ class TranslateDialog(QDialog):
         provider = self.provider() or None
         if provider is not None and self.provider_info(provider) is None:
             provider = None
+        skipped: list[str] = []
+        sel = self.selection()
         try:
-            texts = self.ws.strings_for(self.selection(), provider)     # once for estimate, plan and reuse
-            self._todo = self.ws.estimate(self.selection(), provider, texts=texts)
+            texts = self.ws.strings_for(sel, provider, skipped=skipped)     # once for estimate, plan and reuse
+            self._todo = self.ws.estimate(sel, provider, texts=texts)
         except WorkspaceError as e:
             self._todo = None
             self.header.setText(f"<b>Packages:</b> {what}<br>{html.escape(str(e))}")
+            self.skipped_hint.clear()
+            self.skipped_hint.hide()
             return
         strings, tokens = self._todo
         self.header.setText(f"<b>Packages:</b> {what}<br><b>To translate:</b> "
                             + html.escape(self._estimate_text(strings, tokens, provider)))
+        if skipped:
+            info = self.provider_info(provider)
+            who = f"{info.name} ({info.model})" if info and info.model else (provider or "")
+            self.skipped_hint.setText(
+                f"{plural(len(skipped), 'string')} skipped: {who} refused them before. "
+                "Choose another provider to translate them."
+            )
+            self.skipped_hint.show()
+        else:
+            self.skipped_hint.clear()
+            self.skipped_hint.hide()
         self._update_plan(texts)
         self._update_reuse(provider, texts)
 

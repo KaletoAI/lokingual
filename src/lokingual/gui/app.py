@@ -13,10 +13,12 @@ from .theme import apply_theme
 
 
 def main() -> int:
+    # before the QApplication exists: Qt registers the app id with the desktop portal on start-up,
+    # setting it later registers a second time ("Connection already associated with an application ID")
+    QGuiApplication.setDesktopFileName("lokingual")
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName("Lokingual")
     app.setOrganizationName("Lokingual")
-    QGuiApplication.setDesktopFileName("lokingual")
     app.setWindowIcon(app_icon())
     cfg = Config()
     apply_theme(app, cfg.get("theme", "system"))
