@@ -3,8 +3,19 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QComboBox, QStyle, QStyleOptionComboBox, QStylePainter, QWidget
+from PySide6.QtCore import QRect, Qt
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtWidgets import (
+    QComboBox,
+    QFormLayout,
+    QHBoxLayout,
+    QLayout,
+    QSizePolicy,
+    QStyle,
+    QStyleOptionComboBox,
+    QStylePainter,
+    QWidget,
+)
 
 OUTPUT_FACTOR = 1.3          # expected output tokens per input token (translations are a bit longer)
 
@@ -129,6 +140,119 @@ class ElidedCombo(QComboBox):
         p.drawControl(QStyle.ControlElement.CE_ComboBoxLabel, opt)
 
 
+def available_screen_geometry(widget: QWidget) -> QRect | None:
+    """Available geometry of ``widget``'s screen (or primary screen), or None if unavailable."""
+    screen = widget.screen() or QGuiApplication.primaryScreen()
+    if screen is None:
+        return None
+    avail = screen.availableGeometry()
+    return avail if avail.isValid() and avail.width() > 0 and avail.height() > 0 else None
+
+
+def _invalidate_layouts(lay: QLayout | None) -> None:
+    if lay is None:
+        return
+    lay.invalidate()
+    for i in range(lay.count()):
+        item = lay.itemAt(i)
+        if item is None:
+            continue
+        sub = item.layout()
+        if sub is not None:
+            _invalidate_layouts(sub)
+        else:
+            w = item.widget()
+            if w is not None and w.layout() is not None:
+                _invalidate_layouts(w.layout())
+
+
+_SHRINK_POLICIES = (
+    QSizePolicy.Policy.Maximum,
+    QSizePolicy.Policy.Preferred,
+    QSizePolicy.Policy.Expanding,
+    QSizePolicy.Policy.Ignored,
+)
+
+
+def _widget_v_bounds(w: QWidget) -> tuple[int, int]:
+    max_h = w.maximumHeight()
+    min_bound = w.minimumHeight()
+    pref = min(max_h, max(min_bound, w.sizeHint().height()))
+    if w.sizePolicy().verticalPolicy() in _SHRINK_POLICIES:
+        min_h = min(max_h, max(min_bound, w.minimumSizeHint().height()))
+    else:
+        min_h = pref
+    return pref, min(pref, min_h)
+
+
+def _item_vertical_slack(item, root: QWidget) -> int:
+    w = item.widget()
+    if w is not None:
+        if not w.isVisibleTo(root) or w.hasHeightForWidth():
+            return 0
+        if w.layout() is not None:
+            return _layout_vertical_slack(w.layout(), root)
+        pref, min_h = _widget_v_bounds(w)
+        return max(0, pref - min_h)
+    sub = item.layout()
+    return _layout_vertical_slack(sub, root) if sub is not None else 0
+
+
+def _layout_vertical_slack(lay: QLayout | None, root: QWidget) -> int:
+    if lay is None:
+        return 0
+    if isinstance(lay, QFormLayout):
+        slack = 0
+        for r in range(lay.rowCount()):
+            span = lay.itemAt(r, QFormLayout.ItemRole.SpanningRole)
+            if span is not None:
+                slack += _item_vertical_slack(span, root)
+                continue
+            field = lay.itemAt(r, QFormLayout.ItemRole.FieldRole)
+            if field is None:
+                continue
+            fw = field.widget()
+            if fw is not None:
+                if not fw.isVisibleTo(root) or fw.hasHeightForWidth():
+                    continue
+                if fw.layout() is not None:
+                    slack += _layout_vertical_slack(fw.layout(), root)
+                    continue
+                f_pref, f_min = _widget_v_bounds(fw)
+                lbl = lay.itemAt(r, QFormLayout.ItemRole.LabelRole)
+                lw = lbl.widget() if lbl is not None else None
+                l_h = lw.sizeHint().height() if (lw is not None and lw.isVisibleTo(root)) else 0
+                slack += max(0, max(l_h, f_pref) - max(l_h, f_min))
+            elif field.layout() is not None:
+                slack += _layout_vertical_slack(field.layout(), root)
+        return slack
+    if isinstance(lay, QHBoxLayout):
+        prefs: list[int] = []
+        mins: list[int] = []
+        for i in range(lay.count()):
+            item = lay.itemAt(i)
+            if item is None:
+                continue
+            w = item.widget()
+            if w is not None:
+                if not w.isVisibleTo(root):
+                    continue
+                if w.hasHeightForWidth() or w.layout() is not None:
+                    return 0
+                pref, min_h = _widget_v_bounds(w)
+                prefs.append(pref)
+                mins.append(min_h)
+            elif item.layout() is not None:
+                return 0
+        return max(0, max(prefs) - max(mins)) if prefs else 0
+    slack = 0
+    for i in range(lay.count()):
+        item = lay.itemAt(i)
+        if item is not None:
+            slack += _item_vertical_slack(item, root)
+    return slack
+
+
 class FitScrollBody(QWidget):
     """Body widget of a resizable QScrollArea. The area asks ``heightForWidth`` – the PREFERRED
     height of every child (an editor's 5 lines, a log's 190 px) – and shows a scrollbar whenever
@@ -136,9 +260,22 @@ class FitScrollBody(QWidget):
     (wrapped labels included), so the scrollbar only appears when the content does not fit and
     stretchable children shrink first."""
 
+    def preferred_height(self, width: int) -> int:
+        """Height at ``width`` with every child at its preferred height (e.g. CompactEdit line count)."""
+        if not self.isVisible():
+            _invalidate_layouts(self.layout())
+        h = super().heightForWidth(width)
+        return h if h >= 0 else self.sizeHint().height()
+
     def heightForWidth(self, width: int) -> int:          # noqa: N802 (Qt name)
-        preferred = super().heightForWidth(width)
-        if preferred < 0:
-            return preferred
-        slack = max(0, self.sizeHint().height() - self.minimumSizeHint().height())
-        return max(self.minimumSizeHint().height(), preferred - slack)
+        if getattr(self, "_in_hfw", False):
+            return super().heightForWidth(width)
+        self._in_hfw = True
+        try:
+            preferred = super().heightForWidth(width)
+            if preferred < 0:
+                return preferred
+            slack = _layout_vertical_slack(self.layout(), self)
+            return max(self.minimumSizeHint().height(), preferred - slack)
+        finally:
+            self._in_hfw = False

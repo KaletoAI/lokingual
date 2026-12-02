@@ -22,7 +22,15 @@ from ..plugins import load_plugins
 from . import model_picker
 from .icons import icon
 from .theme import SPACE_SM, SPACE_XS
-from .util import OUTPUT_FACTOR, ElidedCombo, approx_cost, clean_price, estimate_cost, format_cost
+from .util import (
+    OUTPUT_FACTOR,
+    ElidedCombo,
+    approx_cost,
+    available_screen_geometry,
+    clean_price,
+    estimate_cost,
+    format_cost,
+)
 from .widgets import ElidedLabel, EmptyState, WaitDialog
 from .workers import Job
 
@@ -238,7 +246,7 @@ class MainWindow(QMainWindow):
         self.status_label = ElidedLabel()
         self.status_label.setContentsMargins(6, 0, 0, 0)         # not glued to the window edge
         self.statusBar().addWidget(self.status_label, 1)
-        self.resize(1000, 650)
+        self._apply_default_geometry()
 
     def _build_nav_rail(self) -> QFrame:
         rail = QFrame(self)
@@ -994,6 +1002,9 @@ class MainWindow(QMainWindow):
     def _show_review_page(self) -> None:
         self.central_stack.setCurrentWidget(self.review_page)
         self._sync_nav_buttons()
+        review = self._review
+        if review is not None and shiboken6.isValid(review) and hasattr(review, "fit_editor_pane"):
+            review.fit_editor_pane()
 
     def show_packages(self) -> bool:
         """Switch to the Packages page (asks about unsaved review edits first)."""
@@ -1180,11 +1191,67 @@ class MainWindow(QMainWindow):
         self._open_workspace(self.current_game())
 
     # ------------------------------------------------------------------ state
+    def _apply_default_geometry(self) -> None:
+        avail = available_screen_geometry(self)
+        if avail is None:
+            self.resize(1100, 760)
+            return
+        w = max(1100, min(1600, round(avail.width() * 0.8)))
+        h = max(760, min(1000, round(avail.height() * 0.8)))
+        x = max(avail.left(), avail.left() + (avail.width() - w) // 2)
+        y = max(avail.top(), avail.top() + (avail.height() - h) // 2)
+        self.setGeometry(x, y, w, h)
+
+    def _clamp_restored_geometry(self) -> None:
+        if (
+            bool(self.windowState() & (Qt.WindowState.WindowMaximized | Qt.WindowState.WindowFullScreen))
+            or self.isMaximized()
+            or self.isFullScreen()
+        ):
+            return
+        avail = available_screen_geometry(self)
+        if avail is None:
+            return
+        geo = self.geometry()
+        too_wide = geo.width() > avail.width()
+        too_tall = geo.height() > avail.height()
+        w = min(geo.width(), avail.width())
+        h = min(geo.height(), avail.height())
+        off_screen = not avail.intersects(geo)
+        out_of_bounds = (
+            geo.left() < avail.left()
+            or geo.top() < avail.top()
+            or geo.left() + w > avail.left() + avail.width()
+            or geo.top() + h > avail.top() + avail.height()
+        )
+        if not (too_wide or too_tall or off_screen or out_of_bounds):
+            return
+        if off_screen:
+            x = avail.left() + (avail.width() - w) // 2
+            y = avail.top() + (avail.height() - h) // 2
+        else:
+            x = (
+                avail.left() + (avail.width() - w) // 2
+                if too_wide
+                else max(avail.left(), min(geo.x(), avail.left() + avail.width() - w))
+            )
+            y = (
+                avail.top() + (avail.height() - h) // 2
+                if too_tall
+                else max(avail.top(), min(geo.y(), avail.top() + avail.height() - h))
+            )
+        self.setGeometry(x, y, w, h)
+
     def _restore_state(self) -> None:
         s = qsettings()
         geometry = s.value("geometry")
         if isinstance(geometry, QByteArray) and not geometry.isEmpty():
-            self.restoreGeometry(geometry)
+            if self.restoreGeometry(geometry):
+                self._clamp_restored_geometry()
+            else:
+                self._apply_default_geometry()
+        else:
+            self._apply_default_geometry()
         state = s.value("window_state")
         if isinstance(state, QByteArray) and not state.isEmpty():
             self.restoreState(state)

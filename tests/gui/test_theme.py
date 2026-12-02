@@ -167,6 +167,8 @@ def test_dynamic_table_colours_follow_theme_switch(qtbot, qapp, workspace, expor
 
 
 def test_review_last_output_displays_untrusted_html_literally(qtbot, workspace, monkeypatch):
+    from lokingual.gui.widgets import CompactEdit
+
     monkeypatch.setattr(ReviewWindow, "_ask_unsaved", lambda self: "discard")
     payload = '<b>x</b><img src="/etc/passwd">'
     workspace.memory.set("happy alpha", payload, "failed", "bad-model", "fake")
@@ -179,11 +181,11 @@ def test_review_last_output_displays_untrusted_html_literally(qtbot, workspace, 
             w.select_source_row(i)
             break
 
-    assert w.last_output_label.textFormat() == Qt.TextFormat.PlainText
-    assert w.last_output_label.text() == payload
-    assert not w.last_output_label.isHidden()
-    w.last_output_label.setWordWrap(False)
-    assert w.last_output_label.sizeHint().width() >= w.last_output_label.fontMetrics().horizontalAdvance(payload)
+    assert isinstance(w.last_output_edit, CompactEdit)
+    assert w.last_output_edit.isReadOnly()
+    assert w.last_output_edit.toPlainText() == payload
+    assert w.last_output_edit.document().characterCount() - 1 == len(payload)
+    assert not w.last_output_edit.isHidden()
 
 
 def test_export_link_label_richtext_and_plain_labels(qtbot, export_ws):  # noqa: F811

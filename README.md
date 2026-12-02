@@ -27,6 +27,8 @@ keeps a translation memory.
 uv venv && uv pip install -e ".[dev]"
 ```
 
+On Linux, starting the GUI with `./run.sh` also installs a launcher entry and icon (`${XDG_DATA_HOME:-~/.local/share}/applications/lokingual.desktop` and `${XDG_DATA_HOME:-~/.local/share}/icons/hicolor/scalable/apps/lokingual.svg`). Delete those two files to remove them.
+
 ## Quick start
 
 ```bash

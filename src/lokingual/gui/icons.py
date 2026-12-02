@@ -1,8 +1,10 @@
 """Offline, theme-aware 24×24 stroke SVG icons rendered on demand via QIconEngine."""
 from __future__ import annotations
 
+import os
+
 from PySide6.QtCore import QByteArray, QRect, QRectF, QSize, Qt
-from PySide6.QtGui import QIcon, QIconEngine, QImage, QPainter, QPixmap
+from PySide6.QtGui import QGuiApplication, QIcon, QIconEngine, QImage, QPainter, QPixmap
 
 from .theme import current_tokens
 
@@ -187,3 +189,32 @@ def icon(name: str, role: str | None = None) -> QIcon:
     if _svg_renderer_cls() is None:
         return QIcon()
     return QIcon(_SvgIconEngine(name, _SVGS[name], role))
+
+
+APP_ICON_SIZES: tuple[int, ...] = (16, 24, 32, 48, 64, 128, 256)
+_APP_ICON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "resources", "lokingual.svg")
+
+
+def app_icon() -> QIcon:
+    """Render ``resources/lokingual.svg`` into a multi-size QIcon (empty QIcon if QtSvg is unavailable)."""
+    renderer_cls = _svg_renderer_cls()
+    if renderer_cls is None or QGuiApplication.instance() is None:
+        return QIcon()
+    try:
+        with open(_APP_ICON_PATH, "rb") as f:
+            svg_bytes = QByteArray(f.read())
+    except OSError:
+        return QIcon()
+    renderer = renderer_cls(svg_bytes)
+    if not renderer.isValid():
+        return QIcon()
+    out = QIcon()
+    for px in APP_ICON_SIZES:
+        image = QImage(px, px, QImage.Format.Format_ARGB32_Premultiplied)
+        image.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(image)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        renderer.render(painter, QRectF(0, 0, px, px))
+        painter.end()
+        out.addPixmap(QPixmap.fromImage(image))
+    return out

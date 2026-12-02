@@ -7,11 +7,13 @@ import re
 from typing import Any
 
 from PySide6.QtCore import (QAbstractTableModel, QEvent, QItemSelectionModel, QModelIndex, QObject,
-                            QPersistentModelIndex, QSortFilterProxyModel, Qt, QTimer, Signal)
-from PySide6.QtGui import QAction, QBrush, QHelpEvent, QKeyEvent, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFormLayout, QHBoxLayout, QHeaderView,
-                               QFrame, QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea,
-                               QSplitter, QTableView, QToolTip, QVBoxLayout, QWidget)
+                            QPersistentModelIndex, QSize, QSortFilterProxyModel, Qt, QTimer, Signal)
+from PySide6.QtGui import (QAction, QBrush, QHelpEvent, QKeyEvent, QKeySequence, QShortcut, QTextLayout,
+                           QTextOption)
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFormLayout, QFrame, QHBoxLayout,
+                               QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
+                               QPushButton, QScrollArea, QSizePolicy, QSplitter, QTableView, QToolTip,
+                               QVBoxLayout, QWidget)
 
 from ..core.config import short_model
 from ..core.masking import placeholders, placeholders_ok
@@ -20,7 +22,7 @@ from ..core.units import text_hash
 from ..core.workspace import Workspace, WorkspaceError
 from .icons import icon
 from .theme import set_role, status_colors
-from .util import NO_MODEL, FitScrollBody, model_label
+from .util import NO_MODEL, FitScrollBody, available_screen_geometry, model_label
 from .widgets import CompactEdit
 from .workers import Job
 
@@ -277,6 +279,141 @@ class ReviewFilter(QSortFilterProxyModel):
         return not self._text or self._text in model.haystack(source_row)
 
 
+class _ClampedLabel(QLabel):
+    """Plain-text info label capped at ``max_lines`` wrapped lines (elided with '…'), re-elided on resize,
+    with the full text in the tooltip."""
+
+    def __init__(self, parent: QWidget | None = None, max_lines: int = 3):
+        super().__init__(parent)
+        self._max_lines = max_lines
+        self._full_text = ""
+        self.setWordWrap(True)
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(40)
+
+    def setText(self, text: str) -> None:                          # noqa: N802 (Qt name)
+        self._full_text = str(text)
+        self.setToolTip("" if (not self._full_text or self._full_text == "–") else self._full_text)
+        self._relayout()
+
+    def full_text(self) -> str:
+        return self._full_text
+
+    def hasHeightForWidth(self) -> bool:                           # noqa: N802 (Qt name)
+        return True
+
+    def _effective_width(self, width: int | None = None) -> int:
+        if width is not None:
+            raw = width
+        elif self.isVisible() or self.width() > 100:
+            raw = self.contentsRect().width()
+        else:
+            win = self.window()
+            raw = max(200, (win.width() if win is not None else 800) - 160)
+        return max(1, raw - 2 * self.margin() - 2)
+
+    def _wrap_and_elide(self, width: int) -> tuple[str, int]:
+        text = self._full_text
+        if not text or text == "–":
+            return text, 1
+        fm = self.fontMetrics()
+        opt = QTextOption()
+        opt.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        paragraphs = text.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n").split("\n")
+        lines: list[str] = []
+        truncated = False
+        for p_idx, para in enumerate(paragraphs):
+            has_more_paras = p_idx + 1 < len(paragraphs)
+            if not para:
+                if len(lines) + 1 == self._max_lines and has_more_paras:
+                    rest = " ".join(p.strip() for p in paragraphs[p_idx + 1:] if p.strip())
+                    elided = fm.elidedText(rest + "…", Qt.TextElideMode.ElideRight, width) if rest else "…"
+                    lines.append(elided)
+                    truncated = True
+                    break
+                lines.append("")
+                if len(lines) == self._max_lines:
+                    break
+                continue
+            lay = QTextLayout(para, self.font())
+            lay.setTextOption(opt)
+            lay.beginLayout()
+            while True:
+                line = lay.createLine()
+                if not line.isValid():
+                    break
+                line.setLineWidth(width)
+                start = line.textStart()
+                length = line.textLength()
+                if len(lines) + 1 == self._max_lines:
+                    rem_in_para = para[start + length:].strip()
+                    if rem_in_para:
+                        elided = fm.elidedText(para[start:].rstrip(), Qt.TextElideMode.ElideRight, width)
+                        if not elided.endswith("…"):
+                            elided = fm.elidedText(
+                                para[start:start + length].rstrip() + "…",
+                                Qt.TextElideMode.ElideRight,
+                                width,
+                            )
+                        lines.append(elided)
+                        truncated = True
+                    elif has_more_paras:
+                        base = para[start:start + length].rstrip()
+                        lines.append(fm.elidedText(base + "…", Qt.TextElideMode.ElideRight, width))
+                        truncated = True
+                    else:
+                        lines.append(para[start:start + length].rstrip())
+                    break
+                lines.append(para[start:start + length].rstrip())
+            lay.endLayout()
+            if len(lines) >= self._max_lines:
+                break
+        n_lines = max(1, min(self._max_lines, len(lines)))
+        if not truncated:
+            return text, n_lines
+        return "\n".join(lines[:self._max_lines]), n_lines
+
+    def _line_height(self, n_lines: int) -> int:
+        fm = self.fontMetrics()
+        margins = (
+            self.contentsMargins().top()
+            + self.contentsMargins().bottom()
+            + 2 * self.frameWidth()
+            + 2 * self.margin()
+        )
+        return max(1, n_lines) * fm.lineSpacing() + margins
+
+    def heightForWidth(self, width: int) -> int:                   # noqa: N802 (Qt name)
+        _, n_lines = self._wrap_and_elide(self._effective_width(width))
+        return self._line_height(n_lines)
+
+    def sizeHint(self) -> QSize:                                   # noqa: N802 (Qt name)
+        w = max(200, self._effective_width())
+        return QSize(w, self.heightForWidth(w))
+
+    def minimumSizeHint(self) -> QSize:                            # noqa: N802 (Qt name)
+        return QSize(40, self._line_height(1))
+
+    def resizeEvent(self, event) -> None:                          # noqa: N802 (Qt name)
+        super().resizeEvent(event)
+        self._relayout()
+
+    def showEvent(self, event) -> None:                            # noqa: N802 (Qt name)
+        super().showEvent(event)
+        self._relayout()
+
+    def _relayout(self) -> None:
+        shown, _ = self._wrap_and_elide(self._effective_width())
+        if super().text() != shown:
+            QLabel.setText(self, shown)
+
+
+EDITOR_HEIGHT_KEY = "review/editor_height"
+MIN_TABLE_ROWS = 6
+
+
 class ReviewWindow(QWidget):
     """Top-level window to review, edit, approve or reset translations."""
 
@@ -318,6 +455,10 @@ class ReviewWindow(QWidget):
         self._next_hint = 0                        # fallback proxy row for "Next" when nothing is selected
         self._syncing = False                      # True while the window moves the selection itself
         self._closing = False
+        self._constructing = True
+        self._saved_editor_height = self._read_saved_editor_height()
+        self._min_editor_height = self._saved_editor_height
+        self._shown_once = False
         self._rule_cache: dict[str, dict] = {}     # source -> Workspace.rule_values (for the shown row)
         self._build_ui()
         self._fill_packages()
@@ -328,6 +469,9 @@ class ReviewWindow(QWidget):
             self.status_combo.setCurrentIndex(self.status_combo.findData(ATTENTION))
         if self.proxy.rowCount():
             self.select_proxy_row(0)
+        self._constructing = False
+        if not self.embedded:
+            self.fit_editor_pane()
 
     def attention_count(self) -> int:
         """Rows that are failed or refused."""
@@ -337,7 +481,8 @@ class ReviewWindow(QWidget):
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.addLayout(self._build_filters())
+        self._filters_layout = self._build_filters()
+        layout.addLayout(self._filters_layout)
         splitter = QSplitter(Qt.Orientation.Vertical, self)
         splitter.addWidget(self._build_table())
         # the editor scrolls when the window is small, so the table keeps a usable number of rows
@@ -345,7 +490,8 @@ class ReviewWindow(QWidget):
         editor_scroll.setWidgetResizable(True)
         editor_scroll.setFrameShape(QFrame.Shape.NoFrame)
         editor_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        editor_scroll.setWidget(self._build_editor())      # sized by need, not by the editors' preferred size
+        self.editor_body = self._build_editor()
+        editor_scroll.setWidget(self.editor_body)          # sized by need, not by the editors' preferred size
         editor_scroll.setMinimumHeight(120)
         self.editor_scroll = editor_scroll
         splitter.addWidget(editor_scroll)
@@ -353,9 +499,11 @@ class ReviewWindow(QWidget):
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
         splitter.setSizes([500, 500])               # table : editor = 1 : 1 at any window size
+        splitter.splitterMoved.connect(self._on_splitter_moved)
         self.splitter = splitter
         layout.addWidget(splitter, 1)
-        layout.addLayout(self._build_buttons(self))     # outside the scrolling editor: always visible
+        self._buttons_layout = self._build_buttons(self)
+        layout.addLayout(self._buttons_layout)          # outside the scrolling editor: always visible
         self._build_shortcuts()
 
     def _build_shortcuts(self) -> None:
@@ -469,7 +617,7 @@ class ReviewWindow(QWidget):
         self.table.selectionModel().currentRowChanged.connect(self._on_current_changed)
         return self.table
 
-    def _build_editor(self) -> QWidget:
+    def _build_editor(self) -> FitScrollBody:
         box = FitScrollBody(self)
         layout = QVBoxLayout(box)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -484,9 +632,10 @@ class ReviewWindow(QWidget):
         self.refused_label = self._info_label(box)
         self.model_info_label = self._info_label(box)
         self.attempt_label = self._info_label(box)
-        self.previous_label = self._info_label(box)
-        self.suggestion_label = self._info_label(box)
-        self.last_output_label = self._info_label(box)
+        self.previous_label = _ClampedLabel(box, max_lines=3)
+        self.suggestion_label = _ClampedLabel(box, max_lines=3)
+        self.last_output_edit = CompactEdit(3, box)
+        self.last_output_edit.setReadOnly(True)
         self.rule_words_label = self._info_label(box)
         self.rule_words_label.setToolTip("Values of the [keywords] the source uses (grammar rules) and their "
                                          "translations – hover a [keyword] in the text for all of them")
@@ -501,7 +650,7 @@ class ReviewWindow(QWidget):
         form.addRow("Previous:", self.previous_label)
         form.addRow("Refused by:", self.refused_label)
         form.addRow("Suggestion:", self.suggestion_label)
-        form.addRow("Last output:", self.last_output_label)
+        form.addRow("Last output:", self.last_output_edit)
         layout.addLayout(form)
         return box
 
@@ -815,6 +964,192 @@ class ReviewWindow(QWidget):
             finally:
                 self._closing = False
 
+    @staticmethod
+    def _read_saved_editor_height() -> int:
+        from . import main_window as _mw
+        raw = _mw.qsettings().value(EDITOR_HEIGHT_KEY)
+        if raw is None or isinstance(raw, bool):
+            return 0
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            return 0
+        return val if val > 0 else 0
+
+    def _on_splitter_moved(self, _pos: int, _index: int) -> None:
+        sizes = self.splitter.sizes()
+        if len(sizes) >= 2 and sizes[1] > 0:
+            self._saved_editor_height = sizes[1]
+            self._min_editor_height = sizes[1]
+            from . import main_window as _mw
+            s = _mw.qsettings()
+            s.setValue(EDITOR_HEIGHT_KEY, int(sizes[1]))
+            s.sync()
+
+    def _can_fit_pane(self) -> bool:
+        if self._constructing:
+            return False
+        if not self.embedded or self.isVisible():
+            return True
+        win = self.window()
+        if isinstance(win, QMainWindow) and hasattr(win, "central_stack") and hasattr(win, "review_page"):
+            return win.central_stack.currentWidget() is win.review_page
+        return False
+
+    def _activate_layouts(self) -> None:
+        win = self.window()
+        if win is not None and win.isVisible():
+            QApplication.sendEvent(win, QEvent(QEvent.Type.LayoutRequest))
+        central = win.centralWidget() if isinstance(win, QMainWindow) else None
+        for w in (win, central, getattr(win, "central_stack", None), self.parentWidget(), self):
+            if w is not None and w.layout() is not None:
+                w.layout().activate()
+
+    def _effective_editor_width(self) -> int:
+        if self.isVisible() and self.editor_scroll.width() > 100:
+            scroll_w = self.editor_scroll.width()
+        elif self.splitter.isVisible() and self.splitter.width() > 100:
+            scroll_w = self.splitter.width()
+        else:
+            win = self.window()
+            if self.embedded and isinstance(win, QMainWindow):
+                rail_w = win.nav_rail.width() if hasattr(win, "nav_rail") else 150
+                rev_w = max(200, win.width() - rail_w)
+            else:
+                rev_w = max(200, self.width())
+            lay = self.layout()
+            m = lay.contentsMargins() if lay is not None else self.contentsMargins()
+            scroll_w = max(100, rev_w - m.left() - m.right())
+        return max(100, scroll_w - 2 * self.editor_scroll.frameWidth())
+
+    def needed_editor_height(self, width: int | None = None) -> int:
+        """Height the editor pane needs at ``width`` so source (4), translation (5), last output (3)
+        and all visible info rows fit without scrolling."""
+        body_w = self._effective_editor_width() if width is None else max(100, width)
+        return max(
+            self.editor_scroll.minimumHeight(),
+            self.editor_body.preferred_height(body_w) + 2 * self.editor_scroll.frameWidth(),
+        )
+
+    def _min_table_height(self) -> int:
+        hdr = self.table.horizontalHeader()
+        header_h = max(hdr.height(), hdr.sizeHint().height())
+        rh = self.table.rowHeight(0) if self.proxy.rowCount() > 0 else 0
+        if rh <= 0:
+            rh = self.table.verticalHeader().defaultSectionSize()
+        frame = 2 * self.table.frameWidth()
+        hbar = self.table.horizontalScrollBar()
+        total_cols_w = sum(self.table.columnWidth(c) for c in range(self.model.columnCount()))
+        avail_table_w = max(self.table.width(), self._effective_editor_width()) - frame
+        need_hbar = hbar.isVisible() if self.table.isVisible() else total_cols_w > avail_table_w
+        hbar_h = hbar.sizeHint().height() if need_hbar else 0
+        return header_h + MIN_TABLE_ROWS * rh + frame + hbar_h
+
+    def _splitter_height_and_chrome(self, target_win: QWidget) -> tuple[int, int]:
+        if self.isVisible() and self.splitter.height() > 0:
+            split_h = self.splitter.height()
+            return split_h, max(0, target_win.height() - split_h)
+        lay = self.layout()
+        m = lay.contentsMargins() if lay is not None else self.contentsMargins()
+        sp = max(0, lay.spacing()) if lay is not None and lay.spacing() >= 0 else 6
+        rev_chrome = (
+            m.top()
+            + m.bottom()
+            + self._filters_layout.sizeHint().height()
+            + self._buttons_layout.sizeHint().height()
+            + 2 * sp
+        )
+        win_chrome = 0
+        if self.embedded and isinstance(target_win, QMainWindow):
+            mb = target_win.menuBar().sizeHint().height() if not target_win.menuBar().isHidden() else 0
+            tb = (
+                target_win.toolbar.sizeHint().height()
+                if hasattr(target_win, "toolbar") and not target_win.toolbar.isHidden()
+                else 0
+            )
+            sb = target_win.statusBar().sizeHint().height() if not target_win.statusBar().isHidden() else 0
+            win_chrome = mb + tb + sb
+        chrome_h = win_chrome + rev_chrome
+        return max(0, target_win.height() - chrome_h), chrome_h
+
+    def fit_editor_pane(self) -> None:
+        """Size the splitter (and window if needed and allowed) so the current row's details fit."""
+        if getattr(self, "_in_fit_pane", False) or not self._can_fit_pane():
+            return
+        self._in_fit_pane = True
+        try:
+            self._do_fit_editor_pane()
+        finally:
+            self._in_fit_pane = False
+
+    def _do_fit_editor_pane(self) -> None:
+        self._activate_layouts()
+        target_win = self.window()
+        can_resize_win = (
+            (not self.embedded and self.isWindow())
+            or (self.embedded and isinstance(target_win, QMainWindow))
+        )
+        needed_h = self.needed_editor_height()
+        min_table_h = self._min_table_height()
+        handle_h = max(0, self.splitter.handleWidth())
+
+        if self._shown_once and self.isVisible():
+            cur_sizes = self.splitter.sizes()
+            cur_editor_h = cur_sizes[1] if len(cur_sizes) >= 2 else 0
+        else:
+            cur_editor_h = 0
+
+        desired_editor_h = max(cur_editor_h, self._min_editor_height, needed_h)
+        split_h, chrome_h = self._splitter_height_and_chrome(target_win)
+        needed_split_h = min_table_h + handle_h + desired_editor_h
+
+        is_max_or_full = (
+            bool(target_win.windowState() & (Qt.WindowState.WindowMaximized | Qt.WindowState.WindowFullScreen))
+            or target_win.isMaximized()
+            or target_win.isFullScreen()
+        )
+        if can_resize_win and not is_max_or_full and needed_split_h > split_h:
+            wanted_win_h = chrome_h + needed_split_h
+            avail = available_screen_geometry(target_win)
+            new_win_h = min(wanted_win_h, avail.height()) if avail is not None else wanted_win_h
+            if new_win_h > target_win.height():
+                geo = target_win.geometry()
+                y = geo.y()
+                if avail is not None:
+                    if y + new_win_h > avail.top() + avail.height():
+                        y = max(avail.top(), avail.top() + avail.height() - new_win_h)
+                    elif y < avail.top():
+                        y = avail.top()
+                target_win.setGeometry(geo.x(), y, geo.width(), new_win_h)
+                self._activate_layouts()
+                split_h, chrome_h = self._splitter_height_and_chrome(target_win)
+
+        avail_split_h = max(0, split_h - handle_h)
+        max_editor_h = max(self.editor_scroll.minimumHeight(), avail_split_h - min_table_h)
+        use_half = (
+            not self._shown_once
+            and self._saved_editor_height <= 0
+            and avail_split_h > 0
+            and (avail_split_h // 2) >= desired_editor_h
+            and avail_split_h - (avail_split_h // 2) >= min_table_h
+        )
+        chosen_h = (avail_split_h // 2) if use_half else desired_editor_h
+        editor_h = min(chosen_h, max_editor_h)
+        table_h = max(min_table_h, avail_split_h - editor_h)
+        if self.isVisible():
+            self._min_editor_height = max(self._min_editor_height, editor_h)
+            self._shown_once = True
+        else:
+            self._min_editor_height = max(self._min_editor_height, min(desired_editor_h, max_editor_h))
+        if avail_split_h > 0:
+            self.splitter.setSizes([table_h, editor_h])
+        if self.isVisible():
+            QApplication.sendEvent(self.editor_scroll, QEvent(QEvent.Type.LayoutRequest))
+
+    def showEvent(self, event) -> None:                        # noqa: N802 (Qt name)
+        super().showEvent(event)
+        self.fit_editor_pane()
+
     def closeEvent(self, event) -> None:
         if self._closing:
             event.ignore()
@@ -838,6 +1173,7 @@ class ReviewWindow(QWidget):
         for b in (self.save_btn, self.reset_btn, self.next_btn, self.translation_edit, self.retranslate_btn,
                   self.save_action, self.next_action, self.prev_action):
             b.setEnabled(r is not None)
+        self.fit_editor_pane()
 
     def _fill_similar(self, source_row: int | None) -> None:
         """Look up a very similar translated string for a row without translation or better
@@ -882,6 +1218,7 @@ class ReviewWindow(QWidget):
         if cur is not None and cur not in self._similar_checked:
             self._fill_similar(cur)
             self._show_info(self.current_row())
+            self.fit_editor_pane()
 
     def _show_info(self, r: dict | None) -> None:
         r = r or {}
@@ -892,21 +1229,23 @@ class ReviewWindow(QWidget):
         self._editor_form.setRowVisible(self.attempt_label, self.attempt_label.text() != "–")
         prev = r.get("previous") or {}
         if prev.get("dst"):
-            self.previous_label.setText(f"{prev['dst']}  ({model_label(prev.get('model') or '')}, "
-                                        f"{prev.get('status', '')})")
+            prev_text = f"{prev['dst']}  ({model_label(prev.get('model') or '')}, {prev.get('status', '')})"
         else:
-            self.previous_label.setText("–")
-        self._editor_form.setRowVisible(self.previous_label, self.previous_label.text() != "–")
+            prev_text = ""
+        self.previous_label.setText(prev_text or "–")
+        self._editor_form.setRowVisible(self.previous_label, bool(prev_text))
         if r.get("suggestion"):
-            self.suggestion_label.setText(r["suggestion"])
+            sugg_text = r["suggestion"]
         elif r.get("similar") and r.get("status") not in DONE:
-            self.suggestion_label.setText(f"{r['similar']}  (translation of the similar string: "
-                                          f"{r.get('similar_source', '')})")
+            sugg_text = f"{r['similar']}  (translation of the similar string: {r.get('similar_source', '')})"
         else:
-            self.suggestion_label.setText("–")
-        self.last_output_label.setText(r.get("last_output") or "–")
-        for label in (self.refused_label, self.suggestion_label, self.last_output_label):
-            self._editor_form.setRowVisible(label, label.text() != "–")      # empty rows take no room
+            sugg_text = ""
+        self.suggestion_label.setText(sugg_text or "–")
+        last_out = r.get("last_output") or ""
+        self.last_output_edit.setPlainText(last_out)
+        self._editor_form.setRowVisible(self.refused_label, self.refused_label.text() != "–")
+        self._editor_form.setRowVisible(self.suggestion_label, bool(sugg_text))
+        self._editor_form.setRowVisible(self.last_output_edit, bool(last_out))
         self._show_rule_words(r)
         self._update_suggestion_button(r)
 
