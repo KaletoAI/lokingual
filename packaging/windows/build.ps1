@@ -147,11 +147,16 @@ try {
         if (-not $SkipTests) {
             Write-Host 'Starte Test-Suite (pytest)...' -ForegroundColor Yellow
             $prevQpa = $env:QT_QPA_PLATFORM
+            $prevFontDir = $env:QT_QPA_FONTDIR
             try {
                 $env:QT_QPA_PLATFORM = 'offscreen'
+                # Qt's offscreen platform ships no fonts on Windows; without them the layout tests
+                # measure empty glyphs. Use the system fonts the real app gets.
+                $env:QT_QPA_FONTDIR = Join-Path $env:WINDIR 'Fonts'
                 Invoke-Native $venvPython '-m' 'pytest' '-q'
             } finally {
                 $env:QT_QPA_PLATFORM = $prevQpa
+                $env:QT_QPA_FONTDIR = $prevFontDir
             }
         }
 

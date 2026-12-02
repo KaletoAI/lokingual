@@ -112,6 +112,7 @@ def test_app_main_sets_desktop_file_name_and_icon_before_show(qapp, cfg, monkeyp
         qapp.setWindowIcon(old_icon)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="run.sh and .desktop entries are Linux-only")
 def test_run_sh_bash_syntax_and_desktop_entry_install(tmp_path):
     subprocess.run(["bash", "-n", str(REPO_ROOT / "run.sh")], check=True)
     if sys.platform != "linux":
@@ -217,7 +218,7 @@ def test_fit_scroll_body_reports_real_height_and_activates_scrollbar(qtbot):
     ref = QLabel("strict-a, strict-b", body)
     ref.setWordWrap(True)
     long_lbl = QLabel(
-        ("Very long model output that wraps across multiple lines.\n" * 8).strip(), body
+        ("Very long model output that wraps across multiple lines.\n" * 14).strip(), body
     )
     long_lbl.setWordWrap(True)
     form.addRow("Source:", src)

@@ -61,8 +61,8 @@ def test_migration_splits_models_and_copies_keys(tmp_path, keyring):
     assert "keys_to_reenter" not in cfg
     assert sorted(cfg.migrated) == ["hub · aion", "hub · claude-x"]
     # written back, with a backup of the old file
-    assert json.loads(open(path).read())["providers"] == p
-    assert json.loads(open(path + ".before-migration").read()) == OLD
+    assert json.loads(open(path, encoding="utf-8").read())["providers"] == p
+    assert json.loads(open(path + ".before-migration", encoding="utf-8").read()) == OLD
 
 
 def test_migration_is_idempotent(tmp_path, keyring):

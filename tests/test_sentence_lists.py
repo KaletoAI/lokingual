@@ -4,6 +4,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 from lokingual.core.exchange import read_exchange_file
+from lokingual.core.fsutil import long_path
 from lokingual.core.memory import TRANSLATED, TranslationMemory
 from lokingual.plugins.rimworld import RimWorldPlugin
 
@@ -112,7 +113,7 @@ def test_partial_translation_builds_complete_list_in_order(tmp_path):
     assert res.errors == [] and res.entries == 2
     di = os.path.join(res.output_path, "Languages", "German (Deutsch)", "DefInjected")
     typ = "NudityMattersMore_opinions.OpinionDef_Situational"
-    root = ET.parse(os.path.join(di, typ, f"Opinions_{typ}.xml")).getroot()
+    root = ET.parse(long_path(os.path.join(di, typ, f"Opinions_{typ}.xml"))).getroot()  # > 260 chars on Windows
     expected = list(OPINIONS)
     expected[1] = "Es ist einfach da, was soll man mehr sagen?"
     assert [li.text for li in root.find("Opinion_Test.opinionTexts")] == expected

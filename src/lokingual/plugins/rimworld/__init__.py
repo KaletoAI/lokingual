@@ -19,6 +19,7 @@ from xml.parsers import expat
 from xml.sax.saxutils import escape
 
 from ...core.config import backup_path
+from ...core.fsutil import long_path
 from ...core.memory import TranslationMemory
 from ...core.units import ModInfo, TextUnit, is_translatable
 from ..base import (AUTHOR_FOLDER, EXPORT_FORMATS, LOKINGUAL_FILE, STANDALONE_MOD, BuildResult, GameInstall,
@@ -683,8 +684,10 @@ class RimWorldPlugin(GamePlugin):
         lang_dir = final_dir + ".building"          # written here first, swapped in at the end
         if not inside(final_dir, target) or not inside(lang_dir, target):
             raise ValueError(f"Language folder escapes target mod folder: {final_dir}")
-        shutil.rmtree(lang_dir, ignore_errors=True)
-        os.makedirs(lang_dir)
+        # File operations go through long_path(): on Windows the paths below Languages/ often pass
+        # 260 characters. Checks, messages and results keep the normal paths.
+        shutil.rmtree(long_path(lang_dir), ignore_errors=True)
+        os.makedirs(long_path(lang_dir))
         render_warnings: list[str] = []
         written_ids: list[str] = []
         files, summary, total = self._render(install, units, mods, memory,
@@ -693,16 +696,17 @@ class RimWorldPlugin(GamePlugin):
             out_file = os.path.join(lang_dir, rel)
             if not inside(out_file, lang_dir):
                 raise ValueError(f"Refusing to write outside build folder: {out_file}")
-            os.makedirs(os.path.dirname(out_file), exist_ok=True)
-            with open(out_file, "w", encoding="utf-8") as f:
+            os.makedirs(long_path(os.path.dirname(out_file)), exist_ok=True)
+            with open(long_path(out_file), "w", encoding="utf-8") as f:
                 f.write(text)
         errors = []
-        for dp, _, fn in os.walk(lang_dir):
+        io_lang_dir = long_path(lang_dir)
+        for dp, _, fn in os.walk(io_lang_dir):
             for f in fn:
                 try:
                     _safe_parse(os.path.join(dp, f))
                 except ET.ParseError as e:
-                    errors.append(f"{os.path.join(dp, f).replace(lang_dir, final_dir)}: {e}")
+                    errors.append(f"{os.path.join(dp, f).replace(io_lang_dir, final_dir)}: {e}")
         if errors:                                   # keep the working translation, leave the broken build aside
             return BuildResult(target, total, summary, "",
                                errors + [f"Build kept in {lang_dir}; old version untouched."],
@@ -713,8 +717,8 @@ class RimWorldPlugin(GamePlugin):
             backup = backup_path(os.path.join(backup_dir, time.strftime("%Y%m%d-%H%M%S")))
             if not inside(backup, backup_dir):
                 raise ValueError(f"Refusing to write backup outside backup folder: {backup}")
-            shutil.move(final_dir, backup)
-        os.replace(lang_dir, final_dir)
+            shutil.move(long_path(final_dir), long_path(backup))
+        os.replace(long_path(lang_dir), long_path(final_dir))
         written = [mods[m] for m in written_ids]
         self._write_about(target, lang, folder, written, summary)
         return BuildResult(target, total, summary, backup, errors,
@@ -969,8 +973,8 @@ class RimWorldPlugin(GamePlugin):
                     path = os.path.join(lang_root, rel)
                     if not inside(path, lang_root):
                         raise ValueError(f"Refusing to write outside export folder: {path}")
-                    os.makedirs(os.path.dirname(path), exist_ok=True)
-                    with open(path, "w", encoding="utf-8") as f:
+                    os.makedirs(long_path(os.path.dirname(path)), exist_ok=True)   # may pass 260 chars
+                    with open(long_path(path), "w", encoding="utf-8") as f:
                         f.write(text)
                 credits = credits_text(mod, lang_name, entries)
                 credits_path = os.path.join(root, "CREDITS.txt")
@@ -986,21 +990,22 @@ class RimWorldPlugin(GamePlugin):
                     if not inside(target, dest_dir) or os.path.realpath(target) == os.path.realpath(dest_dir):
                         raise ValueError(f"Refusing to write outside destination folder: {target}")
                     tmp_zip = os.path.join(staging, "out.zip")
+                    io_staging = long_path(staging)
                     with zipfile.ZipFile(tmp_zip, "w", zipfile.ZIP_DEFLATED) as z:
-                        for dp, _dirs, fn in os.walk(root):
+                        for dp, _dirs, fn in os.walk(long_path(root)):
                             for name in sorted(fn):
                                 full = os.path.join(dp, name)
-                                z.write(full, os.path.relpath(full, staging))
+                                z.write(full, os.path.relpath(full, io_staging))
                     os.replace(tmp_zip, target)
                 else:
                     target = self._free_path(os.path.join(dest_dir, base), base)
                     if not inside(target, dest_dir) or os.path.realpath(target) == os.path.realpath(dest_dir):
                         raise ValueError(f"Refusing to write outside destination folder: {target}")
                     if os.path.isdir(target):
-                        shutil.rmtree(target)       # an earlier Lokingual export of this package
-                    os.replace(root, target)
+                        shutil.rmtree(long_path(target))   # an earlier Lokingual export of this package
+                    os.replace(long_path(root), long_path(target))
             finally:
-                shutil.rmtree(staging, ignore_errors=True)
+                shutil.rmtree(long_path(staging), ignore_errors=True)
             out.append(target)
             log(f"{mod.name}: {total} entries -> {target}")
         return out

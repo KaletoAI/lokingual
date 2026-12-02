@@ -650,7 +650,7 @@ def test_build_srd_overlay_custom_quests_and_full_restore(tmp_path):
     for dp, _, fns in os.walk(root):
         for fn in fns:
             full = os.path.join(dp, fn)
-            initial_files[os.path.relpath(full, root)] = open(full, "rb").read()
+            initial_files[os.path.relpath(full, root).replace(os.sep, "/")] = open(full, "rb").read()
 
     p = RpgMakerPlugin()
     inst = p.detect({"game_path": str(exe_dir)})[0]
@@ -761,7 +761,7 @@ def test_build_srd_overlay_custom_quests_and_full_restore(tmp_path):
     for dp, _, fns in os.walk(root):
         for fn in fns:
             full = os.path.join(dp, fn)
-            current_files[os.path.relpath(full, root)] = open(full, "rb").read()
+            current_files[os.path.relpath(full, root).replace(os.sep, "/")] = open(full, "rb").read()
     assert current_files == initial_files
 
 

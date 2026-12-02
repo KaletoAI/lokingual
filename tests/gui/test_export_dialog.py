@@ -118,7 +118,7 @@ def test_export_flow_writes_only_into_destination(qtbot, ws, tmp_path, monkeypat
     monkeypatch.setattr(QDesktopServices, "openUrl", lambda url: opened.append(url.toLocalFile()) or True)
     assert dlg.open_btn.isEnabled()
     dlg.open_btn.click()
-    assert opened == [str(dest)]
+    assert [os.path.normpath(p) for p in opened] == [str(dest)]
     assert ws.cfg.game("rimworld")["export_dir"] == str(dest)
 
 

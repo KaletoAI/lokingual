@@ -12,6 +12,7 @@ import itertools
 import json
 import os
 import random
+import sys
 import time
 from xml.sax.saxutils import escape
 
@@ -129,6 +130,7 @@ def make_big_game(root, units: int = 130_000, unique: int = 100_000, translated:
 # A 26k-unit workspace (built once per module); the time limits are generous (slow CI machines):
 # they catch accidental O(n²) work or a full recomputation per call, not small regressions.
 import pytest  # noqa: E402
+from _winenv import install_windows_env_mirror  # noqa: E402
 
 from lokingual.core import reuse  # noqa: E402
 from lokingual.core.memory import DONE  # noqa: E402
@@ -146,6 +148,8 @@ def _elapsed(fn, *a, **k):
 def big(tmp_path_factory):
     root = tmp_path_factory.mktemp("perf")
     with pytest.MonkeyPatch.context() as mp:
+        if sys.platform == "win32":                    # own MonkeyPatch: the autouse Windows mirror does not apply
+            install_windows_env_mirror(mp, str(root / "appdata"), str(root / "localappdata"))
         mp.setenv("XDG_CONFIG_HOME", str(root / "config"))
         mp.setenv("XDG_DATA_HOME", str(root / "data"))
         import lokingual.core.secrets as sec
