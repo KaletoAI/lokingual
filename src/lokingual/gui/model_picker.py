@@ -13,6 +13,7 @@ from PySide6.QtGui import QColor, QFontMetrics, QGuiApplication, QKeyEvent, QPai
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QCompleter, QStyle,
                                QStyledItemDelegate, QStyleOptionViewItem, QWidget)
 
+from ..core import llm as _llm
 from ..core.llm import ModelInfo, OpenAICompatible
 from .theme import current_tokens
 from .util import short_price, usd_amount
@@ -267,17 +268,26 @@ class SearchableCombo(QComboBox):
 
 
 def fetch_models(url: str, key: str, on_done: Callable[[list], None], on_failed: Callable[[str], None],
-                 on_finished: Callable[[], None] | None = None) -> Job:
+                 on_finished: Callable[[], None] | None = None,
+                 on_resolved: Callable[[str, str], None] | None = None) -> Job:
     """Load the model list (list[ModelInfo], with prices if known) of an OpenAI-compatible server in a
-    background Job.
+    background Job, resolving a bare server URL to ``<url>/v1`` first when that is where the API lives.
 
     The Job has no parent and stays referenced until its thread ends, so closing the dialog that started it
     is safe. Callbacks run on the GUI thread."""
     def run(log, should_stop):
-        return OpenAICompatible(url, key).list_model_infos(timeout=LIST_TIMEOUT)
+        resolved_url, note = _llm.resolve_api_url(url, key)
+        infos = OpenAICompatible(resolved_url, key).list_model_infos(timeout=LIST_TIMEOUT)
+        return infos, resolved_url, note
+
+    def handle_done(payload) -> None:
+        infos, resolved_url, note = payload
+        if note and on_resolved is not None:
+            on_resolved(resolved_url, note)
+        on_done(infos)
 
     job = Job(run)
-    job.done.connect(on_done)
+    job.done.connect(handle_done)
     job.failed.connect(on_failed)
     if on_finished is not None:
         job.finished.connect(on_finished)

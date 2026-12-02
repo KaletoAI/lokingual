@@ -148,6 +148,47 @@ def _validate_base_url(base_url: str, api_key: str = "") -> str:
     return url.rstrip("/")
 
 
+def _has_no_api_path(url: str) -> bool:
+    u = (url or "").strip()
+    if not u or has_url_credentials(u) or any(c.isspace() for c in u):
+        return False
+    try:
+        parts = urlsplit(u)
+        _ = parts.port
+    except ValueError:
+        return False
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+        return False
+    if parts.query or parts.fragment:
+        return False
+    return parts.path in ("", "/")
+
+
+def api_url_candidates(url: str) -> list[str]:
+    """``url`` itself, plus ``url.rstrip("/") + "/v1"`` when its path is empty or "/"."""
+    u = (url or "").strip()
+    if _has_no_api_path(u):
+        return [u, u.rstrip("/") + "/v1"]
+    return [u]
+
+
+def resolve_api_url(url: str, api_key: str = "", timeout: float = 10) -> tuple[str, str | None]:
+    """If ``url`` has no path and ``GET <url>/v1/models`` returns a JSON object with a ``data`` list,
+    return ``(<url>/v1, note)``; otherwise ``(url, None)``. Never raises for network errors."""
+    candidates = api_url_candidates(url)
+    if len(candidates) < 2:
+        return url, None
+    v1_url = candidates[1]
+    try:
+        data = OpenAICompatible(v1_url, api_key)._request("/models", None, timeout=timeout)
+    except (ProviderError, OSError, ValueError, http.client.HTTPException):
+        return url, None
+    if isinstance(data, dict) and isinstance(data.get("data"), list):
+        shown = _redact(v1_url, api_key)
+        return v1_url, f"Added /v1 to the URL: the server's API is at {shown}."
+    return url, None
+
+
 def _same_host(old: SplitResult, new: SplitResult) -> bool:
     if (old.hostname or "").lower() != (new.hostname or "").lower():
         return False
@@ -281,6 +322,12 @@ class OpenAICompatible:
             if e.code in (401, 403):
                 raise AuthError(_redact(f"access denied ({e.code}): {msg}", self.api_key)) from None
             if e.code in (400, 404, 422):
+                if e.code == 404 and path == "/chat/completions" and urlsplit(self.base_url).path in ("", "/"):
+                    raise BadRequest(_redact(
+                        f"request rejected (404) – the URL probably needs /v1 at the end "
+                        f"(e.g. http://host:port/v1); check model/URL: {msg}",
+                        self.api_key,
+                    )) from None
                 raise BadRequest(_redact(f"request rejected ({e.code}) – check model/URL: {msg}", self.api_key)) from None
             raise ProviderError(_redact(f"HTTP {e.code}: {msg}", self.api_key)) from None
         except ProviderError as e:

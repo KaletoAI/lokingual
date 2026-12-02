@@ -10,6 +10,7 @@ import sqlite3
 import sys
 import time
 
+from .core import llm as _llm
 from .core import reasoning, secrets
 from .core.config import Config, clean_context, data_dir
 from .core.errors import LokingualError
@@ -195,11 +196,15 @@ def cmd_provider(cfg, a):
     if a.action == "add":
         if a.name in cfg.provider_names():
             raise WorkspaceError(f"Provider '{a.name}' already exists.")
+        price = _price(a)
+        url, note = _llm.resolve_api_url(a.url, secrets.get_key(a.name))
         try:
-            cfg.set_provider(a.name, a.url, a.model or "", _price(a), a.context)
+            cfg.set_provider(a.name, url, a.model or "", price, a.context)
         except ValueError as e:
             raise WorkspaceError(str(e)) from None
         cfg.save()
+        if note:
+            print(note)
         if not a.model:
             print("Note: no model set (--model). Translation needs one.")
         print(f"Provider '{a.name}' saved. Now: lokingual key set {a.name}")
@@ -239,8 +244,18 @@ def cmd_provider(cfg, a):
             print("Nothing sent.")
             return
         lang = LANG_NAMES.get(cfg["target_language"], cfg["target_language"])
+        key = secrets.get_key(a.name)
+        url, note = _llm.resolve_api_url(p["url"], key)
+        if note:
+            cfg["providers"][a.name]["url"] = url
+            cfg.save()
+            print(note)
+            print(f"Updated provider '{a.name}' URL to {url}.")
+        elif len(_llm.api_url_candidates(url)) > 1:
+            print(f"Note: URL {url} has no API path (such as /v1); "
+                  f"if requests fail with 404, try {_llm.api_url_candidates(url)[1]}.")
         try:
-            client = OpenAICompatible(p["url"], secrets.get_key(a.name))
+            client = OpenAICompatible(url, key)
             res = reasoning.probe(client, p["model"], language=lang, include_effort=not a.no_effort, log=print)
         except AuthError as e:
             extra = f"\nKeyring error: {secrets.last_error}" if secrets.last_error else ""

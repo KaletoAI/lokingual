@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QScrollArea, QSizePolicy, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
+from ..core import llm as _llm
 from ..core import reasoning
 from ..core import secrets as keystore
 from ..core.config import Config, clean_context, clean_price, duplicate_name, is_legacy_provider, \
@@ -275,6 +276,7 @@ class ProvidersTab(QWidget):
         self._migrated_copies: set[str] = set(pending_key_copies or ())
         self._fetch_job = None
         self._fetch_url = ""
+        self._fetch_note: str | None = None
         self._probe_job: Job | None = None
         self._closed = False
         self.last_probe: reasoning.ProbeResult | None = None
@@ -456,6 +458,7 @@ class ProvidersTab(QWidget):
         self.models_status = QLabel()
         self.models_status.setWordWrap(True)
         self.models_status.setTextFormat(Qt.TextFormat.PlainText)
+        set_role(self.models_status, "muted")
         pick_row = QHBoxLayout()
         pick_row.addWidget(self.model_picker, 1)
         pick_row.addWidget(self.load_models_btn)
@@ -692,8 +695,9 @@ class ProvidersTab(QWidget):
                                        if self.form_model() else
                                        "Type a model name, or press \"Load models\" to pick from the server.")
 
-    def _set_models_status(self, text: str) -> None:
+    def _set_models_status(self, text: str, role: str = "muted") -> None:
         self.models_status.setText(text)
+        set_role(self.models_status, role)
         self.models_status.setVisible(bool(text))
 
     def choose_model(self, name: str) -> None:
@@ -800,8 +804,9 @@ class ProvidersTab(QWidget):
         self.load_models_btn.setText("Loading…")
         self.setCursor(Qt.CursorShape.BusyCursor)
         self._fetch_url = url
+        self._fetch_note = None
         self._fetch_job = fetch_models(url, key, self._on_models_loaded, self._on_models_failed,
-                                       self._on_fetch_finished)
+                                       self._on_fetch_finished, on_resolved=self._on_fetch_url_resolved)
 
     def is_loading_models(self) -> bool:
         return self._fetch_job is not None
@@ -809,15 +814,29 @@ class ProvidersTab(QWidget):
     def active_jobs(self) -> list[Job]:
         return [j for j in (self._probe_job, self._fetch_job) if j is not None and j.is_running()]
 
+    def _on_fetch_url_resolved(self, resolved_url: str, note: str) -> None:
+        if self._closed:
+            return
+        orig_url = self._fetch_url
+        resolved_url = resolved_url.strip().rstrip("/")
+        self._fetch_url = resolved_url
+        if self.url_edit.text().strip().rstrip("/") == orig_url:
+            self._fetch_note = note
+            self.url_edit.setText(resolved_url)
+
     def _on_models_loaded(self, models: object) -> None:
         if self._closed:
             return
         url = self._fetch_url
+        note, self._fetch_note = self._fetch_note, None
         models = chat_models(models)
         self._loaded_models[url] = models
         if self.url_edit.text().strip().rstrip("/") != url:     # form changed meanwhile: keep for later
             return
         self._refresh_picker()
+        if note:
+            status = self.models_status.text()
+            self._set_models_status(f"{note}\n{status}" if status else note, role="warning")
         info = self._loaded_info(self.form_model())
         if info is not None and not self._price_manual and self.form_price() is None and info_price(info):
             self._set_price(info_price(info))       # price of the chosen model, if none is set yet
@@ -968,13 +987,16 @@ class ProvidersTab(QWidget):
             key = ""
         lang = self.draft.get("target_language", "")
         language = LANG_NAMES.get(lang, lang) or "German"
-        client = OpenAICompatible(data["url"], key)             # without the provider's current switches
+        orig_url = data["url"]
         model = data["model"]
 
         def run(log, should_stop):
-            return reasoning.probe(client, model, language=language, log=log, should_stop=should_stop)
+            resolved_url, note = _llm.resolve_api_url(orig_url, key)
+            client = OpenAICompatible(resolved_url, key)        # without the provider's current switches
+            res = reasoning.probe(client, model, language=language, log=log, should_stop=should_stop)
+            return res, resolved_url, note
         job = Job(run, self)
-        job.done.connect(lambda result, n=name: self._on_probe_done(n, result))
+        job.done.connect(lambda payload, n=name, u=orig_url: self._on_probe_done(n, payload, u))
         job.failed.connect(self._on_probe_failed)
         job.finished.connect(self._on_probe_finished)
         self._probe_job = job
@@ -998,9 +1020,19 @@ class ProvidersTab(QWidget):
             job.cancel()
             job.wait(ms)
 
-    def _on_probe_done(self, name: str, result: object) -> None:
-        if self._closed or not isinstance(result, reasoning.ProbeResult):
+    def _on_probe_done(self, name: str, payload: object, orig_url: str = "") -> None:
+        if self._closed:
             return
+        if isinstance(payload, tuple) and len(payload) == 3:
+            result, resolved_url, note = payload
+        else:
+            result, resolved_url, note = payload, "", None
+        if not isinstance(result, reasoning.ProbeResult):
+            return
+        if note and self.current == name and self.url_edit.text().strip().rstrip("/") == orig_url:
+            self.url_edit.setText(resolved_url.strip().rstrip("/"))
+            status = self.models_status.text()
+            self._set_models_status(f"{note}\n{status}" if status else note, role="warning")
         self.last_probe = result
         if name in self.providers:
             stored = self.providers[name]
