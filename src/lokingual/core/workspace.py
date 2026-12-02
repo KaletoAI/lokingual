@@ -40,14 +40,14 @@ foreground_busy: Callable[[], bool] = lambda: False
 _CFG = object()
 
 
-def _clean_percent(value, default: int = length.DEFAULT_PERCENT) -> int:
+def _clean_percent(value, default: int = 30) -> int:
     if isinstance(value, bool):
         return default
     try:
         n = int(value)
     except (TypeError, ValueError, OverflowError):
         return default
-    return max(0, min(500, n))
+    return max(length.PERCENT_MIN, min(length.PERCENT_MAX, n))
 
 
 class _Breather:
@@ -414,10 +414,13 @@ class Workspace:
 
     def batch_plan(self, selection: Selection | None = None, provider: str | None = None,
                    batch_tokens: int | None = None, texts: list[str] | None = None,
-                   length_percent: int | None | object = _CFG,
-                   max_chars: dict[str, int | None] | None = None) -> tuple[int, int, float, int]:
+                   length_rule: object = _CFG,
+                   max_chars: dict[str, int | None] | None = None, *,
+                   length_percent: object = _CFG) -> tuple[int, int, float, int]:
         """(texts, batches, average texts per batch, estimated input tokens) of a run, for
         "N texts -> ~M batches of ~K texts". ``texts``: strings_for(selection, provider) if known."""
+        if length_rule is _CFG and length_percent is not _CFG:
+            length_rule = length_percent
         if texts is None:
             texts = self.strings_for(selection, provider)
         if not texts:
@@ -429,29 +432,36 @@ class Workspace:
             if c is None:
                 c = costs[text] = text_cost(text)
             return c
-        _, _, limit_fn = self._run_limits(texts, length_percent, max_chars)
+        _, _, limit_fn = self._run_limits(texts, length_rule, max_chars)
         batches = count_batches(texts, self.batch_tokens_for(provider, batch_tokens), self.rule_index(),
                                 self.memory, cost, max_chars=limit_fn)
         return len(texts), batches, round(len(texts) / batches, 1), \
             sum(estimate_tokens(t) for t in texts)
 
     # ------------------------------------------------------------ length limits
-    def length_settings(self) -> tuple[bool, int]:
-        """(enabled, percent 0..500) from the config."""
+    def length_settings(self) -> tuple[bool, tuple[length.Tier, ...]]:
+        """(enabled, cleaned tiers) from the config."""
         raw_on = self.cfg.get("length_limit", True)
         enabled = raw_on if isinstance(raw_on, bool) else bool(raw_on)
-        return enabled, _clean_percent(self.cfg.get("length_percent", length.DEFAULT_PERCENT))
+        return enabled, length.clean_tiers(self.cfg.get("length_tiers"))
 
-    def limit_for(self, source: str, percent: int | None = None) -> int | None:
-        """Effective percent-based character limit of ``source`` for a new run (None when off)."""
-        enabled, cfg_pct = self.length_settings()
-        if not enabled and percent is None:
-            return None
-        pct = cfg_pct if percent is None else _clean_percent(percent)
-        return length.limit_for(source, pct)
+    def limit_for(self, source: str, rule: object = None, *, percent: int | None = None) -> int | None:
+        """Effective tier-based character limit of ``source`` for a new run (None when off)."""
+        if rule is None and percent is not None:
+            rule = percent
+        enabled, cfg_tiers = self.length_settings()
+        if rule is None:
+            if not enabled:
+                return None
+            tiers = cfg_tiers
+        elif isinstance(rule, int) and not isinstance(rule, bool):
+            tiers = ((None, _clean_percent(rule), 0),)
+        else:
+            tiers = length.clean_tiers(rule)
+        return length.limit_for(source, tiers)
 
     def effective_limit(self, source: str, entry: dict | None = None) -> int | None:
-        """Manual ``max_chars`` of the entry if set, else the configured percent limit (None when off)."""
+        """Manual ``max_chars`` of the entry if set, else the configured tier limit (None when off)."""
         if entry is None:
             entry = self.memory.get(source)
         mc = entry.get("max_chars") if entry else None
@@ -459,16 +469,18 @@ class Workspace:
             return mc
         return self.limit_for(source)
 
-    def _run_limits(self, texts: Iterable[str], length_percent: int | None | object = _CFG,
+    def _run_limits(self, texts: Iterable[str], length_rule: object = _CFG,
                     max_chars: dict[str, int | None] | None = None
-                    ) -> tuple[int | None, int, Callable[[str], int | None] | None]:
-        if length_percent is _CFG:
-            enabled, cfg_pct = self.length_settings()
-            pct = cfg_pct if enabled else None
-        elif length_percent is None:
-            pct = None
+                    ) -> tuple[tuple[length.Tier, ...] | None, int, Callable[[str], int | None] | None]:
+        if length_rule is _CFG:
+            enabled, cfg_tiers = self.length_settings()
+            tiers: tuple[length.Tier, ...] | None = cfg_tiers if enabled else None
+        elif length_rule is None:
+            tiers = None
+        elif isinstance(length_rule, int) and not isinstance(length_rule, bool):
+            tiers = ((None, _clean_percent(length_rule), 0),)
         else:
-            pct = _clean_percent(length_percent)
+            tiers = length.clean_tiers(length_rule)
 
         def manual_of(source: str) -> int | None:
             if max_chars is not None and source in max_chars:
@@ -480,16 +492,16 @@ class Workspace:
 
         resolved_manual = {t: manual_of(t) for t in dict.fromkeys(texts)}
         manual_count = sum(1 for v in resolved_manual.values() if v is not None)
-        if pct is None and not manual_count:
+        if tiers is None and not manual_count:
             return None, 0, None
 
         def limit_fn(source: str) -> int | None:
             m = resolved_manual[source] if source in resolved_manual else manual_of(source)
             if m is not None:
                 return m
-            return length.limit_for(source, pct) if pct is not None else None
+            return length.limit_for(source, tiers) if tiers is not None else None
 
-        return pct, manual_count, limit_fn
+        return tiers, manual_count, limit_fn
 
     # ---------------------------------------------------------------- rules
     def rule_index(self) -> RuleIndex:
@@ -605,8 +617,9 @@ class Workspace:
                   max_batches: int | None = None, batch_tokens: int | None = None,
                   log: Callable[[str], None] = print, should_stop: Callable[[], bool] = lambda: False,
                   max_tokens: int | None = None, on_batch=None, reasoning_mode: str | None = None,
-                  length_percent: int | None | object = _CFG,
-                  max_chars: dict[str, int | None] | None = None) -> RunStats:
+                  length_rule: object = _CFG,
+                  max_chars: dict[str, int | None] | None = None,
+                  length_percent: object = _CFG) -> RunStats:
         """One run with exactly one provider (= one model); never falls back to another one.
         ``reasoning_mode`` (default/off/low/medium/high) overrides the provider's stored mode for this run.
         ``selection`` picks what to (re)translate (default: open/failed/stale/refused);
@@ -643,10 +656,12 @@ class Workspace:
                 self.memory.set_max_chars(src, val)
             if self.memory.rev != rev_before:
                 self.memory.save()
+        if length_rule is _CFG and length_percent is not _CFG:
+            length_rule = length_percent
         units = self._units(sel)
         texts = self.memory.select(units, sel, info.model)
-        pct, manual_count, limit_fn = self._run_limits(texts, length_percent, max_chars)
-        limit_msg = f"length limit: source + {pct} %" if pct is not None else "length limit: off"
+        tiers, manual_count, limit_fn = self._run_limits(texts, length_rule, max_chars)
+        limit_msg = f"length limit: {length.describe_tiers(tiers)}" if tiers is not None else "length limit: off"
         if manual_count:
             limit_msg += f" (+ {manual_count} manual limits)"
         log(limit_msg)

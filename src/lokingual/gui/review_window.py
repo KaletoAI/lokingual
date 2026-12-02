@@ -16,7 +16,10 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QForm
                                QVBoxLayout, QWidget)
 
 from ..core.config import short_model
-from ..core.length import DEFAULT_PERCENT, count_chars, is_too_long, limit_for
+from ..core.length import (
+    DEFAULT_TIERS, PERCENT_MAX, PERCENT_MIN, Tier, clean_tiers, count_chars, describe_tier,
+    is_too_long, limit_for, limit_from_count, tier_for,
+)
 from ..core.masking import placeholders, placeholders_ok
 from ..core.memory import DONE, LEGACY, REUSE, STATUSES
 from ..core.units import text_hash
@@ -125,7 +128,7 @@ class ReviewModel(QAbstractTableModel):
         self._src_haystack: list[str] | None = None
         self._dst_haystack: list[str] | None = None
         self._length_enabled: bool = True
-        self._length_percent: int = DEFAULT_PERCENT
+        self._length_tiers: tuple[Tier, ...] = DEFAULT_TIERS
         self.set_rows(rows)
 
     # ---------------------------------------------------------------- data
@@ -137,13 +140,16 @@ class ReviewModel(QAbstractTableModel):
         self._dst_haystack = None
         self.endResetModel()
 
-    def set_length_rule(self, enabled: bool, percent: int) -> None:
+    def set_length_rule(self, enabled: bool, tiers: object = DEFAULT_TIERS) -> None:
         clean_on = bool(enabled)
-        clean_pct = max(0, min(500, DEFAULT_PERCENT if isinstance(percent, bool) else int(percent)))
-        if (clean_on, clean_pct) == (self._length_enabled, self._length_percent):
+        if isinstance(tiers, int) and not isinstance(tiers, bool):
+            clean_t: tuple[Tier, ...] = ((None, max(PERCENT_MIN, min(PERCENT_MAX, tiers)), 0),)
+        else:
+            clean_t = clean_tiers(tiers)
+        if (clean_on, clean_t) == (self._length_enabled, self._length_tiers):
             return
         self._length_enabled = clean_on
-        self._length_percent = clean_pct
+        self._length_tiers = clean_t
         if self._rows:
             self.dataChanged.emit(self.index(0, COL_DST_CHARS), self.index(len(self._rows) - 1, COL_DST_CHARS))
 
@@ -154,7 +160,7 @@ class ReviewModel(QAbstractTableModel):
             return mc
         if not self._length_enabled:
             return None
-        return max(1, (_src_chars(r) * (100 + self._length_percent) + 99) // 100)
+        return limit_from_count(_src_chars(r), self._length_tiers)
 
     def too_long(self, row: dict | int) -> bool:
         r = row if isinstance(row, dict) else self._rows[row]
@@ -282,7 +288,17 @@ class ReviewModel(QAbstractTableModel):
             unit = "character" if dc == 1 else "characters"
             return f"{dc} {unit} (no limit)"
         unit = "character" if limit == 1 else "characters"
-        rule = "manual limit" if _manual_limit(r) is not None else f"source + {self._length_percent} %"
+        if _manual_limit(r) is not None:
+            rule = "manual limit"
+        else:
+            tier = tier_for(_src_chars(r), self._length_tiers)
+            desc = describe_tier(tier)
+            if tier[0] is not None:
+                rule = f"≤ {tier[0]} chars: {desc}"
+            elif len(self._length_tiers) > 1:
+                rule = f"longer: {desc}"
+            else:
+                rule = desc
         return f"{dc} of max {limit} {unit} ({rule})"
 
     @staticmethod
@@ -378,7 +394,19 @@ class ReviewFilter(QSortFilterProxyModel):
         self._status, self._text, self._package = ALL, "", ""
         self._scope = SCOPE_BOTH
         self._model: str | None = ALL_MODELS
+        self._src_min: int = 0
+        self._src_max: int = 0
         self.setDynamicSortFilter(True)
+
+    def set_src_length(self, lo: int | None = None, hi: int | None = None) -> None:
+        """Only rows whose ``src_chars`` is within ``[lo, hi]`` (0 / None = unbounded)."""
+        clean_lo = lo if isinstance(lo, int) and not isinstance(lo, bool) and lo > 0 else 0
+        clean_hi = hi if isinstance(hi, int) and not isinstance(hi, bool) and hi > 0 else 0
+        if (clean_lo, clean_hi) == (self._src_min, self._src_max):
+            return
+        self.beginFilterChange()
+        self._src_min, self._src_max = clean_lo, clean_hi
+        self.endFilterChange()
 
     def set_model(self, model: str | None) -> None:
         """Only rows whose current translation was made by `model` (None = any; "" = no model recorded)."""
@@ -435,12 +463,17 @@ class ReviewFilter(QSortFilterProxyModel):
 
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex | QPersistentModelIndex) -> bool:
         model: ReviewModel = self.sourceModel()  # type: ignore[assignment]
-        if self._status == ALL and not self._package and self._model is None:     # search only (fast path)
+        lo, hi = self._src_min, self._src_max
+        if self._status == ALL and not self._package and self._model is None and not lo and not hi:     # search only (fast path)
             if not self._text:
                 return True
             hay = model._haystack_for(self._scope)
             return self._text in (hay[source_row] if hay is not None else model.haystack(source_row, self._scope))
         r = model.row_dict(source_row)
+        if lo or hi:
+            sc = _src_chars(r)
+            if (lo and sc < lo) or (hi and sc > hi):
+                return False
         if self._status == ATTENTION:
             if r["status"] not in ATTENTION_STATUSES:
                 return False
@@ -585,6 +618,18 @@ class _ClampedLabel(QLabel):
         shown, _ = self._wrap_and_elide(self._effective_width())
         if super().text() != shown:
             QLabel.setText(self, shown)
+
+
+class _CompactSpinBox(QSpinBox):
+    """QSpinBox that shrinks cleanly in narrow windows while keeping its full sizeHint when wide."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+
+    def minimumSizeHint(self) -> QSize:                            # noqa: N802 (Qt name)
+        h = super().minimumSizeHint()
+        return QSize(min(h.width(), 64), h.height())
 
 
 EDITOR_HEIGHT_KEY = "review/editor_height"
@@ -741,6 +786,8 @@ class ReviewWindow(QWidget):
                                       Qt.ItemDataRole.ToolTipRole)
         for status in STATUSES:
             self.status_combo.addItem(status.capitalize(), status)
+        self.status_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.status_combo.setMinimumContentsLength(6)
         self.status_combo.currentIndexChanged.connect(
             lambda _i: self._on_filter_status(self.status_combo.currentData() or ALL))
         self.search_edit = QLineEdit(self)
@@ -765,14 +812,28 @@ class ReviewWindow(QWidget):
             lambda _i: self._on_filter_scope(self.scope_combo.currentData() or SCOPE_BOTH)
         )
         self.package_combo = QComboBox(self)
+        self.package_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.package_combo.setMinimumContentsLength(6)
         self.package_combo.currentIndexChanged.connect(
             lambda _i: self._on_filter_package(self.package_combo.currentData()))
         self.model_combo = QComboBox(self)
         self.model_combo.setToolTip("Only translations made by this model")
         # long model ids must not push the search field away: the popup still shows them in full
         self.model_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.model_combo.setMinimumContentsLength(14)
+        self.model_combo.setMinimumContentsLength(6)
         self.model_combo.currentIndexChanged.connect(self._on_filter_model)
+        self.src_min_spin = _CompactSpinBox(self)
+        self.src_min_spin.setRange(0, MANUAL_LIMIT_MAX)
+        self.src_min_spin.setSpecialValueText("any")
+        self.src_min_spin.setSuffix(" chars")
+        self.src_min_spin.setToolTip("Minimum source length in characters (0 = any)")
+        self.src_min_spin.valueChanged.connect(self._on_filter_length)
+        self.src_max_spin = _CompactSpinBox(self)
+        self.src_max_spin.setRange(0, MANUAL_LIMIT_MAX)
+        self.src_max_spin.setSpecialValueText("any")
+        self.src_max_spin.setSuffix(" chars")
+        self.src_max_spin.setToolTip("Maximum source length in characters (0 = any)")
+        self.src_max_spin.valueChanged.connect(self._on_filter_length)
         self.count_label = QLabel(self)
         self.count_label.setTextFormat(Qt.TextFormat.PlainText)
         search_row = QHBoxLayout()
@@ -784,6 +845,10 @@ class ReviewWindow(QWidget):
                          ("Package:", self.package_combo)):
             row.addWidget(QLabel(label, self))
             row.addWidget(w, 1 if w is self.model_combo else 0)
+        row.addWidget(QLabel("Length:", self))
+        row.addWidget(self.src_min_spin)
+        row.addWidget(QLabel("to", self))
+        row.addWidget(self.src_max_spin)
         row.addStretch(1)
         box = QVBoxLayout()
         box.addLayout(search_row)
@@ -1092,6 +1157,12 @@ class ReviewWindow(QWidget):
 
     def _on_filter_model(self, _index: int) -> None:
         self._apply_filter(self.proxy.set_model, self.model_combo.currentData())
+
+    def _on_filter_length(self, _value: int = 0) -> None:
+        self._apply_filter(
+            lambda bounds: self.proxy.set_src_length(*bounds),
+            (self.src_min_spin.value(), self.src_max_spin.value()),
+        )
 
     def _apply_filter(self, setter, value: str) -> None:
         """Change a filter without losing the editor's row: it stays selected while visible;
@@ -1715,10 +1786,10 @@ class ReviewWindow(QWidget):
             if mc is not None:
                 prefill = max(MANUAL_LIMIT_MIN, min(MANUAL_LIMIT_MAX, mc))
             else:
-                enabled, pct = self.ws.length_settings()
+                enabled, tiers = self.ws.length_settings()
                 prefill = max(
                     MANUAL_LIMIT_MIN,
-                    min(MANUAL_LIMIT_MAX, limit_for(r["source"], pct if enabled else DEFAULT_PERCENT)),
+                    min(MANUAL_LIMIT_MAX, limit_for(r["source"], tiers if enabled else DEFAULT_TIERS)),
                 )
             self.limit_spin.setValue(prefill)
         self._update_length_line()
@@ -1800,9 +1871,9 @@ class ReviewWindow(QWidget):
 
     def reload_from_memory(self) -> None:
         """After a translation run: show the new memory state in all rows (unsaved edits stay)."""
-        old_rule = (self.model._length_enabled, self.model._length_percent)
+        old_rule = (self.model._length_enabled, self.model._length_tiers)
         self.model.set_length_rule(*self.ws.length_settings())
-        rule_changed = (self.model._length_enabled, self.model._length_percent) != old_rule
+        rule_changed = (self.model._length_enabled, self.model._length_tiers) != old_rule
         self._rule_cache.clear()                   # translations of rule words may have changed
         if self._similar_job is None or not self._similar_job.is_running():
             self._similar_lookup = None

@@ -1,4 +1,4 @@
-"""Tests for maximum translation length, stored character counts, migration, Workspace and CLI."""
+"""Tests for maximum translation length tiers, stored character counts, migration, Selection, Workspace and CLI."""
 from __future__ import annotations
 
 import json
@@ -10,7 +10,18 @@ import pytest
 from lokingual import cli
 from lokingual.core import secrets
 from lokingual.core.config import DEFAULTS, Config
-from lokingual.core.length import DEFAULT_PERCENT, count_chars, is_too_long, limit_for
+from lokingual.core.length import (
+    DEFAULT_TIERS,
+    clean_tiers,
+    count_chars,
+    describe_tier,
+    describe_tiers,
+    is_too_long,
+    limit_for,
+    limit_from_count,
+    tier_for,
+    tiers_to_config,
+)
 from lokingual.core.llm import ContentBlocked, OpenAICompatible, Usage
 from lokingual.core.memory import (
     FAILED,
@@ -53,15 +64,35 @@ class FakeProvider:
 
 
 # ------------------------------------------------------------------ 1. length.py
-def test_count_chars_limit_for_and_is_too_long():
-    assert DEFAULT_PERCENT == 30
+def test_count_chars_limit_for_tiers_and_is_too_long():
+    assert DEFAULT_TIERS == ((20, 30, 3), (None, 40, 3))
+    assert describe_tier((20, 30, 3)) == "+30 % (min +3)"
+    assert describe_tier((None, 40, 0)) == "+40 %"
+    assert describe_tiers(DEFAULT_TIERS) == "≤ 20 chars: +30 % (min +3); longer: +40 % (min +3)"
+    assert describe_tiers(50) == "+50 %"
+    assert describe_tiers(((None, 40, 3),)) == "+40 % (min +3)"
+
     assert count_chars(None) == 0
     assert count_chars("") == 0
     assert count_chars("Hello") == 5
     assert count_chars("a\r\nb\r\nc") == 5
     assert count_chars("a\nb\rc") == 5
 
-    # Empty source -> at least 1; ceiling rounding; CRLF normalised before limit calculation
+    # Tier lookup and min_extra ("Save" 4 -> 7; 20 -> 26; 21 -> 30 at +40 %)
+    assert tier_for(4, DEFAULT_TIERS) == (20, 30, 3)
+    assert tier_for(20, DEFAULT_TIERS) == (20, 30, 3)
+    assert tier_for(21, DEFAULT_TIERS) == (None, 40, 3)
+    assert limit_for("Save", DEFAULT_TIERS) == 7                  # 4 + max(ceil(1.2)=2, 3) = 7
+    assert limit_from_count(4, DEFAULT_TIERS) == 7
+    assert limit_for("x" * 20, DEFAULT_TIERS) == 26               # 20 + max(6, 3) = 26
+    assert limit_from_count(20, DEFAULT_TIERS) == 26
+    assert limit_for("x" * 21, DEFAULT_TIERS) == 30               # 21 + max(ceil(8.4)=9, 3) = 30
+    assert limit_from_count(21, DEFAULT_TIERS) == 30
+    assert limit_for("Sa\r\nve", DEFAULT_TIERS) == 8              # 5 normalised chars + min_extra 3 = 8
+    assert limit_for("", DEFAULT_TIERS) == 3                      # 0 + min_extra 3 = 3
+    assert limit_for("", ((None, 0, 0),)) == 1                    # at least 1
+
+    # Backward-compat uniform int percent -> ((None, int, 0),)
     assert limit_for("", 30) == 1
     assert limit_for("", 0) == 1
     assert limit_for("Hello", 30) == 7            # ceil(5 * 1.3) = ceil(6.5) = 7
@@ -80,52 +111,105 @@ def test_count_chars_limit_for_and_is_too_long():
     assert is_too_long("anything", False) is False
 
 
+def test_clean_tiers_edge_cases():
+    # Config dict form round-trips cleanly
+    cfg_form = [{"up_to": 20, "percent": 30, "min_extra": 3}, {"up_to": None, "percent": 40, "min_extra": 3}]
+    assert clean_tiers(cfg_form) == DEFAULT_TIERS
+    assert tiers_to_config(DEFAULT_TIERS) == cfg_form
+
+    # Unsorted entries sorted by up_to, open tier placed at the end
+    assert clean_tiers([(50, 35, 4), (None, 45, 5), (15, 25, 2)]) == (
+        (15, 25, 2),
+        (50, 35, 4),
+        (None, 45, 5),
+    )
+
+    # Duplicate up_to (and duplicate open tier) removed, keeping first occurrence
+    assert clean_tiers([(20, 30, 3), (20, 99, 9), (None, 40, 3), (None, 80, 8)]) == DEFAULT_TIERS
+
+    # Missing open tier: guarantees final (None, ...) reusing the last tier's values
+    assert clean_tiers([(15, 25, 2), (40, 35, 5)]) == ((15, 25, 2), (40, 35, 5), (None, 35, 5))
+    assert clean_tiers([{"up_to": 20, "percent": 30, "min_extra": 3}]) == ((20, 30, 3), (None, 30, 3))
+
+    # Clamping: up_to 1..100000, percent 0..500, min_extra 0..1000
+    assert clean_tiers([(-5, -20, -3), (999_999, 999, 5000), (None, 600, -1)]) == (
+        (1, 0, 0),
+        (100_000, 500, 1000),
+        (None, 500, 0),
+    )
+
+    # Invalid entries dropped while keeping valid ones
+    mixed = [
+        {"bad": 1},
+        {"up_to": "nope", "percent": 20, "min_extra": 1},
+        {"up_to": True, "percent": 20, "min_extra": 1},
+        {"up_to": 10, "percent": False, "min_extra": 1},
+        {"up_to": 10, "percent": 20, "min_extra": "bad"},
+        (10, 20),
+        "not-a-tier",
+        (12, 25, 2),
+        (None, 45, 4),
+    ]
+    assert clean_tiers(mixed) == ((12, 25, 2), (None, 45, 4))
+
+    # Empty or completely invalid -> DEFAULT_TIERS
+    for bad in (None, "", "garbage", 30, True, False, [], (), {}, [{"bad": 1}], [(1, "x", 2)]):
+        assert clean_tiers(bad) == DEFAULT_TIERS
+
+
 # ------------------------------------------------------------------ 2. config.py & Workspace settings
 def test_config_defaults_effective_limit_and_workspace_validation(tmp_path, monkeypatch):
     from gui.conftest import _make_game
 
     assert DEFAULTS["length_limit"] is True
-    assert DEFAULTS["length_percent"] == 30
+    assert DEFAULTS["length_tiers"] == [
+        {"up_to": 20, "percent": 30, "min_extra": 3},
+        {"up_to": None, "percent": 40, "min_extra": 3},
+    ]
+    assert "length_percent" not in DEFAULTS
 
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     monkeypatch.setattr(secrets, "get_key", lambda _p: "sk")
 
-    # Existing config file without length keys gets the defaults
+    # Existing config file without length_tiers (or with obsolete length_percent) gets DEFAULT_TIERS
     cfg_path = tmp_path / "cfg" / "lokingual" / "config.json"
     cfg_path.parent.mkdir(parents=True)
     cfg_path.write_text(json.dumps({
         "target_language": "de",
+        "length_percent": 99,
         "games": {"rimworld": {"game_path": str(_make_game(tmp_path)), "config_path": str(tmp_path / "rwcfg")}},
     }), encoding="utf-8")
     cfg = Config(str(cfg_path))
     assert cfg["length_limit"] is True
-    assert cfg["length_percent"] == 30
+    assert cfg["length_tiers"] == DEFAULTS["length_tiers"]
 
     ws = Workspace(cfg, "rimworld")
-    assert ws.length_settings() == (True, 30)
-    assert ws.limit_for("Hello") == 7
-    assert ws.limit_for("Hello", percent=0) == 5
-    assert ws.limit_for("Hello", percent=100) == 10
-    assert ws.effective_limit("Hello") == 7
+    assert ws.length_settings() == (True, DEFAULT_TIERS)
+    assert ws.limit_for("Save") == 7
+    assert ws.limit_for("Hello") == 8                             # 5 + max(ceil(1.5)=2, 3) = 8
+    assert ws.limit_for("x" * 21) == 30                           # 21 + max(ceil(8.4)=9, 3) = 30
+    assert ws.limit_for("Hello", 0) == 5
+    assert ws.limit_for("Hello", 100) == 10
+    assert ws.effective_limit("Hello") == 8
     assert ws.effective_limit("Hello", {"max_chars": 12}) == 12
 
-    # Clamping 0..500 and fallback to 30 on garbage
-    cfg["length_percent"] = -20
-    assert ws.length_settings() == (True, 0)
-    cfg["length_percent"] = 999
-    assert ws.length_settings() == (True, 500)
+    # Clamping and fallback to DEFAULT_TIERS on garbage
+    cfg["length_tiers"] = [{"up_to": None, "percent": -20, "min_extra": 0}]
+    assert ws.length_settings() == (True, ((None, 0, 0),))
+    cfg["length_tiers"] = [{"up_to": None, "percent": 999, "min_extra": 2000}]
+    assert ws.length_settings() == (True, ((None, 500, 1000),))
     for bad in ("garbage", None, True, False, [], {}):
-        cfg["length_percent"] = bad
-        assert ws.length_settings() == (True, 30)
+        cfg["length_tiers"] = bad
+        assert ws.length_settings() == (True, DEFAULT_TIERS)
 
     # Disabled in config: limit_for(source) returns None; effective_limit still honours manual max_chars
     ws.memory.set_max_chars("Hello", 99)
-    cfg["length_percent"] = 30
-    assert ws.limit_for("Hello") == 7
+    cfg["length_tiers"] = tiers_to_config(DEFAULT_TIERS)
+    assert ws.limit_for("Hello") == 8
     assert ws.effective_limit("Hello") == 99
     cfg["length_limit"] = False
-    assert ws.length_settings() == (False, 30)
+    assert ws.length_settings() == (False, DEFAULT_TIERS)
     assert ws.limit_for("Hello") is None
     assert ws.effective_limit("Hello") == 99
     assert ws.effective_limit("Other") is None
@@ -178,7 +262,7 @@ def test_prompts_echoed_max_tab_only_too_long_and_split_blocked(tmp_path):
     # - tab-echoed MAX ("16\t...") stripped
     # - "15 Schuss" with limit 15 (space, not tab) is NOT stripped
     # - non-matching tab number ("99\t...") is NOT stripped
-    # - translator never writes max_chars into memory (percent rule is not stored)
+    # - translator never writes max_chars into memory (tier rule is not stored)
     mem2 = TranslationMemory(str(tmp_path / "m2.json"), "de")
     limits = {"Good morning": 16, "Short": 5, "15 shots": 15, "Numbers 99": 14}
 
@@ -234,7 +318,7 @@ def test_prompts_echoed_max_tab_only_too_long_and_split_blocked(tmp_path):
 
     mem_sp = TranslationMemory(str(tmp_path / "sp.json"), "de")
     st_sp = translate(_units("tiny", "BAD item", "normal text"), mem_sp, SplitFilter(), ["m"],
-                      language="German", log=lambda *_: None, max_chars=lambda s: limit_for(s, 30))
+                      language="German", log=lambda *_: None, max_chars=lambda s: limit_for(s, DEFAULT_TIERS))
     assert st_sp.ok == 2 and st_sp.refused == 1
     assert st_sp.too_long == 1 and st_sp.too_long_texts == ["tiny"]
     assert mem_sp.translation("tiny") == "Viel zu lange Übersetzung"
@@ -414,25 +498,25 @@ def ws_env(tmp_path, monkeypatch):
     return ws, cfg, sent
 
 
-def test_workspace_manual_persisted_reused_and_percent_never_stored(ws_env):
+def test_workspace_manual_persisted_reused_and_tiers_never_stored(ws_env):
     ws, cfg, sent = ws_env
 
     # batch_plan must not mutate memory when max_chars is passed
     ws.batch_plan(Selection(packages=["Alpha Mod"]), "hub", max_chars={"happy alpha": 10})
     assert ws.memory.get("happy alpha") is None
 
-    # 1) Translate Alpha Mod with percent=50 and manual limit 10 on "happy alpha":
+    # 1) Translate Alpha Mod with length_rule=50 and manual limit 10 on "happy alpha":
     #    - manual limit persisted to memory & disk
-    #    - percent-only strings do NOT get max_chars stored in memory
+    #    - rule-only strings do NOT get max_chars stored in memory
     logs: list[str] = []
     st = ws.translate(
         "hub",
         packages=["Alpha Mod"],
         log=logs.append,
-        length_percent=50,
+        length_rule=50,
         max_chars={"happy alpha": 10},
     )
-    assert any("length limit: source + 50 % (+ 1 manual limits)" in m for m in logs)
+    assert any("length limit: +50 % (+ 1 manual limits)" in m for m in logs)
     sys_prompt, payload = sent[0]
     assert sys_prompt == PROMPT_LIMITS.format(language="German", audience="adult game")
     by_text = {}
@@ -460,19 +544,34 @@ def test_workspace_manual_persisted_reused_and_percent_never_stored(ws_env):
     assert (fallback_f["src_chars"], fallback_f["dst_chars"], fallback_f["max_chars"]) == (3, 4, None)
 
     # 2) Later re-translation of Alpha Mod WITHOUT max_chars argument reuses stored manual limit (10)
+    #    and uses DEFAULT_TIERS from config for the rest
     sent.clear()
     logs.clear()
     ws.translate("hub", Selection({TRANSLATED}, packages=["Alpha Mod"]), log=logs.append)
-    assert any("length limit: source + 30 % (+ 1 manual limits)" in m for m in logs)
+    assert any(
+        "length limit: ≤ 20 chars: +30 % (min +3); longer: +40 % (min +3) (+ 1 manual limits)" in m
+        for m in logs
+    )
     re_lines = {l.split("\t")[2]: int(l.split("\t")[1]) for l in sent[0][1].splitlines() if not l.startswith("#")}
     assert re_lines["happy alpha"] == 10
-    assert re_lines["I feel good about alpha."] == limit_for("I feel good about alpha.", 30)
+    assert re_lines["Hello {0} from alpha"] == limit_for("Hello {0} from alpha", DEFAULT_TIERS) == 26
+    assert re_lines["I feel good about alpha."] == limit_for("I feel good about alpha.", DEFAULT_TIERS) == 34
 
-    # 3) Re-translation of Alpha Mod with length_percent=None STILL applies stored manual limit on "happy alpha"
+    # 2b) Custom tiers sequence passed via length_rule, plus backward-compat length_percent keyword
+    sent.clear()
+    logs.clear()
+    custom_tiers = ((15, 25, 4), (None, 60, 5))
+    ws.translate("hub", Selection({TRANSLATED}, packages=["Alpha Mod"]), log=logs.append, length_rule=custom_tiers)
+    assert any("length limit: ≤ 15 chars: +25 % (min +4); longer: +60 % (min +5) (+ 1 manual limits)" in m for m in logs)
+    assert ws.batch_plan(Selection({TRANSLATED}, packages=["Alpha Mod"]), "hub", length_percent=None) == (
+        ws.batch_plan(Selection({TRANSLATED}, packages=["Alpha Mod"]), "hub", length_rule=None)
+    )
+
+    # 3) Re-translation of Alpha Mod with length_rule=None STILL applies stored manual limit on "happy alpha"
     sent.clear()
     logs.clear()
     st_manual_only = ws.translate(
-        "hub", Selection({TRANSLATED}, packages=["Alpha Mod"]), log=logs.append, length_percent=None
+        "hub", Selection({TRANSLATED}, packages=["Alpha Mod"]), log=logs.append, length_rule=None
     )
     assert "length limit: off (+ 1 manual limits)" in logs
     assert sent[0][0] == PROMPT_LIMITS.format(language="German", audience="adult game")
@@ -483,10 +582,10 @@ def test_workspace_manual_persisted_reused_and_percent_never_stored(ws_env):
     assert plain_line.count("\t") == 1                                   # no MAX column for non-manual text
     assert st_manual_only.too_long == 1 and st_manual_only.too_long_texts == ["happy alpha"]
 
-    # 4) Beta Mod has NO manual limits: length_percent=None sends no MAX column, uses PROMPT, logs no manual count
+    # 4) Beta Mod has NO manual limits: length_rule=None sends no MAX column, uses PROMPT, logs no manual count
     sent.clear()
     logs.clear()
-    st_beta = ws.translate("hub", packages=["Beta Mod"], log=logs.append, length_percent=None)
+    st_beta = ws.translate("hub", packages=["Beta Mod"], log=logs.append, length_rule=None)
     assert "length limit: off" in logs
     assert all("manual limits" not in m for m in logs)
     sys2, payload2 = sent[0]
@@ -495,7 +594,7 @@ def test_workspace_manual_persisted_reused_and_percent_never_stored(ws_env):
     assert st_beta.too_long == 0 and st_beta.too_long_texts == []
     assert "max_chars" not in ws.memory.get("happy beta")
     assert ws.effective_limit("happy alpha") == 10
-    assert ws.effective_limit("happy beta") == limit_for("happy beta", cfg["length_percent"])
+    assert ws.effective_limit("happy beta") == limit_for("happy beta", cfg["length_tiers"])
 
 
 def test_cli_length_flags_and_done_output(ws_env, capsys):
@@ -512,7 +611,7 @@ def test_cli_length_flags_and_done_output(ws_env, capsys):
     # Run with --max-length-percent 20 on Alpha Mod -> "happy alpha" is too long -> Done line reports it
     cli.main(["translate", "rimworld", "--mods", "Alpha Mod", "--max-length-percent", "20"])
     out = capsys.readouterr().out
-    assert "length limit: source + 20 %" in out
+    assert "length limit: +20 %" in out
     done_line = next(line for line in out.splitlines() if line.startswith("Done:"))
     assert ", 1 too long (over their length limit)" in done_line
 
@@ -524,3 +623,45 @@ def test_cli_length_flags_and_done_output(ws_env, capsys):
     done_line2 = next(line for line in out2.splitlines() if line.startswith("Done:"))
     assert "too long" not in done_line2
     assert sent[0][0] == PROMPT.format(language="German", audience="adult game")
+
+
+def test_selection_src_min_src_max_and_cli_flags(ws_env, capsys, tmp_path):
+    ws, cfg, sent = ws_env
+    mem = TranslationMemory(str(tmp_path / "sel.json"), "de")
+    units = _units("Save", "ab\r\ncd", "medium label", "A much longer description sentence.")
+    # Normalized lengths: "Save"=4, "ab\r\ncd"=5, "medium label"=12, "A much longer..."=35
+    assert mem.select(units, Selection(src_max=5), "m") == ["Save", "ab\r\ncd"]
+    assert mem.select(units, Selection(src_min=5, src_max=12), "m") == ["ab\r\ncd", "medium label"]
+    assert mem.select(units, Selection(src_min=13), "m") == ["A much longer description sentence."]
+    assert mem.select(units, Selection(src_min=20, src_max=10), "m") == []
+
+    # Selection.retry keeps src_min / src_max None
+    retry_sel = Selection.retry(["Save", "A much longer description sentence."])
+    assert retry_sel.src_min is None and retry_sel.src_max is None
+    assert mem.select(units, retry_sel, "m") == ["Save", "A much longer description sentence."]
+
+    # CLI flags --min-chars / --max-chars map onto Selection and restrict translated strings
+    parser = cli.build_parser()
+    parsed = parser.parse_args(["translate", "rimworld", "--min-chars", "10", "--max-chars", "20"])
+    sel = cli.selection_from_args(parsed, cfg)
+    assert sel.src_min == 10 and sel.src_max == 20
+
+    # Alpha Mod lengths: "happy alpha" (11), "Hello {0} from alpha" (20),
+    # "I feel good about alpha." (24), "[INITIATOR_nameDef] waved at alpha." (35)
+    assert ws.strings_for(Selection(packages=["Alpha Mod"], src_max=15), "hub") == ["happy alpha"]
+    cli.main(["translate", "rimworld", "--mods", "Alpha Mod", "--max-chars", "15"])
+    out = capsys.readouterr().out
+    assert "length limit: ≤ 20 chars: +30 % (min +3); longer: +40 % (min +3)" in out
+    assert "Done: 1 translated" in out
+    ws_reloaded = Workspace(cfg, "rimworld")
+    assert ws_reloaded.memory.status("happy alpha") == TRANSLATED
+    assert ws_reloaded.memory.status("Hello {0} from alpha") == OPEN
+
+    sent.clear()
+    cli.main(["translate", "rimworld", "--mods", "Alpha Mod", "--min-chars", "20", "--max-chars", "24"])
+    out2 = capsys.readouterr().out
+    assert "Done: 2 translated" in out2
+    ws_reloaded2 = Workspace(cfg, "rimworld")
+    assert ws_reloaded2.memory.status("Hello {0} from alpha") == TRANSLATED
+    assert ws_reloaded2.memory.status("I feel good about alpha.") == TRANSLATED
+    assert ws_reloaded2.memory.status("[INITIATOR_nameDef] waved at alpha.") == OPEN

@@ -99,7 +99,8 @@ def selection_from_args(a, cfg=None) -> Selection:
               "(--status translated).", file=sys.stderr)
     else:
         statuses = set(TODO)
-    return Selection(statuses, models, _split(a.mods) or None, bool(a.include_reviewed), refused_by=refused_by)
+    return Selection(statuses, models, _split(a.mods) or None, bool(a.include_reviewed), refused_by=refused_by,
+                     src_min=getattr(a, "min_chars", None), src_max=getattr(a, "max_chars", None))
 
 
 def _retry_hint(a, provider: str) -> str:
@@ -113,6 +114,10 @@ def _retry_hint(a, provider: str) -> str:
         parts.append("--include-reviewed")
     if a.mods:
         parts += ["--mods", a.mods]
+    if getattr(a, "min_chars", None) is not None:
+        parts += ["--min-chars", str(a.min_chars)]
+    if getattr(a, "max_chars", None) is not None:
+        parts += ["--max-chars", str(a.max_chars)]
     return " ".join(p if p == "OTHER" else shlex.quote(p) for p in parts)
 
 
@@ -130,16 +135,16 @@ def cmd_translate(cfg, a):
     sel = selection_from_args(a, cfg)
     name = ws.provider_info(provider).name
     if getattr(a, "no_length_limit", False):
-        length_percent: int | None | object = None
+        length_rule: object = None
     elif getattr(a, "max_length_percent", None) is not None:
-        length_percent = a.max_length_percent
+        length_rule = a.max_length_percent
     else:
-        length_percent = _CFG
-    n, batches, avg, _ = ws.batch_plan(sel, name, a.tokens, length_percent=length_percent)
+        length_rule = _CFG
+    n, batches, avg, _ = ws.batch_plan(sel, name, a.tokens, length_rule=length_rule)
     if n:
         print(f"{n} texts -> ~{batches} batches of ~{avg:g} texts")
     try:
-        st = ws.translate(name, sel, max_batches=a.max, batch_tokens=a.tokens, length_percent=length_percent)
+        st = ws.translate(name, sel, max_batches=a.max, batch_tokens=a.tokens, length_rule=length_rule)
     except AuthError as e:
         extra = f"\nKeyring error: {secrets.last_error}" if secrets.last_error else ""
         raise WorkspaceError(f"{e}{extra}\nSet the key: lokingual key set {name}") from None
@@ -373,6 +378,8 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--include-reviewed", action="store_true",
                    help="allow re-translating hand-reviewed strings (status 'reviewed')")
     x.add_argument("--mods", help="comma separated package names or folder names")
+    x.add_argument("--min-chars", type=int, metavar="N", help="only strings with at least N source characters")
+    x.add_argument("--max-chars", type=int, metavar="N", help="only strings with at most N source characters")
     x.add_argument("--max", type=int, help="maximum number of batches (for testing)")
     x.add_argument("--tokens", type=int, help="input token budget per batch")
     g = x.add_mutually_exclusive_group()

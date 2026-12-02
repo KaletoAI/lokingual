@@ -1,4 +1,4 @@
-"""GUI tests for character counts, Too long filter, search scope, length line and manual limits in Review."""
+"""GUI tests for character counts, tiered limits, Too long filter, source-length filter and manual limits in Review."""
 from __future__ import annotations
 
 import os
@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QFormLayout, QMessageBox
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import lokingual.gui.main_window as mw
-from lokingual.core.length import DEFAULT_PERCENT, limit_for
+from lokingual.core.length import DEFAULT_TIERS, limit_for, limit_from_count, tiers_to_config
 from lokingual.core.memory import FAILED, REFUSED, STALE, TRANSLATED, TranslationMemory
 from lokingual.gui.review_window import (
     ALL,
@@ -144,25 +144,47 @@ def test_columns_headers_alignment_and_numeric_sort(qtbot, workspace, monkeypatc
 
 
 # ---------------------------------------------------------------- row_limit parity, colour & tooltip
-def test_row_limit_matches_workspace_effective_limit_and_cell_colour_tooltip(qapp, qtbot, workspace, monkeypatch):
+def test_row_limit_parity_0_to_300_and_cell_colour_tooltip(qapp, qtbot, workspace, monkeypatch):
+    # Exact parity between ReviewModel.row_limit and core limit_for for lengths 0..300
+    range_rows = [{"source": "a" * n, "src_chars": n, "translation": "t", "dst_chars": 1,
+                   "max_chars": None, "status": "translated", "model": "m", "packages": ["P"]}
+                  for n in range(301)]
+    rm = ReviewModel(range_rows)
+    for tiers in (
+        DEFAULT_TIERS,
+        ((5, 20, 4), (20, 30, 3), (80, 35, 6), (None, 45, 3)),
+        ((None, 0, 0),),
+    ):
+        rm.set_length_rule(True, tiers)
+        for n in range(301):
+            expected = limit_for("a" * n, tiers)
+            assert rm.row_limit(n) == expected == limit_from_count(n, tiers)
+
     monkeypatch.setattr(ReviewWindow, "_ask_unsaved", lambda self: "discard")
     mem = workspace.memory
-    # "happy alpha" = 11 chars -> +30 % limit = ceil(14.3) = 15
-    # "happy beta"  = 10 chars -> +30 % limit = ceil(13.0) = 13
+    # "happy alpha" = 11 chars (<= 20) -> +30 %, min +3 -> 15
+    # "happy beta"  = 10 chars (<= 20) -> +30 %, min +3 -> 13
+    # "Hello {0} from beta" = 19 chars (<= 20) -> +30 %, min +3 -> 25
+    # "I feel good about beta." = 23 chars (> 20) -> +40 %, min +3 -> 33
     mem.set("happy alpha", "x" * 16, TRANSLATED, "m", "p")           # 16 > 15: too long
     mem.set("happy beta", "y" * 13, TRANSLATED, "m", "p")            # 13 <= 13: fits
     mem.set("I feel good about alpha.", "z" * 14, TRANSLATED, "m", "p")
     mem.set_max_chars("I feel good about alpha.", 12)                # 14 > 12 (manual): too long
+    mem.set("I feel good about beta.", "w" * 33, TRANSLATED, "m", "p")  # 33 <= 33: fits
     mem.save()
 
     apply_theme(qapp, "light")
     w = ReviewWindow(workspace, None)
     qtbot.addWidget(w)
 
-    # Compare model.row_limit with Workspace.effective_limit across settings
-    for enabled, pct in ((True, 30), (True, 0), (True, 75), (False, 30)):
+    # Compare model.row_limit with Workspace.effective_limit across tier configs
+    for enabled, tiers in (
+        (True, DEFAULT_TIERS),
+        (True, ((12, 0, 0), (None, 75, 5))),
+        (False, DEFAULT_TIERS),
+    ):
         workspace.cfg["length_limit"] = enabled
-        workspace.cfg["length_percent"] = pct
+        workspace.cfg["length_tiers"] = tiers_to_config(tiers)
         w.model.set_length_rule(*workspace.length_settings())
         for i in range(w.model.rowCount()):
             r = w.model.row_dict(i)
@@ -170,21 +192,23 @@ def test_row_limit_matches_workspace_effective_limit_and_cell_colour_tooltip(qap
             assert w.model.row_limit(r) == workspace.effective_limit(src, mem.get(src))
             assert w.model.row_limit(i) == w.model.row_limit(r)
 
-    # Restore default (True, 30)
+    # Restore default
     workspace.cfg["length_limit"] = True
-    workspace.cfg["length_percent"] = 30
-    w.model.set_length_rule(True, 30)
+    workspace.cfg["length_tiers"] = tiers_to_config(DEFAULT_TIERS)
+    w.model.set_length_rule(True, DEFAULT_TIERS)
 
     by_src = {w.model.row_dict(i)["source"]: i for i in range(w.model.rowCount())}
     idx_long = w.model.index(by_src["happy alpha"], COL_DST_CHARS)
     idx_ok = w.model.index(by_src["happy beta"], COL_DST_CHARS)
     idx_manual = w.model.index(by_src["I feel good about alpha."], COL_DST_CHARS)
-    idx_open = w.model.index(by_src["I feel good about beta."], COL_DST_CHARS)
+    idx_longer_tier = w.model.index(by_src["I feel good about beta."], COL_DST_CHARS)
+    idx_open = w.model.index(by_src["Hello {0} from beta"], COL_DST_CHARS)
 
     assert w.model.too_long(by_src["happy alpha"]) is True
     assert w.model.too_long(by_src["happy beta"]) is False
     assert w.model.too_long(by_src["I feel good about alpha."]) is True
     assert w.model.too_long(by_src["I feel good about beta."]) is False
+    assert w.model.too_long(by_src["Hello {0} from beta"]) is False
 
     # ForegroundRole follows active theme error token
     assert idx_long.data(Qt.ItemDataRole.ForegroundRole).color().name() == LIGHT.error
@@ -195,9 +219,10 @@ def test_row_limit_matches_workspace_effective_limit_and_cell_colour_tooltip(qap
     apply_theme(qapp, "dark")
     assert idx_long.data(Qt.ItemDataRole.ForegroundRole).color().name() == DARK.error
 
-    # ToolTipRole explains percent rule vs manual limit
-    assert idx_long.data(Qt.ItemDataRole.ToolTipRole) == "16 of max 15 characters (source + 30 %)"
-    assert idx_ok.data(Qt.ItemDataRole.ToolTipRole) == "13 of max 13 characters (source + 30 %)"
+    # ToolTipRole explains matched tier rule vs manual limit
+    assert idx_long.data(Qt.ItemDataRole.ToolTipRole) == "16 of max 15 characters (≤ 20 chars: +30 % (min +3))"
+    assert idx_ok.data(Qt.ItemDataRole.ToolTipRole) == "13 of max 13 characters (≤ 20 chars: +30 % (min +3))"
+    assert idx_longer_tier.data(Qt.ItemDataRole.ToolTipRole) == "33 of max 33 characters (longer: +40 % (min +3))"
     assert idx_manual.data(Qt.ItemDataRole.ToolTipRole) == "14 of max 12 characters (manual limit)"
     assert idx_open.data(Qt.ItemDataRole.ToolTipRole) is None
     apply_theme(qapp, "system")
@@ -207,7 +232,7 @@ def test_row_limit_matches_workspace_effective_limit_and_cell_colour_tooltip(qap
 def test_too_long_status_filter_and_save_manual_edit(window, workspace):
     mem = workspace.memory
     mem.set("happy alpha", "x" * 20, TRANSLATED, "m")                # 20 > 15: too long
-    mem.set("happy beta", "y" * 10, TRANSLATED, "m")                 # 10 <= 15: ok
+    mem.set("happy beta", "y" * 10, TRANSLATED, "m")                 # 10 <= 13: ok
     mem.set("I feel good about alpha.", "z" * 90, FAILED, "m")       # failed (no translation, only last_output)
     mem.set("I feel good about beta.", "I'm sorry " * 10, REFUSED, "m")
     e_stale = mem.entries.setdefault("stale_chk", {"src": "Hello {0} from alpha", "status": STALE, "suggestion": "s" * 90})
@@ -243,6 +268,59 @@ def test_too_long_status_filter_and_save_manual_edit(window, workspace):
     assert _visible_sources(window) == ["happy beta"]
 
 
+# ---------------------------------------------------------------- source-length filter + search
+def test_review_source_length_filter_and_combination_with_search(qtbot, workspace, monkeypatch):
+    monkeypatch.setattr(ReviewWindow, "_ask_unsaved", lambda self: "discard")
+    workspace.memory.set("happy alpha", "sonnig kurz", TRANSLATED, "m")
+    workspace.memory.set("I feel good about beta.", "sonnig lang", TRANSLATED, "m")
+    workspace.memory.save()
+
+    w = ReviewWindow(workspace, None)
+    qtbot.addWidget(w)
+
+    for spin in (w.src_min_spin, w.src_max_spin):
+        assert spin.minimum() == 0
+        assert spin.specialValueText() == "any"
+        assert spin.suffix() == " chars"
+        assert spin.value() == 0
+    assert w.proxy.rowCount() == 8
+
+    # Fast path stays untouched when length filter is inactive (0, 0)
+    assert w.model._haystack is None
+    w.search_edit.setText("sonnig")
+    assert w.model._haystack is not None
+    assert set(_visible_sources(w)) == {"happy alpha", "I feel good about beta."}
+    w.search_edit.clear()
+
+    # Upper bound only: <= 11 chars -> "happy alpha" (11) and "happy beta" (10)
+    w.src_max_spin.setValue(11)
+    assert set(_visible_sources(w)) == {"happy alpha", "happy beta"}
+
+    # Combined with search: "sonnig" AND <= 11 chars -> only "happy alpha"
+    w.search_edit.setText("sonnig")
+    assert _visible_sources(w) == ["happy alpha"]
+
+    # Range 20..24 chars + search cleared -> "Hello {0} from alpha" (20),
+    # "I feel good about beta." (23), "I feel good about alpha." (24)
+    w.search_edit.clear()
+    w.src_min_spin.setValue(20)
+    w.src_max_spin.setValue(24)
+    assert set(_visible_sources(w)) == {
+        "Hello {0} from alpha",
+        "I feel good about beta.",
+        "I feel good about alpha.",
+    }
+
+    # Range 20..24 chars combined with search "sonnig" -> only "I feel good about beta."
+    w.search_edit.setText("sonnig")
+    assert _visible_sources(w) == ["I feel good about beta."]
+
+    # Clearing both spinboxes back to 0 ("any") restores search-only match set
+    w.src_min_spin.setValue(0)
+    w.src_max_spin.setValue(0)
+    assert set(_visible_sources(w)) == {"happy alpha", "I feel good about beta."}
+
+
 # ---------------------------------------------------------------- search scope & QSettings
 def test_search_scope_fast_and_filtered_paths_caches_and_qsettings(qtbot, workspace, monkeypatch):
     monkeypatch.setattr(ReviewWindow, "_ask_unsaved", lambda self: "discard")
@@ -268,7 +346,7 @@ def test_search_scope_fast_and_filtered_paths_caches_and_qsettings(qtbot, worksp
     assert w.model._src_haystack is None
     assert w.model._dst_haystack is None
 
-    # Fast path (status=All, no package/model filter): "alpha" is in 4 sources AND in "happy beta"'s translation
+    # Fast path (status=All, no package/model/length filter): "alpha" is in 4 sources AND in "happy beta"'s translation
     w.search_edit.setText("alpha")
     assert w.model._haystack is not None and w.model._src_haystack is None and w.model._dst_haystack is None
     assert set(_visible_sources(w)) == {
@@ -342,7 +420,7 @@ def test_editor_length_line_live_update_prefill_and_clear_limit(window, workspac
     labels = _form_labels(window._editor_form)
     assert labels[:3] == ["Source:", "Translation:", "Length:"]
 
-    # "happy alpha" = 11 chars -> +30 % = 15 chars
+    # "happy alpha" = 11 chars -> +30 % (min +3) = 15 chars
     _select_source(window, "happy alpha")
     assert window.limit_spin.minimum() == 1 and window.limit_spin.maximum() == 100_000
     assert window.limit_spin.suffix() == " chars"
@@ -369,21 +447,24 @@ def test_editor_length_line_live_update_prefill_and_clear_limit(window, workspac
     assert window.length_label.property("role") == "muted"
     window.translation_edit.setPlainText("")
 
-    # Disabled length limit in settings: length line says "no limit", spinbox still prefills source + 30 %
+    # Disabled length limit in settings: length line says "no limit", spinbox prefills DEFAULT_TIERS
     workspace.cfg["length_limit"] = False
-    workspace.cfg["length_percent"] = 80
+    workspace.cfg["length_tiers"] = [{"up_to": None, "percent": 80, "min_extra": 10}]
     window.reload_from_memory()
-    _select_source(window, "I feel good about alpha.")  # 24 chars -> +30 % = ceil(31.2) = 32
+    _select_source(window, "I feel good about alpha.")  # 24 chars -> DEFAULT_TIERS (+40 %, min +3) = 34
     assert window.length_label.text() == "Source 24 · Translation 0 · no limit"
     assert window.length_label.property("role") == "muted"
-    assert window.limit_spin.value() == limit_for("I feel good about alpha.", DEFAULT_PERCENT) == 32
+    assert window.limit_spin.value() == limit_for("I feel good about alpha.", DEFAULT_TIERS) == 34
     window.translation_edit.setPlainText("x" * 200)
     assert window.length_label.property("role") == "muted"
     window.translation_edit.setPlainText("")
 
-    # Re-enable with +50 % -> spinbox prefills source + 50 % (ceil(11 * 1.5) = 17)
+    # Re-enable with custom tiers -> reload_from_memory reacts to changed tiers (11 * 1.5 = 16.5 -> 17)
     workspace.cfg["length_limit"] = True
-    workspace.cfg["length_percent"] = 50
+    workspace.cfg["length_tiers"] = [
+        {"up_to": 20, "percent": 50, "min_extra": 3},
+        {"up_to": None, "percent": 60, "min_extra": 5},
+    ]
     window.reload_from_memory()
     _select_source(window, "happy alpha")
     assert window.limit_spin.value() == 17
@@ -400,13 +481,21 @@ def test_editor_length_line_live_update_prefill_and_clear_limit(window, workspac
     assert window.length_label.text() == "Source 11 · Translation 14 / max 12 (manual)"
     assert window.length_label.property("role") == "error"
 
-    # Clear limit removes max_chars, saves memory, falls back to +50 % (= 17)
+    # Clear limit removes max_chars, saves memory, falls back to custom tier (+50 % = 17)
     window.clear_limit_btn.click()
     assert window.clear_limit_btn.isHidden()
     assert window.limit_spin.value() == 17
     assert window.length_label.text() == "Source 11 · Translation 14 / max 17"
     assert window.length_label.property("role") == "muted"
     assert "max_chars" not in TranslationMemory(workspace.memory.path, "de").get("happy alpha")
+
+    # reload_from_memory re-filters TOO_LONG when tiers tighten
+    window.status_combo.setCurrentIndex(window.status_combo.findData(TOO_LONG))
+    assert _visible_sources(window) == []
+    workspace.cfg["length_tiers"] = [{"up_to": None, "percent": 0, "min_extra": 0}]
+    window.reload_from_memory()
+    assert _visible_sources(window) == ["happy alpha"]
+    window.status_combo.setCurrentIndex(window.status_combo.findData(ALL))
 
     # Controls disabled when no row is shown
     window.search_edit.setText("no_matching_row_anywhere")
@@ -515,7 +604,7 @@ def test_fast_search_scopes_and_too_long_on_many_rows(qtbot):
     ]
     t0 = time.perf_counter()
     model = ReviewModel(rows)
-    model.set_length_rule(True, 30)
+    model.set_length_rule(True, DEFAULT_TIERS)
     proxy = ReviewFilter()
     proxy.setSourceModel(model)
 
@@ -537,4 +626,3 @@ def test_fast_search_scopes_and_too_long_on_many_rows(qtbot):
     model.update_row(1, max_chars=3)
     assert proxy.rowCount() == 1
     assert time.perf_counter() - t0 < 3.0
-

@@ -49,6 +49,8 @@ class Selection:
     ``texts``: optional set of source texts to restrict to (e.g. the strings refused in a run).
     ``refused_by``: optional set of models; only entries one of them has refused (persistent
     counterpart of ``texts`` for "retry what model X refused", e.g. from the CLI).
+    ``src_min`` / ``src_max``: optional inclusive source-length bounds in characters (by
+    ``count_chars(source)``).
     A text a model has refused before is never sent to that same model again."""
     statuses: set = field(default_factory=lambda: set(TODO))
     models: set | None = None
@@ -56,6 +58,8 @@ class Selection:
     include_reviewed: bool = False
     texts: set | None = None
     refused_by: set | None = None
+    src_min: int | None = None
+    src_max: int | None = None
 
     @classmethod
     def retry(cls, texts: Iterable[str], include_reviewed: bool = False, packages=None) -> "Selection":
@@ -333,6 +337,7 @@ class TranslationMemory:
         """Unique source texts of ``units`` that ``selection`` sends to ``model``.
         Units marked ``translatable=False`` are never selected."""
         selection = selection or Selection()
+        src_min, src_max = selection.src_min, selection.src_max
         out, seen = [], set()
         for u in units:
             if not u.translatable or u.source in seen:
@@ -340,6 +345,10 @@ class TranslationMemory:
             seen.add(u.source)
             if selection.texts is not None and u.source not in selection.texts:
                 continue
+            if src_min is not None or src_max is not None:
+                n = count_chars(u.source)
+                if (src_min is not None and n < src_min) or (src_max is not None and n > src_max):
+                    continue
             if selection.matches(self.get(u.source), model):
                 out.append(u.source)
         return out

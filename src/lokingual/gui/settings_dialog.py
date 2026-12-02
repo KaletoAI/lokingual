@@ -21,7 +21,7 @@ import math
 from decimal import Decimal
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtGui import QBrush, QColor, QIcon, QKeyEvent
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
@@ -33,7 +33,10 @@ from ..core import reasoning
 from ..core import secrets as keystore
 from ..core.config import Config, clean_context, clean_price, duplicate_name, is_legacy_provider, \
     make_provider, short_model, split_legacy_provider
-from ..core.length import DEFAULT_PERCENT
+from ..core.length import (
+    DEFAULT_TIERS, MIN_EXTRA_MAX, MIN_EXTRA_MIN, PERCENT_MAX, PERCENT_MIN, UP_TO_MAX, UP_TO_MIN,
+    Tier, clean_tiers, tiers_to_config,
+)
 from ..plugins import load_plugins
 from ..core.llm import ModelInfo, OpenAICompatible
 from ..core.workspace import LANG_NAMES
@@ -45,10 +48,10 @@ from .workers import Job
 
 BATCH_MIN, BATCH_MAX = 200, 20000
 DEFAULT_BATCH = 2000
-LENGTH_MIN, LENGTH_MAX = 0, 500
+LENGTH_MIN, LENGTH_MAX = PERCENT_MIN, PERCENT_MAX
 LENGTH_TOOLTIP = ("Every text is sent to the model with this character limit (initial translation and "
                   "re-translation). Translations that are still longer are kept and marked as too long in "
-                  "the review.")
+                  "the review. Short texts are usually UI labels: give them their own tier.")
 # provider settings edited by the form; others (reasoning, request_extra, …) are kept
 FORM_KEYS = ("url", "model", "price", "context", "batch_tokens")
 DUPLICATE_DROPS = ("reasoning",)                          # not copied by "Duplicate" (tested for another model)
@@ -1368,6 +1371,7 @@ class GamesTab(QWidget):
 
 class GeneralTab(QWidget):
     APPEARANCE_CHOICES = (("system", "Follow system"), ("light", "Light"), ("dark", "Dark"))
+    TIER_HEADERS = ("Up to (chars)", "+ %", "Min + chars")
 
     def __init__(self, draft: dict, plugins: dict, parent=None, on_theme_preview=None):
         super().__init__(parent)
@@ -1387,20 +1391,45 @@ class GeneralTab(QWidget):
         self.batch_spin.setValue(int(draft.get("batch_tokens", 2000)))
         raw_limit = draft.get("length_limit", True)
         limit_on = raw_limit if isinstance(raw_limit, bool) else bool(raw_limit)
-        self.length_check = QCheckBox("Limit translations to the source length +")
+        self.length_check = QCheckBox("Limit translation length")
         self.length_check.setChecked(limit_on)
         self.length_check.setToolTip(LENGTH_TOOLTIP)
-        self.length_spin = QSpinBox()
-        self.length_spin.setRange(LENGTH_MIN, LENGTH_MAX)
-        self.length_spin.setSuffix(" %")
-        self.length_spin.setValue(self._clean_percent(draft.get("length_percent", DEFAULT_PERCENT)))
-        self.length_spin.setEnabled(limit_on)
-        self.length_spin.setToolTip(LENGTH_TOOLTIP)
-        self.length_check.toggled.connect(self.length_spin.setEnabled)
-        length_row = QHBoxLayout()
-        length_row.addWidget(self.length_check)
-        length_row.addWidget(self.length_spin)
-        length_row.addStretch(1)
+        self.tiers_table = QTableWidget(0, len(self.TIER_HEADERS))
+        self.tiers_table.setHorizontalHeaderLabels(list(self.TIER_HEADERS))
+        self.tiers_table.verticalHeader().setVisible(False)
+        self.tiers_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tiers_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.tiers_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.tiers_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.tiers_table.setMaximumWidth(460)
+        self.tiers_table.setToolTip(LENGTH_TOOLTIP)
+        self.tiers_table.itemSelectionChanged.connect(self._update_tier_buttons)
+        self.add_tier_btn = QPushButton("Add tier")
+        self.remove_tier_btn = QPushButton("Remove tier")
+        for b in (self.add_tier_btn, self.remove_tier_btn):
+            b.setAutoDefault(False)
+            b.setDefault(False)
+        _fit(self.add_tier_btn, self.remove_tier_btn)
+        self.add_tier_btn.clicked.connect(self.add_tier)
+        self.remove_tier_btn.clicked.connect(self.remove_tier)
+        self.tiers_warning = QLabel()
+        self.tiers_warning.setWordWrap(True)
+        self.tiers_warning.setTextFormat(Qt.TextFormat.PlainText)
+        set_role(self.tiers_warning, "warning")
+        self.tiers_warning.hide()
+        self.length_check.toggled.connect(self._on_length_toggled)
+        self._set_tiers(clean_tiers(draft.get("length_tiers", DEFAULT_TIERS)))
+        self._on_length_toggled(limit_on)
+        btn_row = QHBoxLayout()
+        btn_row.addWidget(self.add_tier_btn)
+        btn_row.addWidget(self.remove_tier_btn)
+        btn_row.addStretch(1)
+        length_box = QVBoxLayout()
+        length_box.setContentsMargins(0, 0, 0, 0)
+        length_box.addWidget(self.length_check)
+        length_box.addWidget(self.tiers_table)
+        length_box.addLayout(btn_row)
+        length_box.addWidget(self.tiers_warning)
         self.theme_combo = QComboBox()
         for mode, label in self.APPEARANCE_CHOICES:
             self.theme_combo.addItem(label, mode)
@@ -1410,8 +1439,137 @@ class GeneralTab(QWidget):
         form = QFormLayout(self)
         form.addRow("Target language:", self.lang_combo)
         form.addRow("Batch size:", self.batch_spin)
-        form.addRow("Max length:", length_row)
+        form.addRow("Max length:", length_box)
         form.addRow("Appearance:", self.theme_combo)
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if event.type() in (QEvent.Type.FocusIn, QEvent.Type.MouseButtonPress):
+            for r in range(self.tiers_table.rowCount()):
+                for c in range(self.tiers_table.columnCount()):
+                    if self.tiers_table.cellWidget(r, c) is obj:
+                        if self.tiers_table.currentRow() != r:
+                            self.tiers_table.selectRow(r)
+                        break
+        return super().eventFilter(obj, event)
+
+    def _on_length_toggled(self, on: bool) -> None:
+        self.tiers_table.setEnabled(on)
+        self.add_tier_btn.setEnabled(on)
+        self._update_tier_buttons()
+
+    def _can_remove_tier(self) -> bool:
+        n = self.tiers_table.rowCount()
+        row = self.tiers_table.currentRow()
+        return n > 1 and 0 <= row < n - 1
+
+    def _update_tier_buttons(self) -> None:
+        self.remove_tier_btn.setEnabled(self.length_check.isChecked() and self._can_remove_tier())
+
+    def _update_table_height(self) -> None:
+        hdr_h = self.tiers_table.horizontalHeader().sizeHint().height()
+        row_h = max(self.tiers_table.verticalHeader().defaultSectionSize(), 30)
+        self.tiers_table.verticalHeader().setDefaultSectionSize(row_h)
+        visible = max(1, min(self.tiers_table.rowCount(), 6))
+        h = hdr_h + row_h * visible + 2 * self.tiers_table.frameWidth() + 4
+        self.tiers_table.setMinimumHeight(h)
+        self.tiers_table.setMaximumHeight(h)
+
+    def _set_tiers(self, tiers: list[Tier] | tuple[Tier, ...], select_row: int | None = None) -> None:
+        self.tiers_table.setRowCount(0)
+        self.tiers_table.setRowCount(len(tiers))
+        for r, (up_to, pct, min_extra) in enumerate(tiers):
+            if up_to is None:
+                item = QTableWidgetItem("longer")
+                item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                self.tiers_table.setItem(r, 0, item)
+            else:
+                up_spin = QSpinBox()
+                up_spin.setRange(UP_TO_MIN, UP_TO_MAX)
+                up_spin.setValue(up_to)
+                up_spin.installEventFilter(self)
+                up_spin.valueChanged.connect(lambda _v: self._on_tiers_edited())
+                self.tiers_table.setCellWidget(r, 0, up_spin)
+            pct_spin = QSpinBox()
+            pct_spin.setRange(PERCENT_MIN, PERCENT_MAX)
+            pct_spin.setSuffix(" %")
+            pct_spin.setValue(pct)
+            pct_spin.installEventFilter(self)
+            pct_spin.valueChanged.connect(lambda _v: self._on_tiers_edited())
+            self.tiers_table.setCellWidget(r, 1, pct_spin)
+            min_spin = QSpinBox()
+            min_spin.setRange(MIN_EXTRA_MIN, MIN_EXTRA_MAX)
+            min_spin.setValue(min_extra)
+            min_spin.installEventFilter(self)
+            min_spin.valueChanged.connect(lambda _v: self._on_tiers_edited())
+            self.tiers_table.setCellWidget(r, 2, min_spin)
+        self._update_table_height()
+        if select_row is None:
+            select_row = max(0, len(tiers) - 2) if len(tiers) > 1 else 0
+        if len(tiers):
+            self.tiers_table.selectRow(max(0, min(select_row, len(tiers) - 1)))
+        self._update_tier_buttons()
+        self._update_duplicate_warning()
+
+    def raw_tiers(self) -> list[Tier]:
+        out: list[Tier] = []
+        for r in range(self.tiers_table.rowCount()):
+            up_w = self.tiers_table.cellWidget(r, 0)
+            pct_w = self.tiers_table.cellWidget(r, 1)
+            min_w = self.tiers_table.cellWidget(r, 2)
+            up_to = up_w.value() if isinstance(up_w, QSpinBox) else None
+            pct = pct_w.value() if isinstance(pct_w, QSpinBox) else 0
+            min_extra = min_w.value() if isinstance(min_w, QSpinBox) else 0
+            out.append((up_to, pct, min_extra))
+        return out
+
+    def duplicate_up_tos(self) -> list[int]:
+        seen: set[int] = set()
+        dups: list[int] = []
+        for up_to, _, _ in self.raw_tiers():
+            if up_to is None:
+                continue
+            if up_to in seen and up_to not in dups:
+                dups.append(up_to)
+            seen.add(up_to)
+        return dups
+
+    def _update_duplicate_warning(self) -> bool:
+        dups = self.duplicate_up_tos()
+        if dups:
+            vals = ", ".join(str(v) for v in dups)
+            self.tiers_warning.setText(
+                f"Duplicate 'Up to' value ({vals} chars) – give each tier a distinct character count."
+            )
+            self.tiers_warning.setVisible(True)
+            return False
+        self.tiers_warning.clear()
+        self.tiers_warning.setVisible(False)
+        return True
+
+    def _on_tiers_edited(self) -> None:
+        self._update_duplicate_warning()
+
+    def add_tier(self) -> None:
+        cur = self.raw_tiers()
+        if not cur:
+            cur = list(DEFAULT_TIERS)
+        open_tier = cur[-1]
+        bounded = cur[:-1]
+        if bounded and bounded[-1][0] is not None:
+            prev_up, prev_pct, prev_min = bounded[-1]
+            new_tier: Tier = (min(UP_TO_MAX, prev_up + 20), prev_pct, prev_min)
+        else:
+            new_tier = (20, open_tier[1], open_tier[2])
+        self._set_tiers([*bounded, new_tier, open_tier], select_row=len(bounded))
+
+    def remove_tier(self) -> None:
+        if not self._can_remove_tier():
+            return
+        row = self.tiers_table.currentRow()
+        cur = self.raw_tiers()
+        del cur[row]
+        next_sel = min(row, len(cur) - 2) if len(cur) > 1 else 0
+        self._set_tiers(cur, select_row=next_sel)
 
     def _on_theme_changed(self, _index: int = 0) -> None:
         mode = self.theme_combo.currentData() or "system"
@@ -1431,24 +1589,20 @@ class GeneralTab(QWidget):
                 langs.setdefault(code, name)
         return langs
 
-    @staticmethod
-    def _clean_percent(value) -> int:
-        if isinstance(value, bool):
-            return DEFAULT_PERCENT
-        try:
-            n = int(value)
-        except (TypeError, ValueError, OverflowError):
-            return DEFAULT_PERCENT
-        return max(LENGTH_MIN, min(LENGTH_MAX, n))
-
-    def write_back(self) -> None:
+    def write_back(self) -> bool:
+        if not self._update_duplicate_warning():
+            return False
         code = self.lang_combo.currentData()
         if code:
             self.draft["target_language"] = code
         self.draft["batch_tokens"] = self.batch_spin.value()
         self.draft["length_limit"] = self.length_check.isChecked()
-        self.draft["length_percent"] = self.length_spin.value()
+        cleaned = clean_tiers(self.raw_tiers())
+        self.draft["length_tiers"] = tiers_to_config(cleaned)
+        self.draft.pop("length_percent", None)
         self.draft["theme"] = self.theme_combo.currentData() or "system"
+        self._set_tiers(cleaned)
+        return True
 
 
 def _migrate_draft(draft: dict) -> dict[str, str]:
@@ -1530,7 +1684,9 @@ class SettingsDialog(QDialog):
         """The provider's "default" batch text follows the (unsaved) General batch size."""
         self.draft["batch_tokens"] = self.general_tab.batch_spin.value()
         self.draft["length_limit"] = self.general_tab.length_check.isChecked()
-        self.draft["length_percent"] = self.general_tab.length_spin.value()
+        if self.general_tab._update_duplicate_warning():
+            self.draft["length_tiers"] = tiers_to_config(self.general_tab.raw_tiers())
+            self.draft.pop("length_percent", None)
         self.providers_tab._update_batch_default()
 
     def active_jobs(self) -> list[Job]:
@@ -1620,8 +1776,10 @@ class SettingsDialog(QDialog):
         if tab.form_dirty() and not tab.apply_form():
             self.tabs.setCurrentWidget(tab)
             return False
+        if not self.general_tab.write_back():
+            self.tabs.setCurrentWidget(self.general_tab)
+            return False
         self.games_tab.write_back()
-        self.general_tab.write_back()
         for data in self.draft.get("providers", {}).values():
             if isinstance(data, dict):
                 for key in OBSOLETE_KEYS:

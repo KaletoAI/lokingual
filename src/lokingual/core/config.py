@@ -11,6 +11,7 @@ import sys
 from urllib.parse import urlsplit
 
 from .errors import CREDENTIALS_IN_URL_MSG, LokingualError
+from .length import DEFAULT_TIERS, tiers_to_config
 
 APP = "lokingual"
 _LANG_RE = re.compile(r"\A[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*\Z")
@@ -50,8 +51,8 @@ def data_dir() -> str:
 DEFAULTS = {
     "target_language": "de",
     "batch_tokens": 2000,
-    "length_limit": True,       # send max translation length (source + length_percent %) per string
-    "length_percent": 30,
+    "length_limit": True,       # send max translation length per string (by source-length tier)
+    "length_tiers": tiers_to_config(DEFAULT_TIERS),
     "theme": "system",
     # name -> {"url": str, "model": str, "price": {"in": float, "out": float} (USD per 1M tokens, optional),
     #          "context": int (optional)}. One provider = one model; the API key lives in the keyring
