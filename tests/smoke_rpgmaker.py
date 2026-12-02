@@ -2,6 +2,7 @@
 
 Usage:
     .venv/bin/python tests/smoke_rpgmaker.py <game_path> [source_language]
+    .venv/bin/python tests/smoke_rpgmaker.py --find <folder>
 """
 from __future__ import annotations
 
@@ -19,9 +20,27 @@ def _preview(text: str, limit: int = 90) -> str:
     return flat if len(flat) <= limit else flat[: limit - 1] + "…"
 
 
+def _find(folder: str) -> int:
+    plugin = RpgMakerPlugin()
+    installs = plugin.find_installs(folder)
+    if not installs:
+        print(f"No RPG Maker games found below: {folder}", file=sys.stderr)
+        return 1
+    print(f"Found {len(installs)} game(s) below {folder}:")
+    for inst in installs:
+        print(f"  {inst.extra.get('title', '')}  |  {inst.version}  |  {inst.path}")
+    return 0
+
+
 def main(argv: list[str]) -> int:
+    if len(argv) >= 2 and argv[1] == "--find":
+        if len(argv) < 3:
+            print("Usage: python tests/smoke_rpgmaker.py --find <folder>", file=sys.stderr)
+            return 2
+        return _find(argv[2])
     if len(argv) < 2:
         print("Usage: python tests/smoke_rpgmaker.py <game_path> [source_language]", file=sys.stderr)
+        print("       python tests/smoke_rpgmaker.py --find <folder>", file=sys.stderr)
         return 2
     game_path = argv[1]
     src_lang = argv[2] if len(argv) > 2 else ""
@@ -38,6 +57,7 @@ def main(argv: list[str]) -> int:
     inst = installs[0]
     langs = source_languages(inst)
     print(f"Detected: {plugin.name} ({inst.version})")
+    print(f"Title:    {inst.extra.get('title', '')}")
     print(f"Root:     {inst.path}")
     print(f"Extra:    {inst.extra}")
     print(f"Source languages: {langs}")

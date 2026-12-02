@@ -369,6 +369,40 @@ def _read_optional(root: str, rel: str) -> bytes | None:
         return None
 
 
+def _peek(root: str, rel: str) -> bytes:
+    """Side-effect-free variant of :func:`_read`: returns the same bytes but never writes
+    (no backup refresh, no manifest update)."""
+    norm, game_path, orig_path = _checked_paths(root, rel)
+    orig_root = os.path.join(root, ORIG_DIR_NAME)
+    if os.path.isdir(orig_root):
+        files, created = _load_manifest_state(root)
+        game_bytes: bytes | None = None
+        if os.path.isfile(game_path) and not os.path.islink(game_path):
+            with open(game_path, "rb") as f:
+                game_bytes = f.read()
+        if norm in created:
+            if game_bytes is not None and files.get(norm) != _sha256_bytes(game_bytes):
+                return game_bytes
+            raise FileNotFoundError(game_path)
+        if os.path.lexists(orig_path):
+            if os.path.islink(orig_path):
+                raise ValueError(f"Refusing to read symlink in backup folder: {orig_path}")
+            if os.path.isfile(orig_path):
+                if game_bytes is not None and files.get(norm) != _sha256_bytes(game_bytes):
+                    return game_bytes
+                with open(orig_path, "rb") as f:
+                    return f.read()
+    with open(game_path, "rb") as f:
+        return f.read()
+
+
+def _peek_optional(root: str, rel: str) -> bytes | None:
+    try:
+        return _peek(root, rel)
+    except (OSError, ValueError):
+        return None
+
+
 def _srd_config(install: GameInstall) -> SrdConfig:
     if "srd" in install.extra and not install.extra["srd"]:
         return SrdConfig(active=False, source_language="Original", languages=[])
@@ -427,13 +461,13 @@ def _norm_newlines(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
-def _detect_engine_and_version(root: str, sys_data: dict) -> tuple[str, str]:
-    mz_raw = _read_optional(root, "js/rmmz_core.js")
+def _detect_engine_and_version(root: str, sys_data: dict, reader=_read_optional) -> tuple[str, str]:
+    mz_raw = reader(root, "js/rmmz_core.js")
     if mz_raw is not None:
         head = mz_raw[:4096].decode("utf-8-sig", errors="replace")
         m = _MZ_VER_RE.search(head)
         return "MZ", f"MZ {m.group(1)}" if m else "MZ"
-    mv_raw = _read_optional(root, "js/rpg_core.js")
+    mv_raw = reader(root, "js/rpg_core.js")
     if mv_raw is not None:
         head = mv_raw[:4096].decode("utf-8-sig", errors="replace")
         m = _MV_VER_RE.search(head)
@@ -443,6 +477,48 @@ def _detect_engine_and_version(root: str, sys_data: dict) -> tuple[str, str]:
     if "advanced" in sys_data or "effectSize" in sys_data:
         return "MZ", "MZ"
     return "MV", "MV"
+
+
+_DEFAULT_PACKAGE_NAMES = frozenset({"kadokawa/rpgmv", "rmmz-game", "rmmv-game", ""})
+_SCAN_SKIP_DIRS = frozenset({ORIG_DIR_NAME, "node_modules", "img", "audio", "movies", "fonts"})
+
+
+def _package_name(pkg_path: str) -> str:
+    """Return the non-default ``name`` from an NW.js ``package.json`` or ``""``."""
+    try:
+        if not os.path.isfile(pkg_path):
+            return ""
+        with open(pkg_path, "rb") as f:
+            data = json.loads(f.read().decode("utf-8-sig"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    name = data.get("name")
+    if not isinstance(name, str):
+        return ""
+    name = name.strip()
+    if name.casefold() in _DEFAULT_PACKAGE_NAMES:
+        return ""
+    return name
+
+
+def _game_title(root: str, sys_data: dict) -> str:
+    """Display title: ``gameTitle`` -> ``package.json`` name -> folder name (never empty)."""
+    raw = sys_data.get("gameTitle") if isinstance(sys_data, dict) else None
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    is_www = os.path.basename(root).lower() == "www"
+    parent = os.path.dirname(root)
+    pkg_candidates = [os.path.join(root, "package.json")]
+    if is_www:
+        pkg_candidates.append(os.path.join(parent, "package.json"))
+    for pkg in pkg_candidates:
+        name = _package_name(pkg)
+        if name:
+            return name
+    folder = parent if is_www else root
+    return os.path.basename(folder) or os.path.basename(root) or root or "RPG Maker"
 
 
 def _map_files(root: str) -> list[str]:
@@ -470,6 +546,7 @@ class RpgMakerPlugin(GamePlugin):
     id = "rpgmaker"
     name = "RPG Maker MV/MZ"
     languages = LANGUAGES
+    multi_instance = True
 
     def __init__(self) -> None:
         self._settings: dict = {}
@@ -482,11 +559,23 @@ class RpgMakerPlugin(GamePlugin):
         if isinstance(settings, dict):
             self._settings = dict(settings)
         raw_path = settings.get("game_path") if isinstance(settings, dict) else ""
+        inst = self._probe_path(raw_path)
+        return [inst] if inst is not None else []
+
+    def probe(self, path: str) -> GameInstall | None:
+        """Check a single folder (exe folder or ``www``) without side effects."""
+        return self._probe_path(path)
+
+    def _probe_path(self, raw_path) -> GameInstall | None:
+        """Shared, read-only detection for one path. Never touches ``self._settings``."""
         if not isinstance(raw_path, str) or not raw_path.strip():
-            return []
-        base = os.path.realpath(os.path.expanduser(raw_path.strip()))
+            return None
+        try:
+            base = os.path.realpath(os.path.expanduser(raw_path.strip()))
+        except (OSError, ValueError):
+            return None
         if not os.path.isdir(base):
-            return []
+            return None
         for cand in (os.path.join(base, "www"), base):
             if not inside(cand, base) or not os.path.isdir(cand):
                 continue
@@ -495,24 +584,60 @@ class RpgMakerPlugin(GamePlugin):
             if not inside(sys_file, root) or not os.path.isfile(sys_file):
                 continue
             try:
-                sys_data = _read_json(root, "data/System.json")
+                sys_data = json.loads(_peek(root, "data/System.json").decode("utf-8-sig"))
             except (OSError, ValueError):
                 continue
             if not isinstance(sys_data, dict):
                 continue
-            engine, version = _detect_engine_and_version(root, sys_data)
-            title = sys_data.get("gameTitle")
-            title_str = title if isinstance(title, str) else ""
-            srd_cfg = read_srd_config(_read_optional(root, "js/plugins.js"))
-            return [
-                GameInstall(
-                    plugin_id=self.id,
-                    path=root,
-                    version=version,
-                    extra={"engine": engine, "title": title_str, "srd": srd_cfg.active},
-                )
-            ]
-        return []
+            engine, version = _detect_engine_and_version(root, sys_data, reader=_peek_optional)
+            srd_cfg = read_srd_config(_peek_optional(root, "js/plugins.js"))
+            return GameInstall(
+                plugin_id=self.id,
+                path=root,
+                version=version,
+                extra={"engine": engine, "title": _game_title(root, sys_data), "srd": srd_cfg.active},
+            )
+        return None
+
+    def find_installs(self, folder: str, max_depth: int = 3) -> list[GameInstall]:
+        """Find games below ``folder`` (up to ``max_depth`` levels deep). Read-only."""
+        if not isinstance(folder, str) or not folder.strip():
+            return []
+        try:
+            start = os.path.realpath(os.path.expanduser(folder.strip()))
+        except (OSError, ValueError):
+            return []
+        if not os.path.isdir(start):
+            return []
+        found: dict[str, GameInstall] = {}
+
+        def walk(path: str, depth: int) -> None:
+            inst = self._probe_path(path)
+            if inst is not None:
+                found.setdefault(inst.path, inst)
+                return
+            if depth >= max_depth:
+                return
+            try:
+                entries = sorted(os.scandir(path), key=lambda e: e.name)
+            except OSError:
+                return
+            for entry in entries:
+                name = entry.name
+                if name.startswith(".") or name in _SCAN_SKIP_DIRS:
+                    continue
+                try:
+                    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                walk(entry.path, depth + 1)
+
+        walk(start, 0)
+        return sorted(
+            found.values(),
+            key=lambda i: (str(i.extra.get("title") or "").casefold(), i.path),
+        )
 
     # --------------------------------------------------------------- list_mods
     def begin_scan(self, install: GameInstall, settings: dict) -> None:

@@ -1101,3 +1101,146 @@ def test_script_like_text_is_not_translatable():
     assert looks_like_script("  doThing()  ")
     for text in ("Привет!", "Hello (world)", "Buy now (250)!", r"\C[2]Name\C[0]", "Hm... (sigh)", ""):
         assert not looks_like_script(text), text
+
+
+# ------------------------------------------- multi-instance: title, probe, find
+def _set_game_title(root, title: str) -> None:
+    sys_path = root / "data" / "System.json"
+    data = json.loads(sys_path.read_text(encoding="utf-8"))
+    data["gameTitle"] = title
+    _write_json(sys_path, data)
+
+
+def test_multi_instance_flag():
+    assert RpgMakerPlugin.multi_instance is True
+    assert RpgMakerPlugin().multi_instance is True
+
+
+def test_title_from_game_title(tmp_path):
+    exe_dir, mv_root = make_mv_srd_game(tmp_path)
+    _set_game_title(mv_root, "  Crystal Vale  ")
+    _write_json(exe_dir / "package.json", {"name": "OtherName"})
+    inst = RpgMakerPlugin().probe(str(exe_dir))
+    assert inst is not None
+    assert inst.extra["title"] == "Crystal Vale"
+
+
+def test_title_from_package_json_mv(tmp_path):
+    exe_dir, mv_root = make_mv_srd_game(tmp_path)
+    _set_game_title(mv_root, "   ")
+    _write_json(mv_root / "package.json", {"name": "KADOKAWA/RPGMV", "main": "index.html"})
+    _write_json(exe_dir / "package.json", {"name": "Dilmur", "main": "www/index.html"})
+    p = RpgMakerPlugin()
+    inst = p.detect({"game_path": str(exe_dir)})[0]
+    assert inst.extra["title"] == "Dilmur"
+    mods = p.list_mods(inst, {})
+    assert mods[0].name == "Dilmur – Dialogue"
+
+
+def test_title_default_names_fall_back_to_folder(tmp_path):
+    exe_dir, mv_root = make_mv_srd_game(tmp_path)
+    _set_game_title(mv_root, "")
+    _write_json(mv_root / "package.json", {"name": "kadokawa/rpgmv"})
+    (exe_dir / "package.json").write_text("{not valid json", encoding="utf-8")
+    inst = RpgMakerPlugin().probe(str(exe_dir))
+    assert inst.extra["title"] == "FantasyMV"
+
+    _write_json(exe_dir / "package.json", {"name": "RMMV-Game"})
+    assert RpgMakerPlugin().probe(str(mv_root)).extra["title"] == "FantasyMV"
+
+    _write_json(exe_dir / "package.json", {"name": 42})
+    assert RpgMakerPlugin().probe(str(exe_dir)).extra["title"] == "FantasyMV"
+
+
+def test_title_mz_without_www(tmp_path):
+    root = make_mz_inplace_game(tmp_path)
+    _set_game_title(root, "")
+    p = RpgMakerPlugin()
+    assert p.probe(str(root)).extra["title"] == "StarlightMZ"
+    _write_json(root / "package.json", {"name": "rmmz-game"})
+    assert p.probe(str(root)).extra["title"] == "StarlightMZ"
+    _write_json(root / "package.json", {"name": " Starlight Saga "})
+    assert p.probe(str(root)).extra["title"] == "Starlight Saga"
+
+
+def _snapshot(path) -> dict[str, bytes]:
+    out = {}
+    for dirpath, _dirs, files in os.walk(path):
+        for fn in files:
+            full = os.path.join(dirpath, fn)
+            with open(full, "rb") as f:
+                out[full] = f.read()
+    return out
+
+
+def test_probe_variants(tmp_path):
+    exe_dir, mv_root = make_mv_srd_game(tmp_path)
+    p = RpgMakerPlugin()
+    p._settings = {"game_path": "/somewhere/else", "source_language": "English"}
+    before_settings = dict(p._settings)
+    before_files = _snapshot(tmp_path)
+
+    inst_exe = p.probe(str(exe_dir))
+    assert inst_exe is not None
+    assert inst_exe.plugin_id == "rpgmaker"
+    assert inst_exe.path == os.path.realpath(str(mv_root))
+    assert inst_exe.version == "MV 1.6.0"
+    assert inst_exe.extra == {"engine": "MV", "title": "Crystal Vale", "srd": True}
+    assert p.detect({"game_path": str(exe_dir)}) == [inst_exe]
+    p._settings = dict(before_settings)
+
+    inst_www = p.probe(str(mv_root))
+    assert inst_www is not None
+    assert inst_www.path == os.path.realpath(str(mv_root))
+
+    empty = tmp_path / "not_a_game"
+    (empty / "data").mkdir(parents=True)
+    assert p.probe(str(empty)) is None
+    assert p.probe(str(tmp_path / "does_not_exist")) is None
+    assert p.probe("") is None
+    assert p.probe(str(mv_root / "data" / "System.json")) is None
+
+    assert p._settings == before_settings
+    assert _snapshot(tmp_path) == before_files
+
+
+def test_find_installs(tmp_path):
+    top = tmp_path / "Games"
+    top.mkdir()
+    # MV game with www at depth 1
+    exe_dir, mv_root = make_mv_srd_game(top)
+    # MZ game at depth 3 with lowercase title (checks casefold sorting)
+    mz_root = make_mz_inplace_game(top / "sub" / "inner")
+    _set_game_title(mz_root, "alpha")
+    # Not a game
+    (top / "Docs" / "data").mkdir(parents=True)
+    (top / "Docs" / "readme.txt").write_text("hi", encoding="utf-8")
+    # Too deep (depth 4)
+    deep_root = make_mz_inplace_game(top / "a" / "b" / "c")
+    # Skipped folders
+    make_mz_inplace_game(top / ".hidden")
+    make_mz_inplace_game(top / "node_modules")
+    # Game nested inside a found game must not be reported
+    make_mz_inplace_game(exe_dir)
+    # Symlink to a game outside the folder is not followed
+    outside = tmp_path / "Outside"
+    outside_root = make_mz_inplace_game(outside)
+    os.symlink(str(outside_root), str(top / "linked_game"))
+
+    p = RpgMakerPlugin()
+    before_settings = dict(p._settings)
+    found = p.find_installs(str(top))
+    paths = [i.path for i in found]
+    assert paths == [os.path.realpath(str(mz_root)), os.path.realpath(str(mv_root))]
+    assert [i.extra["title"] for i in found] == ["alpha", "Crystal Vale"]
+    assert os.path.realpath(str(deep_root)) not in paths
+    assert os.path.realpath(str(outside_root)) not in paths
+    assert p._settings == before_settings
+
+    deeper = p.find_installs(str(top), max_depth=4)
+    assert os.path.realpath(str(deep_root)) in [i.path for i in deeper]
+    assert len({i.path for i in deeper}) == len(deeper)
+
+    assert p.find_installs(str(top), max_depth=0) == []
+    assert p.find_installs(str(exe_dir), max_depth=0)[0].path == os.path.realpath(str(mv_root))
+    assert p.find_installs(str(tmp_path / "missing")) == []
