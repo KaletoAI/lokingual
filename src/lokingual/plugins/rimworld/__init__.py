@@ -8,18 +8,22 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import time
 import zipfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from xml.parsers import expat
 from xml.sax.saxutils import escape
 
+from ...core.config import backup_path
 from ...core.memory import TranslationMemory
 from ...core.units import ModInfo, TextUnit, is_translatable
 from ..base import (AUTHOR_FOLDER, EXPORT_FORMATS, LOKINGUAL_FILE, STANDALONE_MOD, BuildResult, GameInstall,
-                    GamePlugin, check_dest, export_base_name, license_files, permission_lines, safe_name)
+                    GamePlugin, check_dest, export_base_name, free_path, inside, license_files,
+                    permission_lines, safe_name)
 
 APP_ID = "294100"
 TEXT_TAGS = {
@@ -48,6 +52,76 @@ LANGUAGES = {
     "ja": "Japanese (日本語)", "ko": "Korean (한국어)", "zh": "ChineseSimplified (简体中文)", "nl": "Dutch (Nederlands)",
     "cs": "Czech (Čeština)", "tr": "Turkish (Türkçe)", "uk": "Ukrainian (Українська)", "sv": "Swedish (Svenska)",
 }
+_DEF_TYPE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
+_XML_KEY_RE = re.compile(r"^[A-Za-z_][\w.\-]*$")
+_BAD_XML_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_MAX_ZIP_ENTRIES = 10_000
+_MAX_EXPORT_MEMBER_BYTES = 2_000_000
+_GUARD_SLICE = 4096
+
+
+class _SafeXMLParser:
+    """Streaming XML parser for ElementTree that rejects DTDs and entity declarations."""
+
+    def __init__(self) -> None:
+        self._guard = expat.ParserCreate()
+        self._guard.StartDoctypeDeclHandler = self._forbid_dtd
+        self._guard.EntityDeclHandler = self._forbid_dtd
+        self._guard.StartElementHandler = self._on_root
+        self.done = False
+        self.guard_feeds = 0
+        self._inner = ET.XMLParser()
+
+    @staticmethod
+    def _forbid_dtd(*_args) -> None:
+        raise ET.ParseError("DTDs are not allowed in mod XML")
+
+    def _on_root(self, *_args) -> None:
+        self.done = True
+        self._guard.StartElementHandler = None
+
+    def feed(self, data: bytes | str) -> None:
+        if not self.done:
+            try:
+                for off in range(0, len(data), _GUARD_SLICE):
+                    if self.done:
+                        break
+                    self.guard_feeds += 1
+                    self._guard.Parse(data[off:off + _GUARD_SLICE], False)
+            except expat.ExpatError as e:
+                raise ET.ParseError(str(e)) from None
+        self._inner.feed(data)
+
+    def close(self) -> ET.Element:
+        if not self.done:
+            try:
+                self._guard.Parse(b"", True)
+            except expat.ExpatError as e:
+                raise ET.ParseError(str(e)) from None
+        return self._inner.close()
+
+
+def _safe_parse(path: str) -> ET.ElementTree:
+    """Parse an XML file while rejecting DTDs and entity declarations."""
+    return ET.parse(path, parser=_SafeXMLParser())
+
+
+def _safe_fromstring(data: bytes) -> ET.Element:
+    """Parse XML bytes while rejecting DTDs and entity declarations."""
+    return ET.fromstring(data, parser=_SafeXMLParser())
+
+
+def _ver_key(s: str) -> tuple[int, ...]:
+    return tuple(int(x) for x in s.lstrip("vV").split("."))
+
+
+def _xml_escape(text: str) -> str:
+    return escape(_BAD_XML_CHARS.sub("", text))
+
+
+def _read_text(path: str) -> str:
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return f.read()
 
 
 def split_rule(text: str) -> tuple[str, str]:
@@ -114,7 +188,12 @@ def _libraries(root: str) -> list[str]:
     libs = [root]
     vdf = os.path.join(root, "steamapps", "libraryfolders.vdf")
     if os.path.exists(vdf):
-        for m in re.finditer(r'"path"\s+"([^"]+)"', open(vdf, encoding="utf-8", errors="replace").read()):
+        try:
+            with open(vdf, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            return libs
+        for m in re.finditer(r'"path"\s+"([^"]+)"', text):
             libs.append(m.group(1).replace("\\\\", "\\"))
     return libs
 
@@ -200,6 +279,8 @@ class RimWorldPlugin(GamePlugin):
 
     def __init__(self) -> None:
         self._pool_cache: tuple | None = None       # (signature, NamePool)
+        self._about_cache: dict[str, tuple[int, int, tuple[str, str, str, str] | None]] = {}
+        self._active_cache: dict[str, tuple[int, int, list[str] | None]] = {}
 
     # ---------------------------------------------------------------- detect
     def detect(self, settings: dict) -> list[GameInstall]:
@@ -212,8 +293,12 @@ class RimWorldPlugin(GamePlugin):
             p = os.path.realpath(os.path.expanduser(p))
             if p in seen or not os.path.isfile(os.path.join(p, "Version.txt")):
                 continue
+            try:
+                with open(os.path.join(p, "Version.txt"), encoding="utf-8", errors="replace") as f:
+                    ver = f.read().strip()
+            except OSError:
+                continue
             seen.add(p)
-            ver = open(os.path.join(p, "Version.txt"), encoding="utf-8").read().strip()
             workshop = os.path.normpath(os.path.join(p, "..", "..", "workshop", "content", APP_ID))
             cfg = settings.get("config_path") or next((c for c in _config_dirs() if os.path.isdir(c)), "")
             found.append(GameInstall(self.id, p, ver, {"workshop": workshop, "config": cfg}))
@@ -227,16 +312,55 @@ class RimWorldPlugin(GamePlugin):
     def _active_list(self, install: GameInstall) -> list[str] | None:
         """packageIds of ModsConfig.xml ``activeMods`` in their listed (= load) order,
         lower case; None without a readable ModsConfig.xml."""
+        cfg = self._mods_config(install)
         try:
-            node = ET.parse(self._mods_config(install)).getroot().find("activeMods")
+            st = os.stat(cfg)
+        except OSError:
+            self._active_cache.pop(cfg, None)
+            return None
+        sig = (st.st_mtime_ns, st.st_size)
+        cached = self._active_cache.get(cfg)
+        if cached is not None and cached[:2] == sig:
+            return list(cached[2]) if cached[2] is not None else None
+        try:
+            node = _safe_parse(cfg).getroot().find("activeMods")
         except Exception:
-            return None
-        if node is None:
-            return None
-        return [(li.text or "").strip().lower() for li in node if (li.text or "").strip()]
+            val = None
+        else:
+            val = None if node is None else [(li.text or "").strip().lower() for li in node if (li.text or "").strip()]
+        self._active_cache[cfg] = (*sig, val)
+        return list(val) if val is not None else None
 
     def _active(self, install: GameInstall) -> set[str]:
         return set(self._active_list(install) or [])
+
+    def _read_about(self, mod_dir: str) -> tuple[str, str, str, str] | None:
+        """Cached (package_id, name, author, url) of <mod_dir>/About/About.xml, or None."""
+        about = os.path.join(mod_dir, "About", "About.xml")
+        if not inside(about, mod_dir) or not os.path.isfile(about):
+            return None
+        try:
+            st = os.stat(about)
+        except OSError:
+            self._about_cache.pop(about, None)
+            return None
+        sig = (st.st_mtime_ns, st.st_size)
+        cached = self._about_cache.get(about)
+        if cached is not None and cached[:2] == sig:
+            return cached[2]
+        try:
+            r = _safe_parse(about).getroot()
+        except (ET.ParseError, OSError, RecursionError):
+            self._about_cache[about] = (*sig, None)
+            return None
+        meta = (
+            (r.findtext("packageId") or "").strip().lower(),
+            (r.findtext("name") or "").strip(),
+            (r.findtext("author") or "").strip(),
+            (r.findtext("url") or "").strip(),
+        )
+        self._about_cache[about] = (*sig, meta)
+        return meta
 
     def _packages(self, install: GameInstall) -> list[Package]:
         """Every content pack in RimWorld's load order: Core first, then the DLCs from
@@ -254,18 +378,21 @@ class RimWorldPlugin(GamePlugin):
                             ("mods", install.extra.get("workshop", ""))):
             if not base or not os.path.isdir(base):
                 continue
-            for d in sorted(os.listdir(base)):
+            try:
+                entries = sorted(os.listdir(base))
+            except OSError:
+                continue
+            for d in entries:
                 p = os.path.join(base, d)
                 about = os.path.join(p, "About", "About.xml")
                 if not os.path.isfile(about):
                     if group == "data" and d == "Core" and os.path.isdir(os.path.join(p, "Defs")):
                         found[group].append((p, "ludeon.rimworld"))
                     continue
-                try:
-                    pid = (ET.parse(about).getroot().findtext("packageId") or "").strip().lower()
-                except ET.ParseError:
+                meta = self._read_about(p)
+                if meta is None:
                     continue
-                found[group].append((p, pid))
+                found[group].append((p, meta[0]))
         # One load order for everything (DLCs can be listed between mods). Core loads
         # first if ModsConfig does not list it; without ModsConfig all DLCs count as active.
         taken, active, inactive = set(), [], []
@@ -285,24 +412,26 @@ class RimWorldPlugin(GamePlugin):
     def list_mods(self, install: GameInstall, settings: dict) -> list[ModInfo]:
         target = self.target_dir_name(settings)
         exclude = set(settings.get("exclude", [])) | {target, "2009463077"}      # Harmony has no text
+        active = self._active(install) if settings.get("only_active") else None
         mods = []
         for base in (os.path.join(install.path, "Mods"), install.extra.get("workshop", "")):
             if not base or not os.path.isdir(base):
                 continue
-            for d in sorted(os.listdir(base)):
+            try:
+                entries = sorted(os.listdir(base))
+            except OSError:
+                continue
+            for d in entries:
+                if d in exclude:
+                    continue
                 p = os.path.join(base, d)
-                about = os.path.join(p, "About", "About.xml")
-                if d in exclude or not os.path.isfile(about):
+                meta = self._read_about(p)
+                if meta is None:
                     continue
-                try:
-                    r = ET.parse(about).getroot()
-                except ET.ParseError:
+                pid, name, author, url = meta
+                if active is not None and pid not in active:
                     continue
-                pid = (r.findtext("packageId") or "").strip().lower()
-                if settings.get("only_active") and pid not in self._active(install):
-                    continue
-                mods.append(ModInfo(d, (r.findtext("name") or d).strip(), p, pid,
-                                    (r.findtext("author") or "").strip(), (r.findtext("url") or "").strip()))
+                mods.append(ModInfo(d, name or d, p, pid, author, url))
         return mods
 
     # --------------------------------------------------------------- extract
@@ -311,33 +440,61 @@ class RimWorldPlugin(GamePlugin):
         return m.group(1) if m else "1.6"
 
     def _load_folders(self, mod_path: str, ver: str, active: set[str]) -> list[str]:
-        lf = next((os.path.join(mod_path, f) for f in sorted(os.listdir(mod_path))
+        try:
+            entries = sorted(os.listdir(mod_path))
+        except OSError:
+            return ["", "Common"]
+        vkey = _ver_key(ver)
+        lf = next((os.path.join(mod_path, f) for f in entries
                    if f.lower() == "loadfolders.xml"), "")       # RimWorld matches the name case-insensitively
-        if lf and os.path.isfile(lf):
-            r = ET.parse(lf).getroot()
-            node = r.find("v" + ver)
-            if node is None:
-                vs = sorted(c.tag for c in r if re.fullmatch(r"v\d+\.\d+", c.tag) and c.tag <= "v" + ver)
-                node = r.find(vs[-1]) if vs else None
-            out = []
-            for li in (node if node is not None else []):
-                ok = True
-                for attr in ("IfModActive", "IfModNotActive", "IfModActiveAll"):
-                    v = li.get(attr)
-                    if not v:
+        if lf and inside(lf, mod_path) and os.path.isfile(lf):
+            try:
+                r = _safe_parse(lf).getroot()
+            except (ET.ParseError, OSError, RecursionError):
+                r = None
+            if r is not None:
+                node = r.find("v" + ver)
+                if node is None:
+                    vs = sorted(
+                        (c.tag for c in r if isinstance(c.tag, str)
+                         and re.fullmatch(r"v\d+\.\d+", c.tag) and _ver_key(c.tag) <= vkey),
+                        key=_ver_key,
+                    )
+                    node = r.find(vs[-1]) if vs else None
+                out = []
+                for li in (node if node is not None else []):
+                    ok = True
+                    for attr in ("IfModActive", "IfModNotActive", "IfModActiveAll"):
+                        v = li.get(attr)
+                        if not v:
+                            continue
+                        ids = [x.strip().lower() for x in v.split(",")]
+                        if attr == "IfModActiveAll":
+                            ok &= all(i in active for i in ids)
+                        elif attr == "IfModNotActive":
+                            ok &= not any(i in active for i in ids)
+                        else:
+                            ok &= any(i in active for i in ids)
+                    if not ok or not li.text:
                         continue
-                    ids = [x.strip().lower() for x in v.split(",")]
-                    if attr == "IfModActiveAll":
-                        ok &= all(i in active for i in ids)
-                    elif attr == "IfModNotActive":
-                        ok &= not any(i in active for i in ids)
+                    s = li.text.strip().replace("\\", "/")
+                    if not s:
+                        continue
+                    if s in ("/", "."):
+                        raw = ""
                     else:
-                        ok &= any(i in active for i in ids)
-                if ok and li.text:
-                    out.append(li.text.strip().strip("/"))
-            return out
-        vs = sorted((d for d in os.listdir(mod_path) if re.fullmatch(r"v?\d+\.\d+", d) and d.lstrip("v") <= ver),
-                    key=lambda d: [int(x) for x in d.lstrip("v").split(".")])
+                        if os.path.isabs(s) or s.startswith("/") or re.match(r"^[A-Za-z]:", s):
+                            continue
+                        raw = s.strip("/")
+                        if not raw or ".." in raw.split("/") or re.match(r"^[A-Za-z]:", raw):
+                            continue
+                    cand = os.path.join(mod_path, raw) if raw else mod_path
+                    if not inside(cand, mod_path):
+                        continue
+                    out.append(raw)
+                return out
+        vs = sorted((d for d in entries if re.fullmatch(r"v?\d+\.\d+", d) and _ver_key(d) <= vkey),
+                    key=_ver_key)
         return ["", "Common"] + ([vs[-1]] if vs else [])
 
     @staticmethod
@@ -388,9 +545,17 @@ class RimWorldPlugin(GamePlugin):
             b = os.path.join(mod_path, f) if f else mod_path
             for sub, kind in subs:
                 root = os.path.join(b, sub)
-                rels = sorted(os.path.relpath(os.path.join(dp, x), root)
-                              for dp, _, fn in os.walk(root) for x in fn if x.endswith(".xml"))
-                for rel in rels:
+                if not inside(root, mod_path):
+                    continue
+                rels = []
+                for dp, _dirs, fn in os.walk(root, followlinks=False):
+                    for x in fn:
+                        if not x.endswith(".xml"):
+                            continue
+                        full = os.path.join(dp, x)
+                        if inside(full, mod_path):
+                            rels.append(os.path.relpath(full, root))
+                for rel in sorted(rels):
                     by_rel.setdefault((kind, rel), os.path.join(root, rel))
         return [(kind, path) for (kind, _), path in by_rel.items()]
 
@@ -398,19 +563,27 @@ class RimWorldPlugin(GamePlugin):
     def _parse(path: str):
         """Root element of an XML file, None if it is broken."""
         try:
-            return ET.parse(path).getroot()
-        except (ET.ParseError, OSError):
+            return _safe_parse(path).getroot()
+        except (ET.ParseError, OSError, RecursionError):
             return None
 
     # ------------------------------------------------------- name pool
     def begin_scan(self, install: GameInstall, settings: dict) -> None:
         self._pool_cache = None                      # files may have changed since the last scan
+        self._about_cache.clear()
+        self._active_cache.clear()
 
     def _pool(self, install: GameInstall) -> NamePool:
         """The global pool of named nodes (Core, DLCs and all mods), computed once and
         reused while the packages, their folders and ModsConfig.xml stay unchanged."""
         pkgs = self._packages(install)
-        sig = (os.path.realpath(install.path), install.version, _mtime(self._mods_config(install)),
+        cfg = self._mods_config(install)
+        try:
+            st = os.stat(cfg)
+            cfg_sig: tuple | None = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            cfg_sig = None
+        sig = (os.path.realpath(install.path), install.version, cfg_sig,
                tuple((p.key, p.active, _mtime(p.path)) for p in pkgs))
         if self._pool_cache is not None and self._pool_cache[0] == sig:
             return self._pool_cache[1]
@@ -425,7 +598,7 @@ class RimWorldPlugin(GamePlugin):
             for _, f in files:
                 r = self._parse(f)
                 for d in (r if r is not None else []):
-                    n = d.get("Name") if isinstance(d.tag, str) else None
+                    n = d.get("Name") if isinstance(d.tag, str) and _DEF_TYPE_RE.fullmatch(d.tag) else None
                     if n and n not in names:         # RimWorld rejects a second use of a Name inside one mod
                         names[n] = d
                         origin[id(d)] = pkg.key
@@ -448,12 +621,14 @@ class RimWorldPlugin(GamePlugin):
                 continue
             if kind == "keyed":
                 for e in r:
-                    t = (e.text or "").strip() if isinstance(e.tag, str) else ""
+                    if not isinstance(e.tag, str) or not _XML_KEY_RE.fullmatch(e.tag):
+                        continue
+                    t = (e.text or "").strip()
                     if is_translatable(t):
                         units.append(TextUnit(mod.mod_id, "keyed", e.tag, t, context="ui"))
                 continue
             for d in r:
-                if not isinstance(d.tag, str):
+                if not isinstance(d.tag, str) or not _DEF_TYPE_RE.fullmatch(d.tag):
                     continue
                 if d.get("Name"):
                     named.setdefault(d.get("Name"), d)
@@ -485,41 +660,65 @@ class RimWorldPlugin(GamePlugin):
     # ----------------------------------------------------------------- build
     @staticmethod
     def target_dir_name(settings: dict) -> str:
-        return settings.get("target_mod", "Lokingual-{lang}").format(lang=settings.get("_lang", "de"))
+        lang = str(settings.get("_lang") or "de")
+        template = settings.get("target_mod")
+        if not isinstance(template, str):
+            template = "Lokingual-{lang}"
+        cleaned = template.replace("{lang}", lang).strip()
+        name = safe_name(cleaned) if cleaned and cleaned.strip(". ") else ""
+        if name in ("", ".", ".."):
+            name = safe_name(f"Lokingual-{lang}")
+        return name
 
     def build(self, install, units, mods, memory: TranslationMemory, lang, settings, backup_dir) -> BuildResult:
         settings = dict(settings, _lang=lang)
         folder = self.languages.get(lang)
         if not folder:
             raise ValueError(f"RimWorld has no language folder for '{lang}'")
-        target = os.path.join(install.path, "Mods", self.target_dir_name(settings))
+        mods_dir = os.path.join(install.path, "Mods")
+        target = os.path.join(mods_dir, self.target_dir_name(settings))
+        if not inside(target, mods_dir) or os.path.realpath(target) == os.path.realpath(mods_dir):
+            raise ValueError(f"Target mod folder must be inside {mods_dir}: {target}")
         final_dir = os.path.join(target, "Languages", folder)
         lang_dir = final_dir + ".building"          # written here first, swapped in at the end
+        if not inside(final_dir, target) or not inside(lang_dir, target):
+            raise ValueError(f"Language folder escapes target mod folder: {final_dir}")
         shutil.rmtree(lang_dir, ignore_errors=True)
         os.makedirs(lang_dir)
-        files, summary, total = self._render(install, units, mods, memory)
+        render_warnings: list[str] = []
+        written_ids: list[str] = []
+        files, summary, total = self._render(install, units, mods, memory,
+                                             warnings=render_warnings, written_mods=written_ids)
         for rel, text in files.items():
-            os.makedirs(os.path.dirname(os.path.join(lang_dir, rel)), exist_ok=True)
-            with open(os.path.join(lang_dir, rel), "w", encoding="utf-8") as f:
+            out_file = os.path.join(lang_dir, rel)
+            if not inside(out_file, lang_dir):
+                raise ValueError(f"Refusing to write outside build folder: {out_file}")
+            os.makedirs(os.path.dirname(out_file), exist_ok=True)
+            with open(out_file, "w", encoding="utf-8") as f:
                 f.write(text)
         errors = []
         for dp, _, fn in os.walk(lang_dir):
             for f in fn:
                 try:
-                    ET.parse(os.path.join(dp, f))
+                    _safe_parse(os.path.join(dp, f))
                 except ET.ParseError as e:
                     errors.append(f"{os.path.join(dp, f).replace(lang_dir, final_dir)}: {e}")
         if errors:                                   # keep the working translation, leave the broken build aside
-            return BuildResult(target, total, summary, "", errors + [f"Build kept in {lang_dir}; old version untouched."])
+            return BuildResult(target, total, summary, "",
+                               errors + [f"Build kept in {lang_dir}; old version untouched."],
+                               render_warnings)
         backup = ""
         if os.path.isdir(final_dir):
-            backup = os.path.join(backup_dir, time.strftime("%Y%m%d-%H%M%S"))
             os.makedirs(backup_dir, exist_ok=True)
+            backup = backup_path(os.path.join(backup_dir, time.strftime("%Y%m%d-%H%M%S")))
+            if not inside(backup, backup_dir):
+                raise ValueError(f"Refusing to write backup outside backup folder: {backup}")
             shutil.move(final_dir, backup)
         os.replace(lang_dir, final_dir)
-        written = [mods[m] for m in units if any(s == mods[m].name for s, _ in summary)]
+        written = [mods[m] for m in written_ids]
         self._write_about(target, lang, folder, written, summary)
-        return BuildResult(target, total, summary, backup, errors, self._activation_warnings(install, lang, folder, written))
+        return BuildResult(target, total, summary, backup, errors,
+                           render_warnings + self._activation_warnings(install, lang, folder, written))
 
     def _activation_warnings(self, install, lang: str, folder: str, translated) -> list[str]:
         """The game only uses the translation if the mod is active and loads after the mods it
@@ -527,26 +726,37 @@ class RimWorldPlugin(GamePlugin):
         active = self._active_list(install)
         if active is None:
             return []
+        positions: dict[str, int] = {}
+        for i, p in enumerate(active):
+            positions.setdefault(p, i)
         pid = f"lokingual.{re.sub(r'[^a-z]', '', lang.lower())}"
         name = f"Lokingual: {folder}"
-        if pid not in active:
+        if pid not in positions:
             return [f'The translation mod "{name}" is not active in RimWorld, so the game does not use it. '
                     f"Enable it in RimWorld's mod list (put it at the end) and restart the game."]
-        pos = active.index(pid)
-        later = [m.name for m in translated if m.package_id and m.package_id in active
-                 and active.index(m.package_id) > pos]
+        pos = positions[pid]
+        later = [m.name for m in translated if m.package_id and positions.get(m.package_id, -1) > pos]
         if later:
             shown = ", ".join(later[:5]) + (f" and {len(later) - 5} more" if len(later) > 5 else "")
             return [f'"{name}" loads before mods it translates ({shown}). Move it to the end of the mod list '
                     f"in RimWorld (or press Sort mods) and restart the game."]
         return []
 
-    def _render(self, install, units, mods, memory: TranslationMemory, keyed_name=None) -> tuple[dict, list, int]:
+    def _render(self, install, units, mods, memory: TranslationMemory, keyed_name=None,
+                warnings: list[str] | None = None,
+                written_mods: list[str] | None = None) -> tuple[dict, list, int]:
         """The language folder content for ``units`` as ``{relative path: XML text}`` (paths below
         Languages/<Language>/), plus the (mod name, entries) summary and the total.
         ``keyed_name(mod_id, key)`` may give the Keyed file (relative to Keyed/) of a key;
         default: one <ModName>.xml per package."""
         files: dict[str, str] = {}
+        warned: set[str] = set()
+
+        def warn(msg: str) -> None:
+            if warnings is not None and msg not in warned:
+                warned.add(msg)
+                warnings.append(msg)
+
         # Rule lists and sentence lists are written as complete lists in their resolved order.
         # A def defined by several packages: RimWorld keeps the LAST loaded one, so only that
         # package's entries are written (lists as a whole, never spliced from several mods;
@@ -562,25 +772,33 @@ class RimWorldPlugin(GamePlugin):
                 if u.kind == "keyed":
                     if dst is None or u.key in keyed_seen:
                         continue
+                    if not isinstance(u.key, str) or not _XML_KEY_RE.fullmatch(u.key):
+                        warn(f"{mod.name}: skipped invalid XML tag '{u.key}'")
+                        continue
                     keyed_seen.add(u.key)
-                    keyed.append((u.key, f"\t<{u.key}>{escape(dst)}</{u.key}>\n"))
+                    keyed.append((u.key, f"\t<{u.key}>{_xml_escape(dst)}</{u.key}>\n"))
                     n += 1
                     continue
-                if owner.get((u.extra.get("type"), u.extra.get("defName")), mod_id) != mod_id:
+                typ = u.extra.get("type") or ""
+                if owner.get((typ, u.extra.get("defName")), mod_id) != mod_id:
                     continue                         # a later loaded mod replaces this def
                 if u.extra.get("list"):              # sentence list item
                     lm = re.match(r"(.*)\.(\d+)$", u.key)
                 else:
                     lm = re.match(r"(.*\.(?:%s))\.(\d+)$" % "|".join(RULE_LISTS), u.key)
                 if lm:
-                    lists.setdefault((u.extra["type"], lm.group(1)), []).append((int(lm.group(2)), u, dst))
+                    lists.setdefault((typ, lm.group(1)), []).append((int(lm.group(2)), u, dst))
                     continue
-                sig = (u.extra["type"], u.key)
+                sig = (typ, u.key)
                 if sig in def_seen:
                     continue
                 if dst is not None:                  # non-text outside rule lists is never injected
+                    if (not isinstance(typ, str) or not _DEF_TYPE_RE.fullmatch(typ)
+                            or not isinstance(u.key, str) or not _XML_KEY_RE.fullmatch(u.key)):
+                        warn(f"{mod.name}: skipped invalid XML tag '{typ}/{u.key}'")
+                        continue
                     def_seen.add(sig)
-                    defs[u.extra["type"]].append(f"\t<{u.key}>{escape(dst)}</{u.key}>\n")
+                    defs[typ].append(f"\t<{u.key}>{_xml_escape(dst)}</{u.key}>\n")
                     n += 1
             for (typ, base), items in lists.items():
                 if (typ, base) in list_seen or all(dst is None for *_, dst in items):
@@ -588,10 +806,14 @@ class RimWorldPlugin(GamePlugin):
                 if (sorted(i for i, *_ in items) != list(range(len(items)))
                         or items[0][1].extra.get("list_len", len(items)) != len(items)):
                     continue                         # incomplete (scan from an older version): would drop items
+                if (not isinstance(typ, str) or not _DEF_TYPE_RE.fullmatch(typ)
+                        or not isinstance(base, str) or not _XML_KEY_RE.fullmatch(base)):
+                    warn(f"{mod.name}: skipped invalid XML tag '{typ}/{base}'")
+                    continue
                 list_seen.add((typ, base))
                 s = f"\t<{base}>\n"
                 for _, u, dst in sorted(items, key=lambda x: x[0]):
-                    s += f"\t\t<li>{escape(u.prefix + (dst if dst is not None else u.source))}</li>\n"
+                    s += f"\t\t<li>{_xml_escape(u.prefix + (dst if dst is not None else u.source))}</li>\n"
                     n += dst is not None
                 defs[typ].append(s + f"\t</{base}>\n")
             by_file: dict[str, list[str]] = collections.OrderedDict()
@@ -605,11 +827,15 @@ class RimWorldPlugin(GamePlugin):
                 files[rel] = head.removesuffix("</LanguageData>\n") + "".join(lines) + "</LanguageData>\n"
             if n:
                 summary.append((mod.name, n))
+                if written_mods is not None:
+                    written_mods.append(mod_id)
                 total += n
         return files, summary, total
 
     def _def_owners(self, install, units, mods) -> dict:
         """(type, defName) -> mod_id of the last loaded package that defines it."""
+        if len(units) <= 1:
+            return {}
         try:
             order = {p.key: (p.active, i) for i, p in enumerate(self._packages(install))}
         except OSError:
@@ -627,13 +853,16 @@ class RimWorldPlugin(GamePlugin):
 
     @staticmethod
     def _write_about(target, lang, folder, mods, summary) -> None:
-        os.makedirs(os.path.join(target, "About"), exist_ok=True)
+        about_file = os.path.join(target, "About", "About.xml")
+        if not inside(about_file, target):
+            raise ValueError(f"Refusing to write About.xml outside target folder: {about_file}")
+        os.makedirs(os.path.dirname(about_file), exist_ok=True)
         listing = "\n".join(f"- {name} ({n})" for name, n in sorted(summary))
-        after = "\n".join(f"\t\t<li>{escape(m.package_id)}</li>" for m in mods if m.package_id)
-        with open(os.path.join(target, "About", "About.xml"), "w", encoding="utf-8") as f:
+        after = "\n".join(f"\t\t<li>{_xml_escape(m.package_id)}</li>" for m in mods if m.package_id)
+        with open(about_file, "w", encoding="utf-8") as f:
             f.write(f"""<?xml version="1.0" encoding="utf-8"?>
 <ModMetaData>
-\t<name>Lokingual: {escape(folder)}</name>
+\t<name>Lokingual: {_xml_escape(folder)}</name>
 \t<author>Lokingual</author>
 \t<packageId>lokingual.{re.sub(r'[^a-z]', '', lang.lower())}</packageId>
 \t<supportedVersions>
@@ -641,9 +870,9 @@ class RimWorldPlugin(GamePlugin):
 \t\t<li>1.6</li>
 \t\t<li>1.7</li>
 \t</supportedVersions>
-\t<description>Machine translations ({escape(folder)}) generated with Lokingual. Load at the end of the mod list.
+\t<description>Machine translations ({_xml_escape(folder)}) generated with Lokingual. Load at the end of the mod list.
 
-{escape(listing)}</description>
+{_xml_escape(listing)}</description>
 \t<loadAfter>
 {after}
 \t</loadAfter>
@@ -668,14 +897,17 @@ class RimWorldPlugin(GamePlugin):
 
     def export_hints(self, mod: ModInfo) -> dict:
         hints = super().export_hints(mod)
-        r = self._parse(os.path.join(mod.path, "About", "About.xml"))
+        about = os.path.join(mod.path, "About", "About.xml")
+        r = self._parse(about) if inside(about, mod.path) else None
         if r is not None:
             authors = [(li.text or "").strip() for li in r.findall("authors/li") if (li.text or "").strip()]
             hints["author"] = (r.findtext("author") or "").strip() or ", ".join(authors) or hints["author"]
             hints["url"] = (r.findtext("url") or "").strip() or hints["url"]
             hints["license_lines"] = permission_lines(r.findtext("description") or "")
-        hints["license_files"] = sorted(set(hints["license_files"]) |
-                                        {"About/" + f for f in license_files(os.path.join(mod.path, "About"))})
+        about_dir = os.path.join(mod.path, "About")
+        if inside(about_dir, mod.path):
+            hints["license_files"] = sorted(set(hints["license_files"]) |
+                                            {"About/" + f for f in license_files(about_dir)})
         return hints
 
     def export(self, install, units, mods, memory: TranslationMemory, lang, packages, fmt, dest_dir,
@@ -701,15 +933,19 @@ class RimWorldPlugin(GamePlugin):
             mod = mods[mid]
             entries = done_entries(units[mid], memory)
             keyed_map = self._keyed_files(install, mod) if fmt == AUTHOR_FOLDER else {}
+            render_warnings: list[str] = []
             files, _summary, total = self._render(install, {mid: units[mid]}, {mid: mod}, memory,
-                                                  keyed_name=lambda _m, key: keyed_map.get(key))
+                                                  keyed_name=lambda _m, key: keyed_map.get(key),
+                                                  warnings=render_warnings)
+            for w in render_warnings:
+                log(w)
             if not entries or not total:
                 log(f"{mod.name}: nothing translated – skipped")
                 continue
             bad = []
             for rel, text in files.items():
                 try:
-                    ET.fromstring(text.encode("utf-8"))
+                    _safe_fromstring(text.encode("utf-8"))
                 except ET.ParseError as e:
                     bad.append(f"{rel}: {e}")
             if bad:
@@ -724,18 +960,31 @@ class RimWorldPlugin(GamePlugin):
             staging = tempfile.mkdtemp(prefix=".lokingual-export-", dir=dest_dir)
             try:
                 root = os.path.join(staging, base)
+                if not inside(root, staging) or os.path.realpath(root) == os.path.realpath(staging):
+                    raise ValueError(f"Export folder escapes staging directory: {root}")
+                lang_root = os.path.join(root, lang_rel)
+                if not inside(lang_root, root):
+                    raise ValueError(f"Language folder escapes export folder: {lang_root}")
                 for rel, text in files.items():
-                    path = os.path.join(root, lang_rel, rel)
+                    path = os.path.join(lang_root, rel)
+                    if not inside(path, lang_root):
+                        raise ValueError(f"Refusing to write outside export folder: {path}")
                     os.makedirs(os.path.dirname(path), exist_ok=True)
                     with open(path, "w", encoding="utf-8") as f:
                         f.write(text)
                 credits = credits_text(mod, lang_name, entries)
-                with open(os.path.join(root, "CREDITS.txt"), "w", encoding="utf-8") as f:
+                credits_path = os.path.join(root, "CREDITS.txt")
+                if not inside(credits_path, root):
+                    raise ValueError(f"Refusing to write outside export folder: {credits_path}")
+                os.makedirs(os.path.dirname(credits_path), exist_ok=True)
+                with open(credits_path, "w", encoding="utf-8") as f:
                     f.write(credits)
                 if fmt == STANDALONE_MOD:
                     self._write_export_about(root, install, mod, lang, lang_name, credits)
                 if zip:
                     target = self._free_path(os.path.join(dest_dir, base + ".zip"), base)
+                    if not inside(target, dest_dir) or os.path.realpath(target) == os.path.realpath(dest_dir):
+                        raise ValueError(f"Refusing to write outside destination folder: {target}")
                     tmp_zip = os.path.join(staging, "out.zip")
                     with zipfile.ZipFile(tmp_zip, "w", zipfile.ZIP_DEFLATED) as z:
                         for dp, _dirs, fn in os.walk(root):
@@ -745,6 +994,8 @@ class RimWorldPlugin(GamePlugin):
                     os.replace(tmp_zip, target)
                 else:
                     target = self._free_path(os.path.join(dest_dir, base), base)
+                    if not inside(target, dest_dir) or os.path.realpath(target) == os.path.realpath(dest_dir):
+                        raise ValueError(f"Refusing to write outside destination folder: {target}")
                     if os.path.isdir(target):
                         shutil.rmtree(target)       # an earlier Lokingual export of this package
                     os.replace(root, target)
@@ -768,14 +1019,17 @@ class RimWorldPlugin(GamePlugin):
             rel = f.rpartition(marker)[2]
             r = self._parse(f)
             for e in (r if r is not None else []):
-                if isinstance(e.tag, str):
+                if isinstance(e.tag, str) and _XML_KEY_RE.fullmatch(e.tag):
                     out.setdefault(e.tag, rel)
         return out
 
     def _languages_root(self, install, mod: ModInfo) -> str:
         """Folder (relative to the mod) whose Languages folder receives an author export: the root,
         unless the mod's LoadFolders.xml does not load the root for the current version."""
-        has_lf = any(f.lower() == "loadfolders.xml" for f in os.listdir(mod.path)) if os.path.isdir(mod.path) else False
+        try:
+            has_lf = any(f.lower() == "loadfolders.xml" for f in os.listdir(mod.path)) if os.path.isdir(mod.path) else False
+        except OSError:
+            return ""
         if not has_lf:
             return ""
         try:
@@ -806,29 +1060,64 @@ class RimWorldPlugin(GamePlugin):
         """An earlier export: CREDITS.txt with the Lokingual line and NOTHING else than what an
         export writes. A real mod (own About.xml, Defs, Assemblies …) is never one, even when an
         author-folder export was copied into it."""
+        if os.path.islink(path):
+            return False
         marker = "Machine translated with Lokingual"
         try:
             if os.path.isdir(path):
-                with open(os.path.join(path, "CREDITS.txt"), encoding="utf-8") as f:
-                    if marker not in f.read():
+                credits_file = os.path.join(path, "CREDITS.txt")
+                if os.path.islink(credits_file) or os.stat(credits_file).st_size > _MAX_EXPORT_MEMBER_BYTES:
+                    return False
+                if marker not in _read_text(credits_file):
+                    return False
+                for dp, dirs, fn in os.walk(path):
+                    if any(os.path.islink(os.path.join(dp, x)) for x in dirs + fn):
                         return False
-                for dp, _dirs, fn in os.walk(path):
                     for name in fn:
                         full = os.path.join(dp, name)
                         rel = os.path.relpath(full, path).replace(os.sep, "/")
-                        if not cls._export_entry_ok(rel, lambda: open(full, encoding="utf-8", errors="replace").read()):
+
+                        def read_fs(p: str = full) -> str:
+                            if os.stat(p).st_size > _MAX_EXPORT_MEMBER_BYTES:
+                                return ""
+                            return _read_text(p)
+
+                        if not cls._export_entry_ok(rel, read_fs):
                             return False
                 return True
             if os.path.isfile(path) and path.endswith(".zip"):
                 with zipfile.ZipFile(path) as z:
-                    if marker not in z.read(f"{base}/CREDITS.txt").decode("utf-8", "replace"):
+                    infos = z.infolist()
+                    if len(infos) > _MAX_ZIP_ENTRIES:
                         return False
-                    for name in z.namelist():
+                    by_name: dict[str, zipfile.ZipInfo] = {}
+                    for info in infos:
+                        if stat.S_ISLNK(info.external_attr >> 16):
+                            return False
+                        by_name[info.filename] = info
+
+                    def read_member(info: zipfile.ZipInfo) -> str | None:
+                        if info.file_size > _MAX_EXPORT_MEMBER_BYTES:
+                            return None
+                        with z.open(info) as f:
+                            data = f.read(_MAX_EXPORT_MEMBER_BYTES + 1)
+                        if len(data) > _MAX_EXPORT_MEMBER_BYTES:
+                            return None
+                        return data.decode("utf-8", "replace")
+
+                    cinfo = by_name.get(f"{base}/CREDITS.txt")
+                    if cinfo is None:
+                        return False
+                    ctext = read_member(cinfo)
+                    if ctext is None or marker not in ctext:
+                        return False
+                    for info in infos:
+                        name = info.filename
                         if name.endswith("/"):
                             continue
                         head, _, rel = name.partition("/")
                         if head != base or not cls._export_entry_ok(
-                                rel, lambda n=name: z.read(n).decode("utf-8", "replace")):
+                                rel, lambda i=info: read_member(i) or ""):
                             return False
                     return True
         except (OSError, KeyError, zipfile.BadZipFile, UnicodeDecodeError):
@@ -837,13 +1126,8 @@ class RimWorldPlugin(GamePlugin):
 
     def _free_path(self, path: str, base: str) -> str:
         """``path`` if it is free or an earlier Lokingual export, else ``name (2)`` …"""
-        if not os.path.exists(path) or self._is_lokingual_export(path, base):
-            return path
-        stem, ext = (path[:-4], ".zip") if path.endswith(".zip") else (path, "")
-        n = 2
-        while os.path.exists(f"{stem} ({n}){ext}"):
-            n += 1
-        return f"{stem} ({n}){ext}"
+        return free_path(path, lambda p: self._is_lokingual_export(p, base),
+                         folder=not path.lower().endswith(".zip"))
 
     @staticmethod
     def export_package_id(lang: str, package_id: str, mod_id: str = "") -> str:
@@ -858,29 +1142,34 @@ class RimWorldPlugin(GamePlugin):
         return full
 
     def _write_export_about(self, root, install, mod: ModInfo, lang, lang_name, credits) -> None:
-        orig = self._parse(os.path.join(mod.path, "About", "About.xml"))
+        about_src = os.path.join(mod.path, "About", "About.xml")
+        orig = self._parse(about_src) if inside(about_src, mod.path) else None
         versions = [(li.text or "").strip() for li in (orig.findall("supportedVersions/li") if orig is not None else [])]
-        versions = [v for v in versions if v] or [self._version(install)]
+        versions = [_BAD_XML_CHARS.sub("", v) for v in versions if v] or [self._version(install)]
+        clean = lambda s: _BAD_XML_CHARS.sub("", s or "")
         meta = ET.Element("ModMetaData")
-        ET.SubElement(meta, "name").text = f"{mod.name} – {lang_name} translation"
+        ET.SubElement(meta, "name").text = clean(f"{mod.name} – {lang_name} translation")
         ET.SubElement(meta, "author").text = self.EXPORT_AUTHOR
         ET.SubElement(meta, "packageId").text = self.export_package_id(lang, mod.package_id, mod.mod_id)
         sv = ET.SubElement(meta, "supportedVersions")
         for v in versions:
             ET.SubElement(sv, "li").text = v
-        ET.SubElement(meta, "description").text = (
+        ET.SubElement(meta, "description").text = clean(
             f"{lang_name} translation of {mod.name}. Requires the original mod; load it after the original.\n\n"
             + credits)
         if mod.package_id:
             deps = ET.SubElement(ET.SubElement(meta, "modDependencies"), "li")
-            ET.SubElement(deps, "packageId").text = mod.package_id
-            ET.SubElement(deps, "displayName").text = mod.name
+            ET.SubElement(deps, "packageId").text = clean(mod.package_id)
+            ET.SubElement(deps, "displayName").text = clean(mod.name)
             if "steamcommunity.com" in (mod.url or ""):
-                ET.SubElement(deps, "steamWorkshopUrl").text = mod.url
+                ET.SubElement(deps, "steamWorkshopUrl").text = clean(mod.url)
             elif mod.url:
-                ET.SubElement(deps, "downloadUrl").text = mod.url
-            ET.SubElement(ET.SubElement(meta, "loadAfter"), "li").text = mod.package_id
+                ET.SubElement(deps, "downloadUrl").text = clean(mod.url)
+            ET.SubElement(ET.SubElement(meta, "loadAfter"), "li").text = clean(mod.package_id)
         ET.indent(meta, "\t")
-        os.makedirs(os.path.join(root, "About"), exist_ok=True)
-        with open(os.path.join(root, "About", "About.xml"), "w", encoding="utf-8") as f:
+        about_out = os.path.join(root, "About", "About.xml")
+        if not inside(about_out, root):
+            raise ValueError(f"Refusing to write outside export folder: {about_out}")
+        os.makedirs(os.path.dirname(about_out), exist_ok=True)
+        with open(about_out, "w", encoding="utf-8") as f:
             f.write('<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(meta, encoding="unicode") + "\n")

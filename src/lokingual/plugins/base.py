@@ -37,10 +37,22 @@ _PERMISSION_WORDS = re.compile(r"licen[sc]e|permission|translat|re-?upload|redis
                                r"copyright|creative commons|\bcc[- ]by|\bmit\b|\bgpl", re.I)
 
 
+_WIN_RESERVED = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+
+
 def safe_name(name: str, limit: int = 80) -> str:
     """A folder/file name that is valid on Windows and Linux."""
     s = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name or "").strip().rstrip(". ")
-    return s[:limit].rstrip(". ") or "package"
+    s = s[:limit].rstrip(". ")
+    if not s:
+        return "package"
+    if s.partition(".")[0].rstrip(" ").upper() in _WIN_RESERVED:
+        s = ("_" + s)[:limit].rstrip(". ")
+    return s or "package"
 
 
 def export_base_name(mod: ModInfo, mods: dict[str, ModInfo], name: str | None = None) -> str:
@@ -48,7 +60,8 @@ def export_base_name(mod: ModInfo, mods: dict[str, ModInfo], name: str | None = 
     (a local copy and the Workshop copy, say) the package id – or, if that is shared too, the
     folder name – is added, so their exports never overwrite each other."""
     base = safe_name(name or mod.name)
-    twins = [m for m in mods.values() if m.mod_id != mod.mod_id and safe_name(m.name) == safe_name(mod.name)]
+    mod_safe = safe_name(mod.name)
+    twins = [m for m in mods.values() if m.mod_id != mod.mod_id and safe_name(m.name) == mod_safe]
     if not twins:
         return base
     pid = mod.package_id or ""
@@ -60,10 +73,10 @@ def inside(path: str, folder: str) -> bool:
     """``path`` is ``folder`` or somewhere below it (real paths)."""
     if not path or not folder:
         return False
-    p, f = os.path.realpath(path), os.path.realpath(folder)
     try:
+        p, f = os.path.realpath(path), os.path.realpath(folder)
         return os.path.commonpath([p, f]) == f
-    except ValueError:                       # different drives (Windows)
+    except (ValueError, OSError):            # different drives (Windows) or invalid path
         return False
 
 
@@ -81,19 +94,36 @@ def dest_problem(dest: str, install: GameInstall | None, mods: dict[str, ModInfo
     return "", ""
 
 
-def free_file(path: str, is_ours: Callable[[str], bool]) -> str:
-    """``path`` if it is free or ``is_ours(path)`` (an earlier export), else ``name (2).ext`` …
-    The extension is everything from the first dot of the file name (``x.de.lokingual.json``)."""
-    if not os.path.exists(path) or (os.path.isfile(path) and is_ours(path)):
+def free_path(path: str, is_ours: Callable[[str], bool], *, folder: bool = False) -> str:
+    """``path`` if it is free or ``is_ours(path)`` (an earlier export; symlinks are never ours),
+    else ``name (2)<ext>`` … also reusing a numbered candidate when ``is_ours(cand)``.
+    Extension: none for folders, ``.zip`` for zip archives, else from the first dot."""
+    def available(p: str) -> bool:
+        if not os.path.lexists(p):
+            return True
+        if os.path.islink(p):
+            return False
+        return bool(is_ours(p))
+
+    if available(path):
         return path
-    folder, name = os.path.split(path)
-    stem, dot, ext = name.partition(".")
+    parent, name = os.path.split(path)
+    if folder or (not os.path.islink(path) and os.path.isdir(path)):
+        stem, ext = name, ""
+    elif name.lower().endswith(".zip"):
+        stem, ext = name[:-4], name[-4:]
+    else:
+        s, dot, rest = name.partition(".")
+        stem, ext = s, dot + rest
     n = 2
     while True:
-        cand = os.path.join(folder, f"{stem} ({n}){dot}{ext}")
-        if not os.path.exists(cand) or (os.path.isfile(cand) and is_ours(cand)):
+        cand = os.path.join(parent, f"{stem} ({n}){ext}")
+        if available(cand):
             return cand
         n += 1
+
+
+free_file = free_path
 
 
 def permission_lines(text: str, limit: int = 8) -> list[str]:
@@ -112,8 +142,13 @@ def license_files(path: str) -> list[str]:
     """Licence files in a package folder (LICENSE*, LICENCE*, COPYING*; case-insensitive)."""
     found = set()
     if path and os.path.isdir(path):
-        for f in os.listdir(path):
-            if re.match(r"(licen[sc]e|copying)", f, re.I) and os.path.isfile(os.path.join(path, f)):
+        try:
+            names = os.listdir(path)
+        except OSError:
+            return []
+        for f in names:
+            full = os.path.join(path, f)
+            if re.match(r"(licen[sc]e|copying)", f, re.I) and inside(full, path) and os.path.isfile(full):
                 found.add(f)
     return sorted(found)
 
@@ -177,11 +212,15 @@ class GamePlugin(ABC):
         check_dest(dest_dir, install, mods)
 
         def ours(path: str, mid: str) -> bool:        # an earlier export of the same package
+            if not os.path.isfile(path):
+                return False
             try:
                 return (read_exchange_file(path).get("package") or {}).get("id") == mid
             except ValueError:
                 return False
 
+        if not lang or "/" in lang or "\\" in lang or ".." in lang:
+            raise ValueError(f"Invalid language code '{lang}'")
         out = []
         for mid in packages:
             entries = done_entries(units[mid], memory)
@@ -189,7 +228,11 @@ class GamePlugin(ABC):
                 log(f"{mods[mid].name}: nothing translated – skipped")
                 continue
             path = os.path.join(dest_dir, f"{export_base_name(mods[mid], mods)}.{lang}.lokingual.json")
-            path = free_file(path, lambda p, mid=mid: ours(p, mid))
+            if not inside(path, dest_dir) or os.path.realpath(path) == os.path.realpath(dest_dir):
+                raise ValueError(f"Refusing to write outside destination folder: {path}")
+            path = free_path(path, lambda p, mid=mid: ours(p, mid))
+            if not inside(path, dest_dir) or os.path.realpath(path) == os.path.realpath(dest_dir):
+                raise ValueError(f"Refusing to write outside destination folder: {path}")
             out.append(write_exchange_file(path, exchange_payload(self.id, lang, mods[mid], entries)))
             log(f"{mods[mid].name}: {len(entries)} strings -> {path}")
         return out
