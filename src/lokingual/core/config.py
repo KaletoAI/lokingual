@@ -272,11 +272,8 @@ class Config(dict):
 
     # ------------------------------------------------------------------ io
     def save(self) -> None:
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(dict(self), f, ensure_ascii=False, indent=2)
-        os.replace(tmp, self.path)
+        from .fsutil import atomic_write_json
+        atomic_write_json(self.path, dict(self), indent=2)
 
     def game(self, plugin_id: str) -> dict:
         return self.setdefault("games", {}).setdefault(plugin_id, {})

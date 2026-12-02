@@ -8,6 +8,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Iterable
 
+from .fsutil import atomic_write_json
 from .units import TextUnit, text_hash
 
 OPEN, TRANSLATED, REVIEWED, REFUSED, FAILED, STALE = "open", "translated", "reviewed", "refused", "failed", "stale"
@@ -17,6 +18,8 @@ TODO = frozenset({OPEN, FAILED, STALE, REFUSED})     # default selection of a tr
 HUMAN, LEGACY = "human", "legacy"                      # "model" of reviewed / imported entries
 REUSE = "reuse"                                        # "model" of translations taken over from an equal string
 BLOCKED_PREFIX = "[blocked by content policy]"         # last_output of a content-filter block
+LAST_OUTPUT_MAX = 8000                                 # cap of last_output kept on failed/refused attempts
+LEGACY_LAST_OUTPUT_CUT = 500                           # older memories cut last_output at 500 chars
 
 
 @dataclass
@@ -80,7 +83,9 @@ class TranslationMemory:
         self.path, self.lang = path, lang
         self.entries: dict[str, dict] = {}
         self.units: dict[str, str] = {}
+        self.rev: int = 0
         self._mtime: tuple[int, int] | None = None
+        self._units_changed: bool = False
         # hash -> ts of the reviewed entry this process deliberately replaced (overwrite_reviewed / reset)
         self._overwrote: dict[str, float] = {}
         if os.path.exists(path):
@@ -108,37 +113,57 @@ class TranslationMemory:
         if not os.path.exists(self.path) or self._stamp() == self._mtime:
             return
         disk_entries, disk_units = self._read()
+        changed = False
+
+        def merge_refused(mine: dict, theirs: dict) -> None:
+            nonlocal changed
+            if mine.get("status") != OPEN and theirs.get("refused_by"):
+                cur = list(mine.get("refused_by", ()))
+                new = [m for m in theirs["refused_by"] if m not in cur]
+                if new:
+                    mine["refused_by"] = cur + new
+                    changed = True
+
         for h, theirs in disk_entries.items():
             mine = self.entries.get(h)
             if mine is None:
                 self.entries[h] = theirs
+                changed = True
                 continue
             if theirs.get("status") == REVIEWED and mine.get("status") != REVIEWED:
                 if not (h in self._overwrote and theirs.get("ts", 0) <= self._overwrote[h]):
                     self.entries[h] = theirs              # their review beats my (older view's) machine write
+                    changed = True
+                else:
+                    merge_refused(mine, theirs)
                 continue
             if mine.get("backfilled") and (theirs.get("dst"), theirs.get("status")) != \
                     (mine.get("dst"), mine.get("status")):
                 self.entries[h] = theirs                  # their new result beats my metadata-only backfill
+                changed = True
                 continue
             if theirs.get("ts", 0) <= mine.get("ts", 0):
+                merge_refused(mine, theirs)
                 continue                                  # my change is newer (e.g. a reset or review)
             if mine.get("status") == REVIEWED and theirs.get("status") != REVIEWED:
                 continue                                  # human work beats a later machine result
             self.entries[h] = theirs
-        for uid, h in disk_units.items():
-            self.units.setdefault(uid, h)
+            changed = True
+        if changed:
+            self.rev += 1
+        if not self._units_changed:
+            self.units = dict(disk_units)
+        else:
+            for uid, h in disk_units.items():
+                self.units.setdefault(uid, h)
 
     # ------------------------------------------------------------ storage
     def save(self) -> None:
-        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
         self._merge_from_disk()
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"version": 1, "lang": self.lang, "entries": self.entries, "units": self.units},
-                      f, ensure_ascii=False, indent=0)
-        os.replace(tmp, self.path)
+        atomic_write_json(self.path, {"version": 1, "lang": self.lang, "entries": self.entries, "units": self.units},
+                          indent=0)
         self._mtime = self._stamp()
+        self._units_changed = False
 
     # ------------------------------------------------------------- access
     def get(self, source: str) -> dict | None:
@@ -174,10 +199,15 @@ class TranslationMemory:
                 e["attempt_model"], e["attempt_provider"] = model, provider or ""
             if dst is not None:
                 # the maker of this output: a later attempt without output must not take its credit
-                e["last_output"] = dst[:8000]           # long enough to reuse a long letter text as suggestion
+                e["last_output"] = dst[:LAST_OUTPUT_MAX]  # long enough to reuse a long letter text as suggestion
+                if len(dst) > LAST_OUTPUT_MAX:
+                    e["last_output_cut"] = True
+                else:
+                    e.pop("last_output_cut", None)
                 e["last_output_model"], e["last_output_provider"] = model or "", provider or ""
         has_good = old_status in DONE and bool(e.get("dst"))
         if status not in DONE and has_good:
+            self.rev += 1
             return                                   # keep the old translation active (ts unchanged:
                                                      # bookkeeping must not win a merge over newer work)
         if old_status == REVIEWED and status != REVIEWED:
@@ -191,6 +221,7 @@ class TranslationMemory:
                 e.pop(k, None)
             e["model"], e["provider"] = model or e.get("model", ""), provider or ""
         e.update(status=status, ts=time.time())
+        self.rev += 1
 
     def review(self, source: str, dst: str) -> None:
         """Human-approved translation; never overwritten automatically."""
@@ -202,6 +233,7 @@ class TranslationMemory:
         e.update(dst=dst, status=REVIEWED, model=HUMAN, provider="", ts=time.time())
         for k in ("backfilled", "revalidated", "reused_from"):
             e.pop(k, None)
+        self.rev += 1
 
     def reset(self, source: str) -> None:
         """Back to open (e.g. a bad translation); keeps the old text as suggestion."""
@@ -216,6 +248,7 @@ class TranslationMemory:
         for k in ("refused_by", "model", "provider", "backfilled", "revalidated", "reused_from"):
             e.pop(k, None)
         e.update(status=OPEN, ts=time.time())
+        self.rev += 1
 
     # ----------------------------------------------------------- sync/scan
     def sync(self, units: Iterable[TextUnit]) -> int:
@@ -230,9 +263,13 @@ class TranslationMemory:
             if prev and prev != h and h not in self.entries:
                 old = self.entries.get(prev, {})
                 self.entries[h] = {"src": u.source, "status": STALE, "suggestion": old.get("dst", ""),
-                                   "ts": int(time.time())}
+                                   "ts": time.time()}
                 stale += 1
-            self.units[u.uid] = h
+            if prev != h:
+                self.units[u.uid] = h
+                self._units_changed = True
+        if stale:
+            self.rev += 1
         return stale
 
     def select(self, units: Iterable[TextUnit], selection: "Selection | None", model: str) -> list[str]:
@@ -291,6 +328,8 @@ class TranslationMemory:
             if e.get("status") == TRANSLATED and (e.get("model") or "") in only:
                 e.update(model=model, provider=provider, backfilled=True, ts=time.time())
                 n += 1
+        if n:
+            self.rev += 1
         return n
 
     def revalidate(self, checker, refused_checker=None) -> int:
@@ -300,8 +339,9 @@ class TranslationMemory:
         done for refused entries (a false refusal, e.g. a game text that apologises itself);
         outputs of a content-policy block ("[blocked by content policy] …") are never promoted.
         A promoted refusal drops ``refused_by`` (all of it: the refusal is known to be false), so
-        the string is no longer kept away from those models. Outputs at the 500 character cut may
-        be truncated and are skipped. Returns the number of changed entries (save() after)."""
+        the string is no longer kept away from those models. Truncated outputs (``last_output_cut``,
+        or at the 500 / 8000 character cut) are skipped. Returns the number of changed entries
+        (save() after)."""
         n = 0
         for e in self.entries.values():
             out, src, status = e.get("last_output") or "", e.get("src"), e.get("status")
@@ -319,7 +359,8 @@ class TranslationMemory:
                 check = refused_checker
             else:
                 continue
-            if not out or not src or len(out) >= 500 or not check(src, out):
+            if not out or not src or e.get("last_output_cut") \
+                    or len(out) in (LEGACY_LAST_OUTPUT_CUT, LAST_OUTPUT_MAX) or not check(src, out):
                 continue
             if "last_output_model" in e:
                 model, provider = e["last_output_model"], e.get("last_output_provider", "")
@@ -335,6 +376,8 @@ class TranslationMemory:
             e.pop("backfilled", None)
             e.pop("reused_from", None)
             n += 1
+        if n:
+            self.rev += 1
         return n
 
     def reuse(self, source: str, dst: str, reused_from: str) -> bool:
@@ -348,6 +391,7 @@ class TranslationMemory:
         e.update(dst=dst, status=TRANSLATED, model=REUSE, provider="", reused_from=reused_from, ts=time.time())
         for k in ("backfilled", "revalidated"):
             e.pop(k, None)
+        self.rev += 1
         return True
 
     def counts(self, units: Iterable[TextUnit]) -> dict[str, int]:
@@ -361,9 +405,11 @@ class TranslationMemory:
         return c
 
     def import_pairs(self, pairs: dict[str, str], model: str = LEGACY) -> int:
+        if not isinstance(pairs, dict):
+            raise ValueError("expected a JSON object of source -> translation strings")
         n = 0
         for src, dst in pairs.items():
-            if dst and self.status(src) not in DONE:
+            if isinstance(src, str) and src and isinstance(dst, str) and dst and self.status(src) not in DONE:
                 self.set(src, dst, TRANSLATED, model)
                 n += 1
         return n

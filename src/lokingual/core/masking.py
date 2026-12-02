@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import re
 
-PLACEHOLDER = re.compile(r"\[[^\[\]\s]+\]|\{[^{}]+\}|\\n|</?(?:color|b|i)[^>]*>")
+PLACEHOLDER = re.compile(r"\[[^\[\]\s]+\]|\{[^{}]+\}|\\n|</?(?:color(?:=[^>]*)?|b|i|size(?:=[^>]*)?)>")
 _LONG_PREFIX = re.compile(r"\[([A-Z][A-Z0-9]{2,})_")
 _SHORT_PREFIX = re.compile(r"\[([A-Z])_")
+_UNMASK_PREFIX = re.compile(r"([\[{])([A-Z])_")
 
 
 def mask(text: str) -> tuple[str, dict[str, str]]:
@@ -26,7 +27,7 @@ def mask(text: str) -> tuple[str, dict[str, str]]:
 def unmask(text: str, inverse: dict[str, str]) -> str:
     if not inverse:
         return text
-    return _SHORT_PREFIX.sub(lambda m: "[" + inverse.get(m.group(1), m.group(1)) + "_", text)
+    return _UNMASK_PREFIX.sub(lambda m: m.group(1) + inverse.get(m.group(2), m.group(2)) + "_", text)
 
 
 def placeholders(text: str) -> set[str]:
@@ -72,9 +73,17 @@ def placeholders_ok(source: str, translation: str) -> bool:
     a symbol RimWorld knows, e.g. source ``[RECIPIENT_nameDef]`` -> ``[RECIPIENT_pronoun]`` /
     ``[RECIPIENT_possessive]`` (German grammar often needs a pronoun where English has none)."""
     src, dst = placeholders(source), placeholders(translation)
-    src_pawns = {s[1] for s in map(_pawn_symbol, src) if s}
-    if any(m.group(1) not in src_pawns for m in _GENDER_SWITCH.finditer(translation)):
+    src_syms = [s for s in map(_pawn_symbol, src) if s]
+    src_switches = [(m.group(0)[0], m.group(1)) for m in _GENDER_SWITCH.finditer(source)]
+    src_sym_pawns = {s[1] for s in src_syms}
+    src_pawns = src_sym_pawns | {p for _, p in src_switches}
+    switched = {m.group(1) for m in _GENDER_SWITCH.finditer(translation)}
+    if not switched <= src_pawns:
         return False                       # gender switch of a pawn the source does not mention
+    dst_syms = [s for s in map(_pawn_symbol, dst) if s]
+    only_switched = {p for _, p in src_switches} - src_sym_pawns
+    if only_switched and not only_switched <= (switched | {s[1] for s in dst_syms}):
+        return False                       # gender-switch-only source pawn dropped in translation
     missing = src - dst
     if missing:
         # German needs inflected pronouns ("ihre Brüste"), which RimWorld's uninflected
@@ -83,8 +92,6 @@ def placeholders_ok(source: str, translation: str) -> bool:
         # A pawn's name symbol may also be swapped for another name symbol of the same pawn
         # (the English source often misuses {X_nameShortPossessive} as a subject; German needs
         # "von {X_nameShort}"), and a pronoun for any other reference to the same pawn.
-        switched = {m.group(1) for m in _GENDER_SWITCH.finditer(translation)}
-        dst_syms = [s for s in map(_pawn_symbol, dst) if s]
         names_of = {(b, pawn) for b, pawn, sym in dst_syms if sym in NAME_SYMBOLS}
         refs_of = {(b, pawn) for b, pawn, _ in dst_syms}
         for ph in missing:
@@ -100,8 +107,8 @@ def placeholders_ok(source: str, translation: str) -> bool:
                     return False
             else:
                 return False
-    pawns = {(p[0], p[1]) for p in map(_pawn_symbol, src) if p}           # (bracket, pawn)
-    used = {p[2] for p in map(_pawn_symbol, src) if p}
+    pawns = {(p[0], p[1]) for p in src_syms} | set(src_switches)          # (bracket, pawn)
+    used = {p[2] for p in src_syms}
     for extra in dst - src:
         sym = _pawn_symbol(extra)
         if sym is None or (sym[0], sym[1]) not in pawns:
@@ -114,13 +121,19 @@ def placeholders_ok(source: str, translation: str) -> bool:
 # A real line break is sent as <br> – NOT as \n, because RimWorld texts also contain a literal
 # backslash-n (an escaped line break) that must come back unchanged.
 LINE_BREAK = "<br>"
+_LINE_SEPS = ("\n", "\u2028", "\u2029", "\x85")
 _BR = re.compile(r"<br\s*/?>", re.IGNORECASE)
 
 
 def to_line(text: str) -> str:
-    return text.replace("\r", "").replace("\n", LINE_BREAK).replace("\t", " ")
+    return (text.replace("\r", "")
+            .replace("\n", LINE_BREAK)
+            .replace("\u2028", LINE_BREAK)
+            .replace("\u2029", LINE_BREAK)
+            .replace("\x85", LINE_BREAK)
+            .replace("\t", " "))
 
 
 def from_line(line: str, original: str) -> str:
     """Undo to_line: <br> back to real line breaks (only if the original had any)."""
-    return _BR.sub("\n", line) if "\n" in original else line
+    return _BR.sub("\n", line) if any(c in original for c in _LINE_SEPS) else line

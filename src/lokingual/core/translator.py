@@ -23,7 +23,8 @@ CONTEXT_HEAD = "# Terms already translated (context only, do not output this lin
 SIMILAR_HEAD = "# Similar translated (context only, do not output this line): "
 CONTEXT_CHARS = 600            # budget of all context lines of a batch (terms first, then similar texts)
 MAX_SIMILAR = 2                # similar translated texts per batch
-_LINE = re.compile(r"^\s*([0-9a-z]+)\s*(?:\t|\s\|\s|:\s|\s{2,})(.*)$")
+_STRICT_LINE = re.compile(r"^\s*([0-9a-fA-F]+)\s*\t(.*)$")
+_LINE = re.compile(r"^\s*([0-9a-fA-F]+)\s*(?:\t|\s\|\s|:\s|\s{2,})(.*)$")
 
 
 def estimate_tokens(text: str) -> int:
@@ -63,29 +64,42 @@ def batch_payload(batch: "Batch", rules, memory, similar=None, target: str = "")
 
 def _split_blocked(batch: "Batch", error: Exception, provider, model: str, system: str, rules, memory,
                    provider_name: str, include_reviewed: bool, outcomes: dict, log,
-                   similar=None, target: str = "") -> tuple[int, int, int, Usage]:
+                   similar=None, target: str = "",
+                   should_stop: Callable[[], bool] = lambda: False) -> tuple[int, int, int, Usage]:
     """A content filter blocked the whole batch, usually because of one or a few texts. Halve
     it until the blocked texts stand alone: those become REFUSED (a refusal by this model),
     the others are translated normally."""
     ok = ref = bad = 0
     total = Usage()
     stack = [batch.items]
+    stopped = False
     while stack:
         items = stack.pop()
         if len(items) == 1:
             src = items[0][1]
-            memory.set(src, f"{BLOCKED_PREFIX} {error}", REFUSED, model, provider_name)
+            memory.set(src, f"{BLOCKED_PREFIX} {error}", REFUSED, model, provider_name,
+                       overwrite_reviewed=include_reviewed)
             outcomes[src] = REFUSED
             ref += 1
             continue
+        if stopped:
+            continue
         half = len(items) // 2
         for part in (items[:half], items[half:]):
+            if should_stop():
+                stopped = True
+                break
             sub = Batch(part)
             try:
                 answer, usage = provider.chat(model, system, batch_payload(sub, rules, memory, similar, target))
             except ContentBlocked as e:
                 error = e
                 stack.append(part)
+                continue
+            except (AuthError, BadRequest):
+                raise
+            except ProviderError as e:
+                log(f"    part of the batch failed: {e} – skipped, will be retried next run")
                 continue
             o, r, b = apply_response(sub, answer, memory, model, provider_name, include_reviewed, outcomes)
             ok, ref, bad = ok + o, ref + r, bad + b
@@ -175,14 +189,14 @@ def count_batches(texts: list[str], token_budget: int, rules: RuleIndex | None =
 
 def make_batches(texts: list[str], token_budget: int) -> list[Batch]:
     out, cur, n = [], [], 0
-    for idx, text in enumerate(texts):
+    for text in texts:
         masked, inv = masking.mask(text)
         masked = masking.to_line(masked)
         t = estimate_tokens(masked) + 3
         if cur and n + t > token_budget:
             out.append(Batch(cur))
             cur, n = [], 0
-        cur.append((format(idx, "x"), text, masked, inv))
+        cur.append((format(len(cur), "x"), text, masked, inv))
         n += t
     if cur:
         out.append(Batch(cur))
@@ -195,12 +209,18 @@ def apply_response(batch: Batch, response: str, memory: TranslationMemory, model
     receives source -> "translated" / "refused" / "failed" for every text of the batch."""
     kw = {"provider": provider, "overwrite_reviewed": overwrite_reviewed}
     outcomes = {} if outcomes is None else outcomes
-    expected = {i: (src, inv) for i, src, _, inv in batch.items}
+    expected = {i.lower(): (src, inv) for i, src, _, inv in batch.items}
     parsed: dict[str, str] = {}
-    for line in response.splitlines():
-        m = _LINE.match(line.strip("` "))
-        if m and m.group(1) in expected and m.group(1) not in parsed:
-            parsed[m.group(1)] = m.group(2).strip()
+    lines = [line.strip("` ") for line in response.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    for pat in (_STRICT_LINE, _LINE):
+        if len(parsed) == len(expected):
+            break
+        for line in lines:
+            m = pat.match(line)
+            if m:
+                k = m.group(1).lower()
+                if k in expected and k not in parsed:
+                    parsed[k] = m.group(2).strip()
     if refusal.batch_refused(response, len(parsed), len(expected)):
         for src, _ in expected.values():
             memory.set(src, response[:300], REFUSED, model, **kw)
@@ -294,9 +314,13 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
             except ContentBlocked as e:
                 log(f"  batch {n}/{len(plan)}: blocked by the provider's content policy – "
                     f"splitting it to find the blocked texts")
-                ok, ref, bad, usage = _split_blocked(b, e, provider, model, system, rules, memory,
-                                                     provider_name, selection.include_reviewed, outcomes, log,
-                                                     similar, target)
+                try:
+                    ok, ref, bad, usage = _split_blocked(b, e, provider, model, system, rules, memory,
+                                                         provider_name, selection.include_reviewed, outcomes, log,
+                                                         similar, target, should_stop)
+                except BaseException:
+                    memory.save()
+                    raise
             except ProviderError as e:
                 log(f"  batch {n}/{len(plan)}: {e} – skipped, will be retried next run")
                 if on_batch:                          # progress still moves on (stats unchanged)

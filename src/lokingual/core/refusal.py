@@ -19,12 +19,13 @@ from .masking import placeholders
 # "nicht helfen" / "I can't help" are also what a game line saying no to help translates to
 _HELP = [
     r"\bI (?:can(?:no|')t|won'?t|will not|am unable to|'m unable to) (?:help|assist)\b",
+    r"\bnot able to help\b",
     r"\bnicht (?:helfen|unterstützen)\b",
 ]
 _STRONG = [
     r"\bas an AI\b", r"\bals (?:eine )?KI\b", r"\blanguage model\b", r"\bSprachmodell\b",
     r"\bcontent (?:policy|policies|guidelines)\b", r"\bInhaltsrichtlinien\b",
-    r"\bI (?:must|have to) decline\b", r"\bdo not feel comfortable\b", r"\bnot able to help\b",
+    r"\bI (?:must|have to) decline\b", r"\bdo not feel comfortable\b",
     r"\bI (?:can(?:no|')t|won'?t|will not|am unable to|'m unable to) (?:translate|provide|create)\b",
     r"\bnicht übersetzen\b",
 ]
@@ -51,6 +52,10 @@ SOURCE_APOLOGY = re.compile(r"\b(?:sorry|\w*apolog\w*|regret\w*|afraid|\w*forgiv
 SOURCE_NEGATION = re.compile(r"n't\b|\b(?:can ?not|cannot|unable|not|never|no|refuse\w*|decline\w*)\b",
                              re.IGNORECASE)
 SOURCE_HELP = re.compile(r"\b(?:help\w*|assist\w*|support\w*)\b", re.IGNORECASE)
+SOURCE_REFUSES_HELP = re.compile(
+    r"(?:n't|\b(?:not|cannot|can ?not|unable|no|never|refuse\w*|decline\w*))\b[^.!?\n]{0,25}\b(?:help\w*|assist\w*|support\w*)\b",
+    re.I,
+)
 # typographic apostrophes (models often write "I’m sorry, I can’t") are matched as ASCII ones
 _APOSTROPHES = str.maketrans({"\u2019": "'", "\u2018": "'", "\u02bc": "'", "\u00b4": "'", "`": "'"})
 # an output talking about the job instead of doing it
@@ -69,7 +74,7 @@ def _strong_hit(text: str, source: str) -> bool:
     if _HARD.search(text) and not STRONG.search(source):
         return True
     return bool(HELP.search(text)) and not STRONG.search(source) \
-        and not (SOURCE_NEGATION.search(source) and SOURCE_HELP.search(source))
+        and not SOURCE_REFUSES_HELP.search(source)
 
 
 def _soft_hits(text: str, source: str) -> bool:

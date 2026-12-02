@@ -202,13 +202,11 @@ class Workspace:
             u = self.plugin.extract(self.install, m)
             if any(x.translatable for x in u):
                 units[m.mod_id] = u
-        os.makedirs(self.dir, exist_ok=True)
-        tmp = self.scan_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"install": self.install.path, "version": self.install.version,
-                       "mods": [vars(m) for m in mods if m.mod_id in units],
-                       "units": {k: [x.to_dict() for x in v] for k, v in units.items()}}, f, ensure_ascii=False)
-        os.replace(tmp, self.scan_path)
+        from .fsutil import atomic_write_json
+        atomic_write_json(self.scan_path, {
+            "install": self.install.path, "version": self.install.version,
+            "mods": [vars(m) for m in mods if m.mod_id in units],
+            "units": {k: [x.to_dict() for x in v] for k, v in units.items()}})
         stale = self.memory.sync(u for v in units.values() for u in v)
         self.revalidated = self.memory.revalidate(_line_ok, _refusal_ok)
         self.memory.save()
@@ -446,14 +444,16 @@ class Workspace:
 
     def _reuse_key(self) -> tuple:
         mem = self.memory
-        entries = list(mem.entries.values())             # snapshot: a run may add entries meanwhile
-        return len(entries), mem._mtime, sum(1 for e in entries if e.get("status") in DONE)
+        return mem.rev, mem._mtime
 
     def reuse_index_pending(self) -> int:
         """0 if reuse_index() is built and current, else the number of translated strings it would
         index (building takes ~0.2 s per 10k: the review builds a large one in a worker)."""
-        key = self._reuse_key()
-        return 0 if self._reuse is not None and self._reuse[0] == key else max(key[2], 1)
+        cur = self._reuse
+        if cur is not None and cur[0] == self._reuse_key():
+            return 0
+        entries = list(self.memory.entries.values())             # snapshot: a run may add entries meanwhile
+        return max(sum(1 for e in entries if e.get("status") in DONE), 1)
 
     def _caches(self, index: ReuseIndex) -> tuple[dict, dict]:
         """(similar, exact) lookup caches of ``index`` (throwaway ones for an outdated index)."""

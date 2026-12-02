@@ -63,10 +63,28 @@ def test_revalidate_promotes_failed_last_output(tmp_path):
 
 
 def test_revalidate_skips_possibly_truncated(tmp_path):
+    from lokingual.core.memory import LAST_OUTPUT_MAX, LEGACY_LAST_OUTPUT_CUT
+    mem = TranslationMemory(str(tmp_path / "m.json"), "de")
+    long_src = "word " * 2000
+    mem.set(long_src, "Wort " * 2000, FAILED, "m1")              # cut at LAST_OUTPUT_MAX (8000 chars)
+    assert len(mem.get(long_src)["last_output"]) == LAST_OUTPUT_MAX
+    assert mem.get(long_src)["last_output_cut"] is True
+    # legacy memories without last_output_cut at 500 or 8000 chars are also skipped
+    mem.set("legacy500", "x" * LEGACY_LAST_OUTPUT_CUT, FAILED, "m1")
+    mem.set("legacy8000", "y" * LAST_OUTPUT_MAX, FAILED, "m1")
+    assert "last_output_cut" not in mem.get("legacy500")
+    assert "last_output_cut" not in mem.get("legacy8000")
+    assert mem.revalidate(lambda s, o: True) == 0
+
+
+def test_revalidate_promotes_1000_char_failed_output(tmp_path):
     mem = TranslationMemory(str(tmp_path / "m.json"), "de")
     long_src = "word " * 200
-    mem.set(long_src, "Wort " * 200, FAILED, "m1")              # last_output cut at 500 chars
-    assert mem.revalidate(lambda s, o: True) == 0
+    long_out = "Wort " * 200                                     # 1000 chars: not truncated
+    mem.set(long_src, long_out, FAILED, "m1")
+    assert "last_output_cut" not in mem.get(long_src)
+    assert mem.revalidate(lambda s, o: True) == 1
+    assert mem.translation(long_src) == long_out
 
 
 # ------------------------------------------------------------------ rules

@@ -6,13 +6,13 @@ Nothing here publishes or sends anything; files are only written where the calle
 from __future__ import annotations
 
 import json
-import os
 import re
 import time
 from collections import Counter
 from typing import Iterable
 
-from .memory import DONE, HUMAN, LEGACY, REVIEWED, TRANSLATED, TranslationMemory
+from .fsutil import atomic_write_json
+from .memory import DONE, HUMAN, LEGACY, REUSE, REVIEWED, TRANSLATED, TranslationMemory
 from .units import ModInfo, TextUnit
 
 FORMAT = "lokingual-translations"
@@ -37,14 +37,14 @@ def done_entries(units: Iterable[TextUnit], memory: TranslationMemory) -> list[d
 
 def credit_stats(entries: list[dict]) -> tuple[list[str], float]:
     """(models used, sorted by use; "unknown" for entries without a recorded model,
-    reviewed-by-hand entries are not a model) and the share of reviewed entries in percent."""
+    reviewed-by-hand and reused entries are not a model) and the share of reviewed entries in percent."""
     models: Counter = Counter()
     reviewed = 0
     for e in entries:
         if e["status"] == REVIEWED:
             reviewed += 1
         m = e.get("model") or ""
-        if m == HUMAN:
+        if m in (HUMAN, REUSE):
             continue
         models["unknown" if m in ("", LEGACY) else m] += 1
     pct = 100.0 * reviewed / len(entries) if entries else 0.0
@@ -84,11 +84,7 @@ def exchange_payload(game: str, lang: str, mod: ModInfo, entries: list[dict]) ->
 
 
 def write_exchange_file(path: str, payload: dict) -> str:
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, path)
+    atomic_write_json(path, payload, indent=1)
     return path
 
 
