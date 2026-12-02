@@ -21,6 +21,7 @@ VM_PID_FILE="$VM_DIR/windows-11/windows-11.pid"
 VM_LOG="$VM_DIR/quickemu.log"
 SSH_KEY="$VM_DIR/id_ed25519"
 KNOWN_HOSTS="$VM_DIR/known_hosts"
+VIRTIO_ISO_URL="https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso"
 
 CLEANUP_HTTP_PID=""
 CLEANUP_TMP_DIR=""
@@ -179,6 +180,85 @@ set_conf_kv() {
   rm -f -- "$tmp"
 }
 
+is_iso_file() {
+  local iso_path="$1"
+  [[ -f "$iso_path" ]] || return 1
+  local size=""
+  size="$(stat -c '%s' -- "$iso_path" 2>/dev/null)" || return 1
+  [[ "$size" =~ ^[0-9]+$ ]] || return 1
+  [[ "$size" -gt 1048576 ]] || return 1
+  local sig=""
+  sig="$(dd if="$iso_path" bs=1 skip=32769 count=5 status=none 2>/dev/null | tr '\0' '?')" || return 1
+  [[ "$sig" == "CD001" ]]
+}
+
+ensure_virtio_iso() {
+  local target="$VM_DIR/windows-11/virtio-win.iso"
+  if is_iso_file "$target"; then
+    return 0
+  fi
+
+  if [[ -e "$target" || -L "$target" ]]; then
+    echo "HINWEIS: $target ist kein gültiges ISO-Abbild (z. B. HTML-Seite durch Bot-Schutz) – lade neu herunter..."
+  else
+    echo "HINWEIS: $target fehlt – lade VirtIO-Treiber-ISO herunter..."
+  fi
+
+  command -v curl >/dev/null 2>&1 || die "curl nicht gefunden. Bitte virtio-win.iso manuell von $VIRTIO_ISO_URL herunterladen und unter $target speichern."
+
+  mkdir -p "$(dirname "$target")"
+  local part="${target}.part"
+  rm -f -- "$part"
+
+  echo "Lade VirtIO-Treiber-ISO von $VIRTIO_ISO_URL ..."
+  if ! curl -fL --retry 3 -A "curl/8.12" -o "$part" "$VIRTIO_ISO_URL"; then
+    rm -f -- "$part"
+    die "Download von virtio-win.iso fehlgeschlagen. Bitte manuell von $VIRTIO_ISO_URL herunterladen (z. B. mit 'curl -fL -A \"curl/8.12\" -o \"$target\" \"$VIRTIO_ISO_URL\"') und unter $target speichern."
+  fi
+
+  if ! is_iso_file "$part"; then
+    rm -f -- "$part"
+    die "Heruntergeladene Datei für virtio-win.iso ist kein gültiges ISO-Abbild (evtl. HTML-Fehlerseite). Bitte manuell von $VIRTIO_ISO_URL herunterladen und unter $target speichern."
+  fi
+
+  mv -f -- "$part" "$target"
+  echo "VirtIO-Treiber-ISO erfolgreich gespeichert unter $target."
+}
+
+check_windows_iso() {
+  local win_iso="$VM_DIR/windows-11/windows-11.iso"
+  local disk_img="$VM_DIR/windows-11/disk.qcow2"
+
+  if [[ -e "$disk_img" ]] || is_iso_file "$win_iso"; then
+    return 0
+  fi
+
+  mkdir -p "$VM_DIR/windows-11"
+
+  echo ""
+  if [[ -e "$win_iso" || -L "$win_iso" ]]; then
+    echo "HINWEIS: $win_iso existiert zwar, ist aber kein gültiges ISO-Abbild"
+    echo "(vermutlich eine HTML-Fehlerseite oder eine beschädigte/kaputte Datei)."
+  else
+    echo "HINWEIS: Windows-11-ISO fehlt unter $win_iso"
+    echo "(der automatische Download von Microsoft wurde vermutlich blockiert)."
+  fi
+
+  cat <<EOF
+
+Bitte das Windows-11-ISO manuell im Browser herunterladen:
+  1. Im Browser öffnen:
+       https://www.microsoft.com/de-de/software-download/windows11
+  2. „Windows 11-Datenträgerimage (ISO) für x64-Geräte“ auswählen
+     (Sprache beliebig, z. B. Deutsch oder Englisch) und herunterladen.
+  3. Die ISO-Datei genau unter folgendem Pfad speichern (ggf. defekte Datei ersetzen):
+       $win_iso
+  4. Danach die VM starten:
+       $0 start
+EOF
+  return 1
+}
+
 ps_quote() {
   local s="$1"
   s="${s//\'/\'\'}"
@@ -282,17 +362,24 @@ cmd_create() {
     local quickget_bin=""
     quickget_bin="$(find_quickget)"
     echo "Lade Windows 11 über $quickget_bin in $VM_DIR herunter..."
+    local quickget_rc=0
     (
       cd "$VM_DIR"
       "$quickget_bin" windows 11
-    )
-    [[ -f "$VM_CONF" ]] || die "quickget hat $VM_CONF nicht erzeugt."
+    ) || quickget_rc=$?
+    [[ -f "$VM_CONF" ]] || die "quickget hat $VM_CONF nicht erzeugt (Exit-Code $quickget_rc)."
   fi
+
+  ensure_virtio_iso
 
   set_conf_kv "$VM_CONF" "cpu_cores" "$VM_CPUS"
   set_conf_kv "$VM_CONF" "ram" "$VM_RAM"
   set_conf_kv "$VM_CONF" "disk_size" "$VM_DISK"
   echo "Konfiguration in $VM_CONF aktualisiert (cpu_cores=$VM_CPUS, ram=$VM_RAM, disk_size=$VM_DISK)."
+
+  if ! check_windows_iso; then
+    return 0
+  fi
 
   cat <<EOF
 
@@ -329,6 +416,11 @@ cmd_start() {
   if existing_pid="$(vm_pid)"; then
     echo "VM läuft bereits (PID $existing_pid)."
     exit 0
+  fi
+
+  ensure_virtio_iso
+  if ! check_windows_iso >&2; then
+    exit 1
   fi
 
   if [[ ! -w /dev/kvm ]]; then

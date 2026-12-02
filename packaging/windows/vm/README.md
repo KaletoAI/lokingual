@@ -139,6 +139,14 @@ Microsoft ändert die Download-Mechanismen für Windows-ISOs regelmäßig, wesha
 2. Mit `~/.local/share/quickemu-git/quickget --help` bzw. `packaging/windows/vm/winvm.sh --help` prüfen, welche Optionen verfügbar sind.
 3. Falls in `$LOKINGUAL_VM_DIR` ein unvollständiger Download liegt und noch keine `windows-11.conf` erzeugt wurde, das halb angelegte Unterverzeichnis `windows-11/` löschen und `packaging/windows/vm/winvm.sh create` erneut starten.
 
+### Windows-11-ISO fehlt (Microsoft blockiert automatischen Download)
+Wenn Microsoft den direkten Download per `quickget` für die eigene IP blockiert, legt `quickget` zwar `windows-11.conf` an, aber `$LOKINGUAL_VM_DIR/windows-11/windows-11.iso` fehlt (oder ist beschädigt).
+- `winvm.sh create` und `winvm.sh start` erkennen dies vor dem ersten Start (`disk.qcow2` existiert noch nicht) und zeigen eine Anleitung an: Das ISO im Browser unter <https://www.microsoft.com/de-de/software-download/windows11> („Windows 11-Datenträgerimage (ISO) für x64-Geräte“, Sprache beliebig) herunterladen, genau unter `$LOKINGUAL_VM_DIR/windows-11/windows-11.iso` speichern und danach `packaging/windows/vm/winvm.sh start` ausführen.
+
+### `virtio-win.iso` ist nur eine HTML-Seite oder fehlt
+Der Bot-Schutz von `fedorapeople.org` liefert auf den Browser-User-Agent von `quickget` mitunter nur eine kleine HTML-Seite statt des echten VirtIO-Treiber-ISOs (~880 MB).
+- `winvm.sh create` und `winvm.sh start` prüfen die ISO-Signatur (`CD001`) automatisch und laden `virtio-win.iso` bei Bedarf mit `curl -fL --retry 3 -A "curl/8.12"` von `https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso` neu herunter. Schlägt auch das fehl, kann die Datei von dieser URL manuell geladen und unter `$LOKINGUAL_VM_DIR/windows-11/virtio-win.iso` abgelegt werden.
+
 ### Kein `/dev/kvm` oder fehlende Schreibrechte
 - Existiert `/dev/kvm` überhaupt nicht, muss im BIOS/UEFI des Rechners die Hardware-Virtualisierung (**Intel VT-x** bzw. **AMD-V / SVM**) aktiviert werden.
 - Existiert `/dev/kvm`, ist aber nicht beschreibbar, den eigenen Benutzer zur Gruppe `kvm` hinzufügen und sich anschließend **komplett ab- und wieder anmelden**:
