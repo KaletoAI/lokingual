@@ -19,7 +19,7 @@ from ..core import secrets
 from ..core.memory import FAILED, LEGACY, OPEN, REFUSED, REVIEWED, STALE, TODO, TRANSLATED, Selection
 from ..core.workspace import ProviderInfo, Workspace, WorkspaceError
 from .icons import icon
-from .settings_dialog import BATCH_HINT, BATCH_MAX, BATCH_MIN
+from .settings_dialog import BATCH_HINT, BATCH_MAX, BATCH_MIN, LENGTH_MAX, LENGTH_MIN, LENGTH_TOOLTIP
 from .theme import set_role
 from .util import NO_MODEL, OUTPUT_FACTOR, ElidedCombo, FitScrollBody, approx_cost, model_label, plural, provider_label
 from .widgets import BannerLabel
@@ -66,12 +66,14 @@ class TranslateDialog(QDialog):
     translated = Signal()
 
     def __init__(self, workspace: Workspace, packages: list[str] | None, parent: QWidget | None = None,
-                 texts: list[str] | None = None):
-        """`texts`: limit the run to these source strings (e.g. rows selected in the review window)."""
+                 texts: list[str] | None = None, max_chars: dict[str, int] | None = None):
+        """`texts`: limit the run to these source strings (e.g. rows selected in the review window).
+        `max_chars`: manual per-text character limits for this run."""
         super().__init__(parent)
         self.ws, self.packages = workspace, packages or None
         self.cfg = workspace.cfg
         self.texts = set(texts) if texts else None
+        self.max_chars: dict[str, int] | None = dict(max_chars) if max_chars else None
         self.job: Job | None = None
         self._todo: tuple[int, int] | None = None  # (strings, input tokens) the current selection sends
         self._retry: list[str] = []                # strings the last run's provider refused
@@ -262,6 +264,31 @@ class TranslateDialog(QDialog):
         self.token_budget.setSpecialValueText("unlimited")
         self.token_budget.setToolTip("Stop once this many tokens (input + output) were used. 0 = unlimited.")
         form.addRow("Token budget:", self.token_budget)
+        length_on, length_pct = self.ws.length_settings()
+        length_tip = f"{LENGTH_TOOLTIP}\nFor this run only (default in Settings > General)."
+        self.length_check = QCheckBox("Limit translations to the source length +")
+        self.length_check.setChecked(length_on)
+        self.length_check.setToolTip(length_tip)
+        self.length_spin = QSpinBox(minimum=LENGTH_MIN, maximum=LENGTH_MAX)
+        self.length_spin.setSuffix(" %")
+        self.length_spin.setValue(length_pct)
+        self.length_spin.setEnabled(length_on)
+        self.length_spin.setToolTip(length_tip)
+        self.length_check.toggled.connect(lambda _on: self._on_length_changed())
+        self.length_spin.valueChanged.connect(lambda _v: self._on_length_changed())
+        self.length_hint = QLabel()
+        self.length_hint.setWordWrap(True)
+        self.length_hint.setTextFormat(Qt.TextFormat.PlainText)
+        set_role(self.length_hint, "muted")
+        if self.max_chars:
+            self.length_check.hide()
+            self.length_spin.hide()
+        self._update_length_hint()
+        length_row = QHBoxLayout()
+        length_row.addWidget(self.length_check)
+        length_row.addWidget(self.length_spin)
+        length_row.addWidget(self.length_hint, 1)
+        form.addRow("Max length:", length_row)
         self.reasoning_combo = QComboBox()
         self.reasoning_combo.setToolTip("Reasoning for this run only (e.g. raise the effort to re-translate hard "
                                         "strings). The default is set in Settings > Providers.")
@@ -442,6 +469,28 @@ class TranslateDialog(QDialog):
         if index >= 0:
             self.reasoning_combo.setCurrentIndex(index)
 
+    # ----------------------------------------------------------- max length
+    def length_percent(self) -> int | None:
+        """Percent limit for this run, or None when the length limit is off."""
+        return self.length_spin.value() if self.length_check.isChecked() else None
+
+    def _on_length_changed(self) -> None:
+        self.length_spin.setEnabled(self.length_check.isChecked() and not self.is_running())
+        self._update_length_hint()
+        self._update_plan()
+
+    def _update_length_hint(self) -> None:
+        if self.max_chars:
+            if len(self.max_chars) == 1:
+                n = next(iter(self.max_chars.values()))
+                self.length_hint.setText(f"Manual limit: {plural(n, 'character')}")
+            else:
+                self.length_hint.setText(f"Manual limits for {plural(len(self.max_chars), 'string')}")
+        elif self.length_check.isChecked():
+            self.length_hint.setText(f"e.g. 100 → {100 + self.length_spin.value()} characters")
+        else:
+            self.length_hint.setText("")
+
     # ------------------------------------------------------------ batches
     def _fill_batch_size(self) -> None:
         """Batch size of the chosen provider (its own, else the general one)."""
@@ -471,7 +520,8 @@ class TranslateDialog(QDialog):
             return
         provider = self.provider() if self.provider_info() is not None else None
         try:
-            self._plan = self.ws.batch_plan(self.selection(), provider, self.batch_tokens(), texts=texts)
+            self._plan = self.ws.batch_plan(self.selection(), provider, self.batch_tokens(), texts=texts,
+                                            length_percent=self.length_percent(), max_chars=self.max_chars)
         except WorkspaceError:
             self._plan = None
         if self._plan is None:
@@ -741,8 +791,11 @@ class TranslateDialog(QDialog):
         deploy = self.deploy_check.isChecked()
         batch_tokens = self.batch_tokens()
         reasoning_mode = self.reasoning_mode() if provider == self.provider() else None
+        length_percent = self.length_percent()
+        max_chars = dict(self.max_chars) if self.max_chars is not None else None
         try:
-            plan_total = ws.batch_plan(selection, provider, batch_tokens)[1]
+            plan_total = ws.batch_plan(selection, provider, batch_tokens,
+                                       length_percent=length_percent, max_chars=max_chars)[1]
         except WorkspaceError:
             plan_total = 0
 
@@ -755,7 +808,8 @@ class TranslateDialog(QDialog):
                                   max(plan_total, total), max_batches or 0))
             stats = ws.translate(provider, selection, max_batches=max_batches, batch_tokens=batch_tokens, log=log,
                                  should_stop=should_stop, max_tokens=max_tokens, on_batch=on_batch,
-                                 reasoning_mode=reasoning_mode)
+                                 reasoning_mode=reasoning_mode, length_percent=length_percent,
+                                 max_chars=max_chars)
             if should_stop():
                 return RunResult(stats, stopped=True, provider=provider)
             build = None
@@ -841,6 +895,14 @@ class TranslateDialog(QDialog):
             parts.append("The token budget was reached – the run stopped early.")
         if r.build is not None:
             parts.append(self._build_summary(r.build))
+        over = getattr(st, "too_long", 0) or 0
+        if over > 0:
+            if over == 1:
+                parts.append(f"{plural(over, 'translation')} is longer than its limit – "
+                             "it is marked as too long in the review.")
+            else:
+                parts.append(f"{plural(over, 'translation')} are longer than their limit – "
+                             "they are marked as too long in the review.")
         return " ".join(parts)
 
     @staticmethod
@@ -930,10 +992,11 @@ class TranslateDialog(QDialog):
 
     def _set_running(self, running: bool) -> None:
         widgets = [self.close_btn, self.provider_combo, self.model_list, self.max_batches, self.token_budget,
-                   self.batch_spin, self.reasoning_combo, self.include_reviewed_check, self.deploy_check,
-                   self.retry_combo, *self.status_checks.values()]
+                   self.batch_spin, self.length_check, self.reasoning_combo, self.include_reviewed_check,
+                   self.deploy_check, self.retry_combo, *self.status_checks.values()]
         for w in widgets:
             w.setEnabled(not running)
+        self.length_spin.setEnabled(not running and self.length_check.isChecked())
         self.reuse_btn.setEnabled(not running and bool(self._reuse and self._reuse.exact))
         if not running:
             self._update_model_filter_state()

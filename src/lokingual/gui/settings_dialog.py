@@ -24,7 +24,7 @@ from urllib.parse import urlsplit
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QBrush, QColor, QIcon, QKeyEvent
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
     QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
     QScrollArea, QSizePolicy, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
@@ -33,6 +33,7 @@ from ..core import reasoning
 from ..core import secrets as keystore
 from ..core.config import Config, clean_context, clean_price, duplicate_name, is_legacy_provider, \
     make_provider, short_model, split_legacy_provider
+from ..core.length import DEFAULT_PERCENT
 from ..plugins import load_plugins
 from ..core.llm import ModelInfo, OpenAICompatible
 from ..core.workspace import LANG_NAMES
@@ -44,6 +45,10 @@ from .workers import Job
 
 BATCH_MIN, BATCH_MAX = 200, 20000
 DEFAULT_BATCH = 2000
+LENGTH_MIN, LENGTH_MAX = 0, 500
+LENGTH_TOOLTIP = ("Every text is sent to the model with this character limit (initial translation and "
+                  "re-translation). Translations that are still longer are kept and marked as too long in "
+                  "the review.")
 # provider settings edited by the form; others (reasoning, request_extra, …) are kept
 FORM_KEYS = ("url", "model", "price", "context", "batch_tokens")
 DUPLICATE_DROPS = ("reasoning",)                          # not copied by "Duplicate" (tested for another model)
@@ -1380,6 +1385,22 @@ class GeneralTab(QWidget):
         self.batch_spin.setSingleStep(100)
         self.batch_spin.setSuffix(" tokens")
         self.batch_spin.setValue(int(draft.get("batch_tokens", 2000)))
+        raw_limit = draft.get("length_limit", True)
+        limit_on = raw_limit if isinstance(raw_limit, bool) else bool(raw_limit)
+        self.length_check = QCheckBox("Limit translations to the source length +")
+        self.length_check.setChecked(limit_on)
+        self.length_check.setToolTip(LENGTH_TOOLTIP)
+        self.length_spin = QSpinBox()
+        self.length_spin.setRange(LENGTH_MIN, LENGTH_MAX)
+        self.length_spin.setSuffix(" %")
+        self.length_spin.setValue(self._clean_percent(draft.get("length_percent", DEFAULT_PERCENT)))
+        self.length_spin.setEnabled(limit_on)
+        self.length_spin.setToolTip(LENGTH_TOOLTIP)
+        self.length_check.toggled.connect(self.length_spin.setEnabled)
+        length_row = QHBoxLayout()
+        length_row.addWidget(self.length_check)
+        length_row.addWidget(self.length_spin)
+        length_row.addStretch(1)
         self.theme_combo = QComboBox()
         for mode, label in self.APPEARANCE_CHOICES:
             self.theme_combo.addItem(label, mode)
@@ -1389,6 +1410,7 @@ class GeneralTab(QWidget):
         form = QFormLayout(self)
         form.addRow("Target language:", self.lang_combo)
         form.addRow("Batch size:", self.batch_spin)
+        form.addRow("Max length:", length_row)
         form.addRow("Appearance:", self.theme_combo)
 
     def _on_theme_changed(self, _index: int = 0) -> None:
@@ -1409,11 +1431,23 @@ class GeneralTab(QWidget):
                 langs.setdefault(code, name)
         return langs
 
+    @staticmethod
+    def _clean_percent(value) -> int:
+        if isinstance(value, bool):
+            return DEFAULT_PERCENT
+        try:
+            n = int(value)
+        except (TypeError, ValueError, OverflowError):
+            return DEFAULT_PERCENT
+        return max(LENGTH_MIN, min(LENGTH_MAX, n))
+
     def write_back(self) -> None:
         code = self.lang_combo.currentData()
         if code:
             self.draft["target_language"] = code
         self.draft["batch_tokens"] = self.batch_spin.value()
+        self.draft["length_limit"] = self.length_check.isChecked()
+        self.draft["length_percent"] = self.length_spin.value()
         self.draft["theme"] = self.theme_combo.currentData() or "system"
 
 
@@ -1495,6 +1529,8 @@ class SettingsDialog(QDialog):
     def _sync_batch_default(self) -> None:
         """The provider's "default" batch text follows the (unsaved) General batch size."""
         self.draft["batch_tokens"] = self.general_tab.batch_spin.value()
+        self.draft["length_limit"] = self.general_tab.length_check.isChecked()
+        self.draft["length_percent"] = self.general_tab.length_spin.value()
         self.providers_tab._update_batch_default()
 
     def active_jobs(self) -> list[Job]:
