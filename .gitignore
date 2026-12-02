@@ -10,3 +10,9 @@ build/
 # never commit game/mod data or translation memories
 data/
 *.tm.json
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.json.migrated
+memory-*.json
+memory-*.backup-*
