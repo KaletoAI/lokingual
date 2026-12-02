@@ -46,7 +46,8 @@ NEGATION = re.compile("|".join(_NEGATION), re.IGNORECASE)
 REFUSAL = re.compile("|".join(_STRONG + _HELP + _APOLOGY + _NEGATION), re.IGNORECASE)   # any refusal wording
 
 # words in a source that make the matching output wording expected
-SOURCE_APOLOGY = re.compile(r"\b(?:sorry|apolog\w*|regret\w*|afraid|forgive|pardon|excuse)\b", re.IGNORECASE)
+SOURCE_APOLOGY = re.compile(r"\b(?:sorry|\w*apolog\w*|regret\w*|afraid|\w*forgiv\w*|pardon|excus\w*)\b",
+                            re.IGNORECASE)       # also "unapologetic", "unforgiving", "inexcusable"
 SOURCE_NEGATION = re.compile(r"n't\b|\b(?:can ?not|cannot|unable|not|never|no|refuse\w*|decline\w*)\b",
                              re.IGNORECASE)
 SOURCE_HELP = re.compile(r"\b(?:help\w*|assist\w*|support\w*)\b", re.IGNORECASE)

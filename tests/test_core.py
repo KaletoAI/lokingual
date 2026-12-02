@@ -259,3 +259,27 @@ def test_gender_switch_may_replace_pronoun_symbols():
     assert not masking.placeholders_ok(src, ok.replace("{PAWN_nameShortPossessive}", "{PAWN_gender ? sein : ihr}"))
     assert not masking.placeholders_ok(src, ok.replace("{PAWN_gender", "{OBSERVER_gender"))
     assert not masking.placeholders_ok("{A_nameDef} saw {B_possessive} hat", "{A_nameDef} sah {A_gender ? seinen : ihren} Hut")
+
+
+def test_name_symbol_variants_of_same_pawn():
+    src = "{PAWN_nameShortPossessive} is standing there naked and {PAWN_possessive} face is red."
+    de = "{PAWN_nameShort} steht nackt da, und {PAWN_gender ? sein : ihr} Gesicht ist rot."
+    assert masking.placeholders_ok(src, de)
+    # the pawn's name must still appear as a name; another pawn's name does not count
+    assert not masking.placeholders_ok(src, "{PAWN_gender ? Er : Sie} steht nackt da.")
+    assert not masking.placeholders_ok(src, "{OBSERVER_nameShort} steht nackt da, {PAWN_gender ? sein : ihr} Gesicht.")
+    # a pronoun may be expressed through the pawn's name
+    assert masking.placeholders_ok("I saw {PAWN_objective} there.", "Ich habe {PAWN_nameShort} dort gesehen.")
+
+
+def test_more_pawn_symbols_accepted():
+    assert masking.placeholders_ok("I saw {PAWN_nameShort} hide {PAWN_possessive} body.",
+                                   "Ich sah, wie {PAWN_subjective} – {PAWN_nameShort} – {PAWN_gender ? seinen : ihren} Körper verbarg.")
+    assert masking.placeholders_ok("{PAWN_nameShort} covered {PAWN_reflexive}.", "{PAWN_nameShort} bedeckte sich.")
+    assert masking.placeholders_ok("I saw {PAWN_nameShort}.", "Ich sah {PAWN_nameShortPossessive} Blick.")
+
+
+def test_unapologetic_is_not_a_refusal():
+    src = "As I stood there, naked and unapologetic, I noticed {PAWN_nameShortPossessive} glance."
+    de = "Wie ich so dastand, nackt und ohne mich zu entschuldigen, bemerkte ich {PAWN_nameShortPossessive} Blick."
+    assert refusal.line_problem(src, de) is None

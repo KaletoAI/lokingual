@@ -36,13 +36,17 @@ def placeholders(text: str) -> set[str]:
 
 # pronoun-like pawn symbols (RimWorld GrammarUtility); names/labels are deliberately not included
 PRONOUN_SYMBOLS = frozenset({"pronoun", "subjective", "objective", "possessive", "possessivePronoun",
-                             "objectivePronoun", "possessiveHers", "possessiveHis"})
+                             "objectivePronoun", "objectivePossessive", "reflexive", "possessiveHers",
+                             "possessiveHis"})
+NAME_SYMBOLS = frozenset({"nameDef", "nameShort", "nameFull", "nameShortPossessive", "nameDefPossessive",
+                          "nameFullPossessive", "nameIndef", "label", "labelShort", "definite", "indefinite"})
 _GENDER_SWITCH = re.compile(r"[{\[]([A-Z][A-Z0-9]*)_gender\s*\?")
 _PAWN_SYMBOL = re.compile(r"^([\[{])([A-Z][A-Z0-9]*)_(\w+)[\]}]$")
 # symbols RimWorld defines for every pawn (GrammarUtility.RulesForPawn / NamedArgument)
 PAWN_SYMBOLS = frozenset("""
     nameFull nameFullDef nameShort nameShortDef nameDef nameIndef name label labelShort labelDef labelIndef
-    definite indefinite pronoun possessive objective
+    definite indefinite pronoun possessive objective subjective reflexive objectivePossessive possessivePronoun
+    objectivePronoun nameShortPossessive nameDefPossessive nameFullPossessive
     kind kindDef kindIndef kindPlural kindPluralDef kindPluralIndef kindBase kindBaseDef kindBaseIndef
     kindBasePlural kindBasePluralDef kindBasePluralIndef
     factionName factionPawnSingular factionPawnSingularDef factionPawnSingularIndef
@@ -68,15 +72,33 @@ def placeholders_ok(source: str, translation: str) -> bool:
     a symbol RimWorld knows, e.g. source ``[RECIPIENT_nameDef]`` -> ``[RECIPIENT_pronoun]`` /
     ``[RECIPIENT_possessive]`` (German grammar often needs a pronoun where English has none)."""
     src, dst = placeholders(source), placeholders(translation)
+    src_pawns = {s[1] for s in map(_pawn_symbol, src) if s}
+    if any(m.group(1) not in src_pawns for m in _GENDER_SWITCH.finditer(translation)):
+        return False                       # gender switch of a pawn the source does not mention
     missing = src - dst
     if missing:
         # German needs inflected pronouns ("ihre Brüste"), which RimWorld's uninflected
         # {X_possessive} cannot give: a gender switch {X_gender ? seine : ihre} of the same
         # pawn may replace that pawn's pronoun symbols – never its name symbols.
+        # A pawn's name symbol may also be swapped for another name symbol of the same pawn
+        # (the English source often misuses {X_nameShortPossessive} as a subject; German needs
+        # "von {X_nameShort}"), and a pronoun for any other reference to the same pawn.
         switched = {m.group(1) for m in _GENDER_SWITCH.finditer(translation)}
+        dst_syms = [s for s in map(_pawn_symbol, dst) if s]
+        names_of = {(b, pawn) for b, pawn, sym in dst_syms if sym in NAME_SYMBOLS}
+        refs_of = {(b, pawn) for b, pawn, _ in dst_syms}
         for ph in missing:
             sym = _pawn_symbol(ph)
-            if sym is None or sym[2] not in PRONOUN_SYMBOLS or sym[1] not in switched:
+            if sym is None:
+                return False
+            key = (sym[0], sym[1])
+            if sym[2] in NAME_SYMBOLS:
+                if key not in names_of:
+                    return False
+            elif sym[2] in PRONOUN_SYMBOLS:
+                if key not in refs_of and sym[1] not in switched:
+                    return False
+            else:
                 return False
     pawns = {(p[0], p[1]) for p in map(_pawn_symbol, src) if p}           # (bracket, pawn)
     used = {p[2] for p in map(_pawn_symbol, src) if p}
