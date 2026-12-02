@@ -55,12 +55,20 @@ LENGTH_TOOLTIP = ("Every text is sent to the model with this character limit (in
                   "re-translation). Translations that are still longer are kept and marked as too long in "
                   "the review. Short texts are usually UI labels: give them their own tier.")
 # provider settings edited by the form; others (reasoning, request_extra, …) are kept
-FORM_KEYS = ("url", "model", "price", "context", "batch_tokens", "temperature")
+FORM_KEYS = ("url", "model", "price", "context", "batch_tokens", "temperature", "api")
 DUPLICATE_DROPS = ("reasoning",)                          # not copied by "Duplicate" (tested for another model)
+API_CHOICES = (
+    ("openai", "OpenAI-compatible"),
+    ("anthropic", "Claude (Anthropic Messages API)"),
+)
 REASONING_LABELS = {"default": "Model default", "off": "Off", "low": "Low", "medium": "Medium", "high": "High"}
 RUN_TEST_FIRST = "Run the test first"
 BATCH_HINT = "Smaller batches finish faster (gateway timeouts), larger batches have less overhead"
+ANTHROPIC_API_HINT = "Switched to Claude (Anthropic Messages API) for api.anthropic.com"
 ANTHROPIC_TEMP_HINT = "Claude 4.7+ models reject a temperature below 1"
+CLAUDE_TEMP_NOTE = "Not used by the Claude API"
+TEST_REASONING_TIP = ("Send a few tiny requests to find out which reasoning switch this "
+                      "provider's model honours (asks first, shows the estimated cost)")
 OBSOLETE_KEYS = ("models", "prices", "price_per_1k")      # old multi-model settings, dropped when saved
 
 
@@ -173,7 +181,7 @@ def price_text(value: float | None) -> str:
 
 def parse_provider(name: str, url: str, model: str, price_in: object = None, price_out: object = None,
                    context: object = None, batch_tokens: object = None,
-                   temperature: object = _UNSET) -> tuple[str, dict]:
+                   temperature: object = _UNSET, api: object = _UNSET) -> tuple[str, dict]:
     """Validate form input and return (name, provider settings). Raises ProviderError.
 
     Prices are USD per 1M tokens; both empty = unknown. Only one of them filled is an error (the other
@@ -187,7 +195,7 @@ def parse_provider(name: str, url: str, model: str, price_in: object = None, pri
         raise ProviderError("Enter both the input and the output price, or leave both empty (price unknown).")
     price = {"in": p_in, "out": p_out} if p_in is not None else None
     return name, _with_batch(
-        make_provider(url, (model or "").strip(), price, context, temperature=temperature), batch_tokens
+        make_provider(url, (model or "").strip(), price, context, temperature=temperature, api=api), batch_tokens
     )
 
 
@@ -205,8 +213,10 @@ def form_part(data: dict) -> dict:
     url = data.get("url") if isinstance(data.get("url"), str) else ""
     model = data.get("model") if isinstance(data.get("model"), str) else ""
     temp = data["temperature"] if "temperature" in data else _UNSET
+    api = data["api"] if "api" in data else _UNSET
     return _with_batch(
-        make_provider(url.strip().rstrip("/"), model, data.get("price"), data.get("context"), temperature=temp),
+        make_provider(url.strip().rstrip("/"), model, data.get("price"), data.get("context"),
+                      temperature=temp, api=api),
         data.get("batch_tokens"),
     )
 
@@ -280,6 +290,9 @@ class ProvidersTab(QWidget):
         self._price_manual = False               # the user typed a price in this form: never auto-fill it
         self._temp_touched = False               # stored or user-edited temperature (do not auto-switch on URL edit)
         self._temp_auto_switched = False         # URL changed to api.anthropic.com while untouched -> store null
+        self._api_touched = False                # stored or user-edited API type (do not auto-switch on URL edit)
+        self._api_auto_switched = False          # URL changed to api.anthropic.com while untouched -> store anthropic
+        self._api_keep_legacy_openai = False     # stored provider on api.anthropic.com without "api" stays openai
         self._duplicate_of: str | None = None    # new provider form started by "Duplicate" of this provider
         self._auto_name = ""                     # name suggested for a duplicate (follows the model until edited)
         self.pending_key_copies: dict[str, str] = dict(pending_key_copies or {})   # provider -> provider whose key is copied on OK
@@ -351,6 +364,7 @@ class ProvidersTab(QWidget):
         self.apply_btn = QPushButton("Apply provider")
         self.apply_btn.clicked.connect(lambda: self.apply_form())
         form.addRow("Name:", self.name_edit)
+        form.addRow("API:", self._api_widget())
         form.addRow("URL:", self._url_widget())
         form.addRow("Model:", self._model_widget())
         form.addRow("Price:", self._price_widget())
@@ -362,6 +376,86 @@ class ProvidersTab(QWidget):
         form.addRow("Batch size (tokens):", self._batch_widget())
         form.addRow("", self.apply_btn)
         return box
+
+    def _api_widget(self) -> QWidget:
+        self.api_combo = QComboBox()
+        for api_id, label in API_CHOICES:
+            self.api_combo.addItem(label, api_id)
+        self.api_combo.currentIndexChanged.connect(lambda _i: self._on_api_edited())
+        self.api_hint = QLabel(ANTHROPIC_API_HINT)
+        self.api_hint.setWordWrap(True)
+        self.api_hint.setTextFormat(Qt.TextFormat.PlainText)
+        set_role(self.api_hint, "muted")
+        self.api_hint.hide()
+        box = QWidget()
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.api_combo)
+        lay.addWidget(self.api_hint)
+        return box
+
+    def form_api(self) -> str:
+        return self.api_combo.currentData() or "openai"
+
+    def set_api(self, api: str) -> None:
+        idx = self.api_combo.findData(api)
+        if idx < 0:
+            return
+        self._api_touched = True
+        self._api_auto_switched = False
+        self._api_keep_legacy_openai = False
+        self.api_hint.hide()
+        if self.api_combo.currentIndex() != idx:
+            self.api_combo.setCurrentIndex(idx)
+        else:
+            if self.form_api() == "openai" and not self._temp_touched:
+                self._update_url_temperature()
+            self._sync_api_state()
+
+    def _set_api_widget(self, api: str) -> None:
+        self.api_combo.blockSignals(True)
+        idx = self.api_combo.findData(api)
+        self.api_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.api_combo.blockSignals(False)
+
+    def _load_api(self, data: dict) -> None:
+        if "api" in data:
+            self._api_touched = True
+            self._api_auto_switched = False
+            self._api_keep_legacy_openai = False
+            self._set_api_widget(data["api"])
+        else:
+            self._api_touched = False
+            self._api_auto_switched = False
+            self._api_keep_legacy_openai = _llm.is_anthropic_url(data.get("url", ""))
+            self._set_api_widget("openai")
+        self.api_hint.hide()
+
+    def _on_api_edited(self) -> None:
+        self._api_touched = True
+        self._api_auto_switched = False
+        self._api_keep_legacy_openai = False
+        self.api_hint.hide()
+        if self.form_api() == "openai" and not self._temp_touched:
+            self._update_url_temperature()
+        self._sync_api_state()
+
+    def _sync_api_state(self) -> None:
+        is_claude = self.form_api() == "anthropic"
+        self.url_edit.setPlaceholderText(
+            "https://api.anthropic.com" if is_claude else "https://api.example.com/v1"
+        )
+        if is_claude:
+            self.temp_default_check.setEnabled(False)
+            self.temp_spin.setEnabled(False)
+            self.temp_hint.setText(CLAUDE_TEMP_NOTE)
+            self.temp_hint.setVisible(True)
+        else:
+            self.temp_default_check.setEnabled(True)
+            self.temp_spin.setEnabled(not self.temp_default_check.isChecked())
+            self.temp_hint.setText(ANTHROPIC_TEMP_HINT)
+            self._refresh_openai_temp_hint()
+        self._update_reasoning()
 
     def _url_widget(self) -> QWidget:
         self.url_edit = QLineEdit()
@@ -381,11 +475,26 @@ class ProvidersTab(QWidget):
 
     def _on_url_changed(self) -> None:
         self._update_url_warning()
+        self._update_url_api()
         self._update_url_temperature()
         self._refresh_picker()
 
     def _update_url_warning(self) -> None:
         self.url_warning.setVisible(_is_unencrypted_remote_url(self.url_edit.text()))
+
+    def _update_url_api(self) -> None:
+        if self._api_touched or self._api_keep_legacy_openai:
+            return
+        if _llm.is_anthropic_url(self.url_edit.text()):
+            self._set_api_widget("anthropic")
+            self._api_auto_switched = True
+            self.api_hint.setVisible(True)
+            self._sync_api_state()
+        elif self._api_auto_switched or self.form_api() != "openai":
+            self._set_api_widget("openai")
+            self._api_auto_switched = False
+            self.api_hint.hide()
+            self._sync_api_state()
 
     def _temperature_widget(self) -> QWidget:
         self.temp_default_check = QCheckBox("Server default")
@@ -436,28 +545,39 @@ class ProvidersTab(QWidget):
             self._set_temperature_widgets(_llm.default_temperature(data.get("url", "")))
         self.temp_hint.hide()
 
+    def _refresh_openai_temp_hint(self) -> None:
+        if self.form_api() != "openai":
+            return
+        url = self.url_edit.text()
+        if not _llm.is_anthropic_url(url):
+            self.temp_hint.hide()
+        elif self._temp_auto_switched:
+            self.temp_hint.setVisible(True)
+        elif self._temp_touched and not self.temp_default_check.isChecked() and self.temp_spin.value() < 1.0:
+            self.temp_hint.setVisible(True)
+        else:
+            self.temp_hint.hide()
+
     def _update_url_temperature(self) -> None:
+        if self.form_api() == "anthropic":
+            return
         if self._temp_touched:
-            if not _llm.is_anthropic_url(self.url_edit.text()):
-                self.temp_hint.hide()
+            self._refresh_openai_temp_hint()
             return
         if _llm.is_anthropic_url(self.url_edit.text()):
             self._set_temperature_widgets(None)
             self._temp_auto_switched = True
-            self.temp_hint.setVisible(True)
         else:
             self._set_temperature_widgets(_llm.DEFAULT_TEMPERATURE)
             self._temp_auto_switched = False
-            self.temp_hint.hide()
+        self._refresh_openai_temp_hint()
 
     def _on_temp_edited(self) -> None:
         self._temp_touched = True
         checked = self.temp_default_check.isChecked()
-        self.temp_spin.setEnabled(not checked)
-        if not checked and _llm.is_anthropic_url(self.url_edit.text()) and self.temp_spin.value() < 1.0:
-            self.temp_hint.setVisible(True)
-        elif not checked and self.temp_spin.value() >= 1.0:
-            self.temp_hint.hide()
+        if self.form_api() == "openai":
+            self.temp_spin.setEnabled(not checked)
+            self._refresh_openai_temp_hint()
 
     def form_temperature(self) -> float | None:
         return None if self.temp_default_check.isChecked() else round(self.temp_spin.value(), 2)
@@ -671,13 +791,14 @@ class ProvidersTab(QWidget):
         self._duplicate_of, self._auto_name = None, ""
         data = form_part(self.providers[name])
         self.name_edit.setText(name)
+        self._load_api(data)
         self.url_edit.setText(data["url"])
         self._update_url_warning()
         self._set_form(data["model"], data.get("price"), data.get("context"))
         self._load_temperature(data)
         self.set_batch(data.get("batch_tokens"))
         self._update_key_state()
-        self._update_reasoning()
+        self._sync_api_state()
 
     def _set_form(self, model: str, price: dict | None, context: int | None) -> None:
         self.model_picker.setCurrentText(model)
@@ -750,7 +871,7 @@ class ProvidersTab(QWidget):
                 return True                         # a started duplicate counts as unapplied
             fields = (self.name_edit, self.url_edit, self.price_in_edit, self.price_out_edit)
             return (any(f.text().strip() for f in fields) or bool(self.form_model())
-                    or bool(self.form_batch()) or self._temp_touched)
+                    or bool(self.form_batch()) or self._temp_touched or self._api_touched)
         try:
             name, data = self._parse_form()
         except ProviderError:
@@ -758,15 +879,20 @@ class ProvidersTab(QWidget):
         return name != self.current or data != form_part(self.providers[self.current])
 
     def _parse_form(self, for_save: bool = False) -> tuple[str, dict]:
-        if self._temp_touched or self._temp_auto_switched:
+        api_val = self.form_api()
+        if api_val != "openai" or self._api_touched or self._api_auto_switched:
+            api: object = api_val
+        else:
+            api = _UNSET
+        if self._temp_touched or (api_val == "openai" and self._temp_auto_switched):
             temp: object = self.form_temperature()
-        elif for_save and _llm.is_anthropic_url(self.url_edit.text()):
+        elif for_save and api_val == "openai" and _llm.is_anthropic_url(self.url_edit.text()):
             temp = None
         else:
             temp = _UNSET
         return parse_provider(self.name_edit.text(), self.url_edit.text(), self.form_model(),
                               self.price_in_edit.text(), self.price_out_edit.text(), self._form_context,
-                              self.form_batch(), temperature=temp)
+                              self.form_batch(), temperature=temp, api=api)
 
     # ------------------------------------------------------------ model
     def form_model(self) -> str:
@@ -901,7 +1027,8 @@ class ProvidersTab(QWidget):
         self._fetch_url = url
         self._fetch_note = None
         self._fetch_job = fetch_models(url, key, self._on_models_loaded, self._on_models_failed,
-                                       self._on_fetch_finished, on_resolved=self._on_fetch_url_resolved)
+                                       self._on_fetch_finished, on_resolved=self._on_fetch_url_resolved,
+                                       api=self.form_api())
 
     def is_loading_models(self) -> bool:
         return self._fetch_job is not None
@@ -997,8 +1124,14 @@ class ProvidersTab(QWidget):
         self.reasoning_combo.setCurrentIndex(max(0, self.reasoning_combo.findData(mode)))
         self.reasoning_combo.blockSignals(False)
         stored = st is not None
+        is_claude = self.form_api() == "anthropic"
         self.reasoning_combo.setEnabled(stored and not self.is_testing())
-        self.test_reasoning_btn.setEnabled(stored or self.is_testing())
+        if is_claude:
+            self.test_reasoning_btn.setEnabled(False)
+            self.test_reasoning_btn.setToolTip(reasoning.CLAUDE_NO_TEST_MSG)
+        else:
+            self.test_reasoning_btn.setEnabled(stored or self.is_testing())
+            self.test_reasoning_btn.setToolTip(TEST_REASONING_TIP)
         self.reasoning_status.setText(self._reasoning_text(st))
         custom = request_text(self.providers.get(self.current, {})) if stored else ""
         self.custom_extra_label.setText(custom)
@@ -1007,6 +1140,12 @@ class ProvidersTab(QWidget):
     def _reasoning_text(self, st: reasoning.ReasoningState | None) -> str:
         if self.is_testing():
             return "Testing… (the result is stored in the draft – press OK to save it)"
+        if self.form_api() == "anthropic":
+            if st is None:
+                return "Apply the provider first, then choose the effort level."
+            if st.note:
+                return st.note
+            return "Claude API: choose the effort level directly (no test needed)."
         if st is None:
             return "Apply the provider first, then run the test."
         if st.stale or st.note:
@@ -1070,6 +1209,8 @@ class ProvidersTab(QWidget):
             QMessageBox.warning(self, "Test reasoning", "Apply the provider first.")
             return False
         data = form_part(self.providers[name])
+        if _llm.provider_api(data) == "anthropic":
+            return False
         if not data["model"]:
             QMessageBox.warning(self, "Test reasoning", "Choose a model for this provider first.")
             return False
@@ -1164,6 +1305,7 @@ class ProvidersTab(QWidget):
         self.current = None
         self._duplicate_of, self._auto_name = None, ""
         self._set_list_row(None)
+        self._load_api({"url": ""})
         for f in (self.name_edit, self.url_edit):
             f.clear()
         self._update_url_warning()
@@ -1172,7 +1314,7 @@ class ProvidersTab(QWidget):
         self.set_batch(None)
         self.name_edit.setFocus()
         self._update_key_state()
-        self._update_reasoning()
+        self._sync_api_state()
 
     def duplicate_provider(self) -> None:
         """Start a copy of the selected provider: same URL (and API key on OK), pick another model."""
@@ -1182,9 +1324,11 @@ class ProvidersTab(QWidget):
         data = form_part(self.providers[source])
         self.new_provider()
         self._duplicate_of = source
+        self._load_api(data)
         self.url_edit.setText(data["url"])
         self._load_temperature(data)
         self.set_batch(data.get("batch_tokens"))
+        self._sync_api_state()
         self._auto_name = duplicate_name(source, "", self.providers)
         self.name_edit.setText(self._auto_name)
         self._update_key_state()

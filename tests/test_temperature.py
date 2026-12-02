@@ -215,11 +215,12 @@ def test_cli_provider_add_list_and_test_reasoning_temperature(tmp_path, monkeypa
     monkeypatch.setattr(secrets, "_keyring_key", lambda p: store.get(p, ""))
     cfg_path = tmp_path / "config" / "lokingual" / "config.json"
 
-    cli.main(["provider", "add", "claude", "https://api.anthropic.com/v1", "--model", "claude-sonnet-4-7"])
+    cli.main(["provider", "add", "claude", "https://api.anthropic.com/v1", "--model", "claude-sonnet-4-7",
+              "--api", "openai"])
     cli.main(["provider", "add", "srvdef", "https://api.openai.com/v1", "--model", "gpt-4o",
               "--temperature", "default"])
     cli.main(["provider", "add", "warm", "https://api.anthropic.com/v1", "--model", "claude-opus-4-7",
-              "--temperature", "1.2"])
+              "--temperature", "1.2", "--api", "openai"])
     capsys.readouterr()
 
     cfg = Config(str(cfg_path))

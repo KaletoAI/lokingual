@@ -119,6 +119,8 @@ def _split_blocked(batch: "Batch", error: Exception, provider, model: str, syste
             total.prompt_tokens += usage.prompt_tokens
             total.completion_tokens += usage.completion_tokens
             total.reasoning_tokens += usage.reasoning_tokens
+            total.cache_read_tokens += usage.cache_read_tokens
+            total.cache_write_tokens += usage.cache_write_tokens
     log(f"    → {ref} text{'s' if ref != 1 else ''} blocked, {ok} translated, {bad} failed")
     return ok, ref, bad, total
 
@@ -387,13 +389,16 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
             stats.usage.prompt_tokens += usage.prompt_tokens
             stats.usage.completion_tokens += usage.completion_tokens
             stats.usage.reasoning_tokens += usage.reasoning_tokens
+            stats.usage.cache_read_tokens += usage.cache_read_tokens
+            stats.usage.cache_write_tokens += usage.cache_write_tokens
             m = stats.by_model.setdefault(model, [0, 0])
             m[0] += usage.prompt_tokens
             m[1] += usage.completion_tokens
             log(f"  batch {n}/{len(plan)}: {ok} ok, {ref} refused, {bad} failed"
                 + (f", {over} too long" if over else "")
                 + f" (tokens {usage.prompt_tokens}+{usage.completion_tokens}"
-                + (f", of which {usage.reasoning_tokens} reasoning" if usage.reasoning_tokens else "") + ")")
+                + (f", of which {usage.reasoning_tokens} reasoning" if usage.reasoning_tokens else "")
+                + (f", cache read {usage.cache_read_tokens}" if usage.cache_read_tokens > 0 else "") + ")")
             if on_batch:
                 on_batch(stats, n, len(batches), model)
         if max_batches is not None and stats.batches >= max_batches:

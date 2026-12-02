@@ -269,15 +269,22 @@ class SearchableCombo(QComboBox):
 
 def fetch_models(url: str, key: str, on_done: Callable[[list], None], on_failed: Callable[[str], None],
                  on_finished: Callable[[], None] | None = None,
-                 on_resolved: Callable[[str, str], None] | None = None) -> Job:
-    """Load the model list (list[ModelInfo], with prices if known) of an OpenAI-compatible server in a
-    background Job, resolving a bare server URL to ``<url>/v1`` first when that is where the API lives.
+                 on_resolved: Callable[[str, str], None] | None = None,
+                 api: str = "openai") -> Job:
+    """Load the model list (list[ModelInfo], with prices if known) of a provider server in a
+    background Job. For OpenAI-compatible servers, resolves a bare URL to ``<url>/v1`` when needed;
+    for ``api='anthropic'``, skips ``/v1`` resolution and lists models via ``AnthropicMessages``.
 
     The Job has no parent and stays referenced until its thread ends, so closing the dialog that started it
     is safe. Callbacks run on the GUI thread."""
     def run(log, should_stop):
-        resolved_url, note = _llm.resolve_api_url(url, key)
-        infos = _llm.make_client({"url": resolved_url}, key).list_model_infos(timeout=LIST_TIMEOUT)
+        if api == "anthropic":
+            resolved_url, note = url, None
+            pcfg = {"url": resolved_url, "api": "anthropic"}
+        else:
+            resolved_url, note = _llm.resolve_api_url(url, key)
+            pcfg = {"url": resolved_url}
+        infos = _llm.make_client(pcfg, key).list_model_infos(timeout=LIST_TIMEOUT)
         return infos, resolved_url, note
 
     def handle_done(payload) -> None:

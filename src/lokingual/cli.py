@@ -161,9 +161,10 @@ def cmd_translate(cfg, a):
         raise WorkspaceError(f"{e}{extra}\nSet the key: lokingual key set {name}") from None
     except ProviderError as e:
         raise WorkspaceError(str(e)) from None
+    cached = f", cache read {st.usage.cache_read_tokens}" if st.usage.cache_read_tokens > 0 else ""
     over = f", {st.too_long} too long (over their length limit)" if st.too_long else ""
     print(f"Done: {st.ok} translated, {st.refused} refused, {st.failed} failed in {st.batches} batches; "
-          f"tokens {st.usage.prompt_tokens}+{st.usage.completion_tokens}{over}.")
+          f"tokens {st.usage.prompt_tokens}+{st.usage.completion_tokens}{cached}{over}.")
     if st.refused_texts:
         others = [n for n in cfg.provider_names() if n != name]
         hint = f" (e.g. {', '.join(others[:3])})" if others else ""
@@ -214,9 +215,15 @@ def cmd_provider(cfg, a):
             raise WorkspaceError(f"Provider '{a.name}' already exists.")
         price = _price(a)
         temp = _temperature(a.temperature)
-        url, note = _llm.resolve_api_url(a.url, secrets.get_key(a.name))
+        api = a.api or _llm.default_api(a.url)
+        if api == "anthropic":
+            url, note = a.url, None
+        else:
+            url, note = _llm.resolve_api_url(a.url, secrets.get_key(a.name))
+        stored_api = api if (a.api is not None or api != "openai") else _UNSET
         try:
-            cfg.set_provider(a.name, url, a.model or "", price, a.context, temperature=temp)
+            cfg.set_provider(a.name, url, a.model or "", price, a.context,
+                             temperature=temp, api=stored_api)
         except ValueError as e:
             raise WorkspaceError(str(e)) from None
         cfg.save()
@@ -228,9 +235,10 @@ def cmd_provider(cfg, a):
     elif a.action == "duplicate":
         if a.name not in cfg.provider_names():
             raise WorkspaceError(f"Unknown provider '{a.name}'.")
+        dup_api = a.api if a.api is not None else _UNSET
         try:
             new, copied = cfg.duplicate_provider(a.name, a.url, a.model, _price(a), a.context,
-                                                 temperature=_temperature(a.temperature))
+                                                 temperature=_temperature(a.temperature), api=dup_api)
         except ValueError as e:
             raise WorkspaceError(str(e)) from None
         cfg.save()
@@ -253,6 +261,9 @@ def cmd_provider(cfg, a):
     elif a.action == "test-reasoning":
         _known(cfg, a.name)
         p = cfg.provider(a.name)
+        if _llm.provider_api(p) == "anthropic":
+            print(reasoning.CLAUDE_NO_TEST_MSG)
+            return
         if not p["model"]:
             raise WorkspaceError(f"Provider '{a.name}' has no model set.")
         est = reasoning.estimate_probe_cost(p.get("price"), not a.no_effort)
@@ -318,9 +329,14 @@ def cmd_provider(cfg, a):
                 key = "no"
             if secrets.last_error and keyring_err is None:
                 keyring_err = secrets.last_error
-            temp = _llm.provider_temperature(p)
-            temp_str = "default" if temp is None else f"{temp:g}"
-            print(f"{mark} {n:20} {p['model'] or '-':30} {p['url']}  key: {key}  temp: {temp_str}{price}")
+            api = _llm.provider_api(p)
+            if api == "anthropic":
+                detail = f"api: {api}"
+            else:
+                temp = _llm.provider_temperature(p)
+                temp_str = "default" if temp is None else f"{temp:g}"
+                detail = f"api: {api}  temp: {temp_str}"
+            print(f"{mark} {n:20} {p['model'] or '-':30} {p['url']}  {detail}  key: {key}{price}")
         if keyring_err:
             print(f"Warning: {keyring_err}", file=sys.stderr)
 
@@ -490,6 +506,8 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--context", type=int, help="context length in tokens")
     x.add_argument("--temperature", metavar="N|default",
                    help="sampling temperature (0..2), or 'default' for the server default")
+    x.add_argument("--api", choices=list(_llm.API_TYPES),
+                   help="API type: openai or anthropic (default: anthropic for api.anthropic.com, else openai)")
     x = s.add_parser("key", help="store an API key in the system keyring")
     x.add_argument("action", choices=["set", "delete"]); x.add_argument("provider")
     x = s.add_parser("import-legacy", help="import an en->target JSON dictionary")

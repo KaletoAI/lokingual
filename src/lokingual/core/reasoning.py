@@ -24,10 +24,13 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable
 
+from . import llm as _llm
 from .llm import AuthError, BadRequest, OpenAICompatible, ProviderError
 
 MODES = ("default", "off", "low", "medium", "high")
 LEVELS = ("low", "medium", "high")
+CLAUDE_OFF_NOTE = "Claude: thinking cannot be switched off on current models; using effort low."
+CLAUDE_NO_TEST_MSG = "Not needed for the Claude API – choose the effort directly"
 PROBE_SOURCE = "The colonist waved at the trader and smiled."
 PROBE_SYSTEM = ("Translate the text into {language}. Input: ID<TAB>text. "
                 "Reply ONLY with ID<TAB>translation, no other words.")
@@ -350,6 +353,24 @@ def request_options(pcfg: dict, override: str | None = None) -> tuple[dict, str,
     extra: dict = {}
     suffix, note, mode = "", "", "default"
     r = pcfg.get("reasoning")
+    if _llm.provider_api(pcfg) == "anthropic":
+        wanted = r.get("mode", "default") if isinstance(r, dict) else "default"
+        if override is not None:
+            wanted = override
+        if wanted not in MODES:
+            wanted = "default"
+        if wanted in LEVELS:
+            extra, mode = {"output_config": {"effort": wanted}}, wanted
+        elif wanted == "off":
+            extra, mode, note = {"output_config": {"effort": "low"}}, "low", CLAUDE_OFF_NOTE
+        manual = pcfg.get("request_extra")
+        if isinstance(manual, dict):
+            clash = _overrides(extra, manual)
+            extra = deep_merge(extra, manual)
+            if clash and mode != "default":
+                note = (f"The manual request_extra changes {', '.join(clash)} of the reasoning switch; "
+                        f"reasoning '{mode}' may not be applied as configured.")
+        return extra, suffix, note, mode
     has_test = isinstance(r, dict) and any(k in r for k in ("tested", "model", "off", "off_suffix", "effort"))
     wanted = r.get("mode", "default") if isinstance(r, dict) else "default"
     if override is not None:                      # per-run override (e.g. raise the effort for a re-translation)
@@ -424,6 +445,11 @@ def state(pcfg: dict) -> ReasoningState:
     pcfg = pcfg or {}
     r = pcfg.get("reasoning") if isinstance(pcfg.get("reasoning"), dict) else {}
     _, _, note, effective = request_options({k: v for k, v in pcfg.items() if k != "request_extra"})
+    if _llm.provider_api(pcfg) == "anthropic":
+        chosen = r.get("mode", "default") if r else "default"
+        if chosen not in MODES:
+            chosen = "default"
+        return ReasoningState(chosen, effective, "", "", False, list(MODES), note, "", "output_config.effort")
     stale = bool(r) and r.get("model") != pcfg.get("model", "")
     modes = ["default"]
     if r and not stale:
@@ -444,6 +470,13 @@ def set_mode(provider_cfg: dict, mode: str) -> None:
     if mode not in MODES:
         raise ValueError(f"unknown reasoning mode {mode!r}")
     r = provider_cfg.get("reasoning")
+    if _llm.provider_api(provider_cfg) == "anthropic":
+        if not isinstance(r, dict):
+            if mode != "default":
+                provider_cfg["reasoning"] = {"mode": mode}
+            return
+        r["mode"] = mode
+        return
     if not isinstance(r, dict):
         if mode != "default":
             raise ValueError("run the reasoning test first")

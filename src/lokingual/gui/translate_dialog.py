@@ -636,9 +636,11 @@ class TranslateDialog(QDialog):
                          src_min=src_min, src_max=src_max)
 
     # ------------------------------------------------------------ estimate
-    def cost(self, prompt_tokens: int, completion_tokens: int, provider: str | None = None) -> float | None:
+    def cost(self, prompt_tokens: int, completion_tokens: int, provider: str | None = None,
+             cache_read_tokens: int = 0, cache_write_tokens: int = 0) -> float | None:
         info = self.provider_info(provider)
-        return info.cost(prompt_tokens, completion_tokens) if info is not None else None
+        return info.cost(prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens) \
+            if info is not None else None
 
     def estimate(self, input_tokens: int, provider: str | None = None) -> float | None:
         """Estimated USD cost: input + (input × OUTPUT_FACTOR) output tokens at the provider's price."""
@@ -926,7 +928,8 @@ class TranslateDialog(QDialog):
         tokens = st.usage.prompt_tokens + st.usage.completion_tokens
         parts = [f"{'Stopped' if r.stopped else 'Finished'}: {st.ok} translated, {st.refused} refused, "
                  f"{st.failed} failed, {tokens:,} tokens used."]
-        cost = self.cost(st.usage.prompt_tokens, st.usage.completion_tokens, r.provider) if tokens else None
+        cost = self.cost(st.usage.prompt_tokens, st.usage.completion_tokens, r.provider,
+                         st.usage.cache_read_tokens, st.usage.cache_write_tokens) if tokens else None
         if cost is not None:
             parts.append(f"Cost: {approx_cost(cost)}.")
         if st.budget_reached:

@@ -64,7 +64,8 @@ DEFAULTS = {
 
 
 _UNSET = object()
-PROVIDER_KEYS = ("url", "model", "price", "context", "temperature")
+API_TYPES = ("openai", "anthropic")
+PROVIDER_KEYS = ("url", "model", "price", "context", "temperature", "api")
 LEGACY_KEYS = ("models", "prices", "price_per_1k")
 
 
@@ -122,14 +123,22 @@ def clean_temperature(value):
     return max(0.0, min(2.0, x))
 
 
+def clean_api(value):
+    """Cleaned stored API type: ``'openai'``, ``'anthropic'``, or ``_UNSET`` (absent/invalid)."""
+    if isinstance(value, str) and value.strip().lower() in API_TYPES:
+        return value.strip().lower()
+    return _UNSET
+
+
 def short_model(model: str) -> str:
     """Last path segment of a model id: "anthropic/claude-x:free" -> "claude-x:free"."""
     m = (model or "").strip().rstrip("/")
     return m.rsplit("/", 1)[-1] or m
 
 
-def make_provider(url: str, model: str = "", price=None, context=None, temperature=_UNSET, **extra) -> dict:
-    """A provider entry in the current schema (invalid price/context/temperature are dropped)."""
+def make_provider(url: str, model: str = "", price=None, context=None, temperature=_UNSET,
+                  api=_UNSET, **extra) -> dict:
+    """A provider entry in the current schema (invalid price/context/temperature/api are dropped)."""
     clean_url = (url or "").strip()
     if has_url_credentials(clean_url):
         raise ValueError(CREDENTIALS_IN_URL_MSG)
@@ -144,6 +153,9 @@ def make_provider(url: str, model: str = "", price=None, context=None, temperatu
     temp = clean_temperature(temperature)
     if temp is not _UNSET:
         p["temperature"] = temp
+    clean_a = clean_api(api)
+    if clean_a is not _UNSET:
+        p["api"] = clean_a
     return p
 
 
@@ -192,13 +204,14 @@ def split_legacy_provider(name: str, data: dict, taken) -> list[tuple[str, dict]
     single_price = data.get("price") if "price" in data else None
     single_ctx = data.get("context") if not isinstance(data.get("context"), dict) else None
     single_temp = data["temperature"] if "temperature" in data else _UNSET
+    single_api = data["api"] if "api" in data else _UNSET
     out, taken = [], set(taken) - {name}
     for i, m in enumerate(models):
         price = clean_price(prices.get(m)) or (clean_price(single_price) if i == 0 else None) or flat
         ctx = clean_context(contexts.get(m)) or (clean_context(single_ctx) if i == 0 else None)
         new = name if i == 0 else duplicate_name(name, m, taken)
         taken.add(new)
-        out.append((new, make_provider(url, m, price, ctx, temperature=single_temp, **extra)))
+        out.append((new, make_provider(url, m, price, ctx, temperature=single_temp, api=single_api, **extra)))
     return out
 
 
@@ -299,11 +312,12 @@ class Config(dict):
         if is_legacy_provider(data) or not isinstance(data, dict):
             return split_legacy_provider(name, data, ())[0][1]
         temp = data["temperature"] if "temperature" in data else _UNSET
+        api = data["api"] if "api" in data else _UNSET
         return make_provider(data.get("url", ""), data.get("model", ""), data.get("price"), data.get("context"),
-                             temperature=temp, **{k: v for k, v in data.items() if k not in PROVIDER_KEYS})
+                             temperature=temp, api=api, **{k: v for k, v in data.items() if k not in PROVIDER_KEYS})
 
     def set_provider(self, name: str, url: str, model: str, price=None, context=None,
-                     temperature=_UNSET) -> dict:
+                     temperature=_UNSET, api=_UNSET) -> dict:
         """Add or replace a provider (does not save). Becomes default if there is none."""
         name = (name or "").strip()
         if not name:
@@ -311,17 +325,17 @@ class Config(dict):
         old = (self.get("providers") or {}).get(name)
         extra = {k: v for k, v in old.items() if k not in PROVIDER_KEYS and k not in LEGACY_KEYS} \
             if isinstance(old, dict) else {}
-        p = make_provider(url, model, price, context, temperature=temperature, **extra)
+        p = make_provider(url, model, price, context, temperature=temperature, api=api, **extra)
         self.setdefault("providers", {})[name] = p
         if not self.get("default_provider") or self.get("default_provider") not in self["providers"]:
             self["default_provider"] = name
         return p
 
     def duplicate_provider(self, source: str, new_name: str | None = None, model: str | None = None,
-                           price=None, context=None, temperature=_UNSET) -> tuple[str, bool]:
+                           price=None, context=None, temperature=_UNSET, api=_UNSET) -> tuple[str, bool]:
         """Copy provider ``source`` (url + API key in the keyring) as ``new_name`` (default:
         "<source> · <short model>", made unique), optionally with another model/price/context.
-        Price and context are only kept when the model stays the same; temperature is copied.
+        Price and context are only kept when the model stays the same; temperature and api are copied.
         Does not save. Returns (new name, key_copied). If the keyring refused, the name is added to
         ``keys_to_reenter`` and key_copied is False."""
         from . import secrets
@@ -333,10 +347,12 @@ class Config(dict):
             raise ValueError(f"a provider named '{name}' already exists")
         if temperature is _UNSET and "temperature" in src:
             temperature = src["temperature"]
+        if api is _UNSET and "api" in src:
+            api = src["api"]
         self.set_provider(name, src["url"], model,
                           price if price is not None else (src.get("price") if same else None),
                           context if context is not None else (src.get("context") if same else None),
-                          temperature=temperature)
+                          temperature=temperature, api=api)
         try:
             copied = secrets.copy_key(source, name)
             if not copied and secrets.get_key(source):

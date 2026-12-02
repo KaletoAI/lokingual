@@ -7,7 +7,7 @@ from PySide6.QtWidgets import QMessageBox
 from lokingual.core import llm
 from lokingual.core.config import Config
 from lokingual.core.llm import OpenAICompatible
-from lokingual.gui.settings_dialog import ANTHROPIC_TEMP_HINT, ProbeResultDialog, SettingsDialog
+from lokingual.gui.settings_dialog import ANTHROPIC_TEMP_HINT, CLAUDE_TEMP_NOTE, ProbeResultDialog, SettingsDialog
 
 
 @pytest.fixture
@@ -48,23 +48,51 @@ def test_settings_temperature_defaults_and_anthropic_auto_switch(qtbot, cfg, no_
     assert tab.temp_hint.isHidden()
     assert not tab.form_dirty()
 
-    # New provider: changing URL to api.anthropic.com while untouched switches to Server default + muted hint
+    # New provider: an api.anthropic.com URL (API combo untouched) switches the type to Claude, which
+    # does not use a temperature at all: the whole row is disabled with a muted note
     tab.new_provider()
     tab.name_edit.setText("ant-new")
     tab.model_picker.setCurrentText("claude-opus-4-7")
     assert not tab.temp_default_check.isChecked() and tab.temp_hint.isHidden()
 
     tab.url_edit.setText("https://api.anthropic.com/v1")
-    assert tab.temp_default_check.isChecked()
+    assert tab.form_api() == "anthropic"
+    assert not tab.temp_default_check.isEnabled()
     assert not tab.temp_spin.isEnabled()
     assert not tab.temp_hint.isHidden()
     assert tab.temp_hint.property("role") == "muted"
-    assert tab.temp_hint.text() == ANTHROPIC_TEMP_HINT
+    assert tab.temp_hint.text() == CLAUDE_TEMP_NOTE
 
     assert tab.apply_form()
     dlg.accept()
     raw = json.loads(open(cfg.path, encoding="utf-8").read())["providers"]["ant-new"]
-    assert "temperature" in raw and raw["temperature"] is None
+    assert raw["api"] == "anthropic" and "temperature" not in raw
+    assert not no_boxes
+
+
+def test_settings_temperature_openai_type_on_anthropic_host_auto_switches(qtbot, cfg, no_boxes):
+    """The previous behaviour, now with the type chosen explicitly: OpenAI-compatible on
+    api.anthropic.com still switches the untouched temperature to "Server default" + hint."""
+    cfg["providers"] = {"p": {"url": "http://localhost:11434/v1", "model": "m"}}
+    cfg["default_provider"] = "p"
+    cfg.save()
+    dlg = SettingsDialog(cfg)
+    qtbot.addWidget(dlg)
+    tab = dlg.providers_tab
+    tab.new_provider()
+    tab.name_edit.setText("ant-compat")
+    tab.model_picker.setCurrentText("claude-opus-4-7")
+    tab.set_api("openai")
+    tab.url_edit.setText("https://api.anthropic.com/v1")
+    assert tab.form_api() == "openai"
+    assert tab.temp_default_check.isChecked() and tab.temp_default_check.isEnabled()
+    assert not tab.temp_spin.isEnabled()
+    assert not tab.temp_hint.isHidden() and tab.temp_hint.property("role") == "muted"
+    assert tab.temp_hint.text() == ANTHROPIC_TEMP_HINT
+    assert tab.apply_form()
+    dlg.accept()
+    raw = json.loads(open(cfg.path, encoding="utf-8").read())["providers"]["ant-compat"]
+    assert raw["api"] == "openai" and "temperature" in raw and raw["temperature"] is None
     assert not no_boxes
 
 
@@ -79,6 +107,7 @@ def test_settings_temperature_not_overwritten_when_user_touched_first(qtbot, cfg
     tab.new_provider()
     tab.name_edit.setText("ant-manual")
     tab.model_picker.setCurrentText("claude-sonnet-4-7")
+    tab.set_api("openai")                       # OpenAI-compatible endpoint: the temperature is used
     tab.temp_spin.setValue(1.0)
     tab.url_edit.setText("https://api.anthropic.com/v1")
 

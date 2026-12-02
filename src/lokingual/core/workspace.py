@@ -92,11 +92,15 @@ class ProviderInfo:
     context: int | None = None
     batch_tokens: int | None = None     # provider's own batch size (None = global default)
     temperature: float | None = DEFAULT_TEMPERATURE
+    api: str = "openai"
 
-    def cost(self, prompt_tokens: int, completion_tokens: int) -> float | None:
+    def cost(self, prompt_tokens: int, completion_tokens: int,
+             cache_read_tokens: int = 0, cache_write_tokens: int = 0) -> float | None:
         if self.price_in is None or self.price_out is None:
             return None
-        return (prompt_tokens * self.price_in + completion_tokens * self.price_out) / 1_000_000
+        uncached = max(0, prompt_tokens - cache_read_tokens - cache_write_tokens)
+        eff_in = uncached + 0.1 * cache_read_tokens + 1.25 * cache_write_tokens
+        return (eff_in * self.price_in + completion_tokens * self.price_out) / 1_000_000
 
 
 @dataclass
@@ -345,7 +349,7 @@ class Workspace:
         price = p.get("price") or {}
         return ProviderInfo(name, p.get("url", ""), p.get("model", ""), price.get("in"), price.get("out"),
                             p.get("context"), clean_context(p.get("batch_tokens")),
-                            _llm.provider_temperature(p))
+                            _llm.provider_temperature(p), _llm.provider_api(p))
 
     def provider(self, name: str | None = None) -> tuple[str, OpenAICompatible]:
         info = self.provider_info(name)
@@ -657,7 +661,7 @@ class Workspace:
             info = self.provider_info(None)
             if info.model not in models:
                 info = ProviderInfo(info.name, info.url, models[0], None, None, info.context,
-                                    info.batch_tokens, info.temperature)
+                                    info.batch_tokens, info.temperature, info.api)
         else:
             info = self.provider_info(provider)
         if not info.model:

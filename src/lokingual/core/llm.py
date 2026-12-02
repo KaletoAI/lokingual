@@ -8,7 +8,7 @@ import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from urllib.parse import SplitResult, urlsplit
+from urllib.parse import SplitResult, quote, urlsplit
 
 from .config import has_url_credentials
 from .errors import CREDENTIALS_IN_URL_MSG
@@ -17,9 +17,14 @@ MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 MAX_ERROR_BYTES = 64 * 1024
 DEFAULT_TEMPERATURE = 0.2
 TEMP_MIN, TEMP_MAX = 0.0, 2.0
+ANTHROPIC_VERSION = "2026-10-21"
+ANTHROPIC_MAX_TOKENS = 16000
+API_TYPES = ("openai", "anthropic")
+_ANTHROPIC_DROP_KEYS = ("temperature", "top_p", "top_k", "thinking")
 _KEEP = object()
 
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+(?!\[REDACTED\])[^\s\"'`,;)}\]]+")
+_X_API_KEY_RE = re.compile(r"(?i)(x-api-key\s*:\s*)(?!\[REDACTED\])[^\s\"'`,;)}\]]+")
 _SK_KEY_RE = re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9._-]+")
 _URL_USERINFO_RE = re.compile(r"(://)(?!\[REDACTED\]@)[^/@\s]+@")
 
@@ -32,6 +37,7 @@ def _redact(text: str, api_key: str = "") -> str:
     if api_key:
         out = out.replace(api_key, "[REDACTED]")
     out = _BEARER_RE.sub("Bearer [REDACTED]", out)
+    out = _X_API_KEY_RE.sub(r"\1[REDACTED]", out)
     out = _SK_KEY_RE.sub("[REDACTED]", out)
     out = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", out)
     return out
@@ -69,6 +75,8 @@ class Usage:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     reasoning_tokens: int = 0          # part of completion_tokens spent on hidden "thinking"
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
 
 
 @dataclass
@@ -204,6 +212,19 @@ def is_anthropic_url(url: str) -> bool:
     return host == "api.anthropic.com" or host.endswith(".api.anthropic.com")
 
 
+def default_api(url: str) -> str:
+    """Default API type for a newly added provider URL: ``'anthropic'`` on ``api.anthropic.com``
+    (and subdomains), else ``'openai'``."""
+    return "anthropic" if is_anthropic_url(url) else "openai"
+
+
+def provider_api(provider_cfg: dict) -> str:
+    """API type of a stored provider config: ``'anthropic'`` only when explicitly set, else ``'openai'``."""
+    pcfg = provider_cfg if isinstance(provider_cfg, dict) else {}
+    raw = pcfg.get("api")
+    return "anthropic" if isinstance(raw, str) and raw.strip().lower() == "anthropic" else "openai"
+
+
 def default_temperature(url: str) -> float | None:
     """Default temperature for ``url``: ``None`` (server default) on ``api.anthropic.com``
     (and subdomains), else ``DEFAULT_TEMPERATURE``."""
@@ -253,7 +274,9 @@ def _same_host(old: SplitResult, new: SplitResult) -> bool:
 
 
 class _RedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Refuses non-http(s) redirects and https->http downgrades; drops Authorization across hosts."""
+    """Refuses non-http(s) redirects and https->http downgrades; drops Authorization and x-api-key across hosts."""
+
+    _SECRET_HEADERS = ("authorization", "x-api-key")
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if has_url_credentials(newurl):
@@ -269,16 +292,24 @@ class _RedirectHandler(urllib.request.HTTPRedirectHandler):
             raise ProviderError(f"invalid redirect URL {_redact(newurl)!r}: only http:// and https:// are supported")
         if old_scheme == "https" and new_scheme != "https":
             raise ProviderError(f"refusing redirect from https:// to http:// ({_redact(newurl)!r})")
+        saved_secrets: list[tuple[str, str]] = []
+        for store in (req.unredirected_hdrs, req.headers):
+            for k, v in store.items():
+                if k.lower() in self._SECRET_HEADERS:
+                    saved_secrets.append((k, v))
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new_req is None:
             return None
         for store in (new_req.headers, new_req.unredirected_hdrs):
-            for k in [k for k in store if k.lower() == "authorization"]:
+            for k in [k for k in store if k.lower() in self._SECRET_HEADERS]:
                 del store[k]
         if _same_host(old_parts, new_parts):
-            auth = req.get_header("Authorization")
-            if auth:
-                new_req.add_unredirected_header("Authorization", auth)
+            seen_lower: set[str] = set()
+            for k, v in saved_secrets:
+                low = k.lower()
+                if low not in seen_lower:
+                    seen_lower.add(low)
+                    new_req.add_unredirected_header(k, v)
         return new_req
 
 
@@ -300,6 +331,74 @@ def _build_opener() -> urllib.request.OpenerDirector:
     for h in handlers:
         opener.add_handler(h)
     return opener
+
+
+def _error_detail(raw_text: str) -> str:
+    try:
+        parsed = json.loads(raw_text)
+    except ValueError:
+        return raw_text
+    if isinstance(parsed, dict):
+        err = parsed.get("error")
+        if isinstance(err, dict) and isinstance(err.get("message"), str) and err["message"].strip():
+            return err["message"].strip()
+    return raw_text
+
+
+def _send_json(opener: urllib.request.OpenerDirector, base_url: str, path: str, body: dict | None,
+               timeout: float, *, api_key: str = "", extra_headers: dict[str, str] | None = None,
+               secret_header: tuple[str, str] | None = None, bare_chat_404_hint: bool = False,
+               json_error_message: bool = False):
+    """Send GET (``body is None``) or JSON POST and decode JSON, mapping HTTP/network errors to ``ProviderError``."""
+    headers = {"Accept": "application/json"}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    if extra_headers:
+        headers.update(extra_headers)
+    try:
+        req = urllib.request.Request(base_url + path, headers=headers,
+                                     data=None if body is None else json.dumps(body).encode())
+        if secret_header is not None:
+            req.add_unredirected_header(secret_header[0], secret_header[1])
+        with opener.open(req, timeout=timeout) as r:
+            raw = r.read(MAX_RESPONSE_BYTES + 1)
+    except urllib.error.HTTPError as e:
+        try:
+            err_bytes = e.read(MAX_ERROR_BYTES) if e.fp is not None else b""
+        finally:
+            try:
+                e.close()
+            except Exception:
+                pass
+        full = err_bytes.decode("utf-8", "replace")
+        msg = _redact(_error_detail(full) if json_error_message else full, api_key)[:300]
+        if _is_policy_block(e.code, full):
+            raise ContentBlocked(_redact(f"blocked by the provider's content policy ({e.code}): {msg}", api_key)) from None
+        if e.code in (401, 403):
+            raise AuthError(_redact(f"access denied ({e.code}): {msg}", api_key)) from None
+        if e.code in (400, 404, 422):
+            if bare_chat_404_hint and e.code == 404 and urlsplit(base_url).path in ("", "/"):
+                raise BadRequest(_redact(
+                    f"request rejected (404) – the URL probably needs /v1 at the end "
+                    f"(e.g. http://host:port/v1); check model/URL: {msg}",
+                    api_key,
+                )) from None
+            raise BadRequest(_redact(f"request rejected ({e.code}) – check model/URL: {msg}", api_key)) from None
+        raise ProviderError(_redact(f"HTTP {e.code}: {msg}", api_key)) from None
+    except ProviderError as e:
+        raise type(e)(_redact(str(e), api_key)) from None
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+        raise ProviderError(_redact(f"connection failed: {e}", api_key)) from None
+    except (http.client.InvalidURL, ValueError) as e:      # e.g. a space in the host, bad port
+        raise ProviderError(_redact(f"invalid URL {base_url!r}: {e}", api_key)) from None
+    except (http.client.HTTPException, OSError) as e:      # broken/incomplete HTTP response
+        raise ProviderError(_redact(f"connection failed: {e}", api_key)) from None
+    if len(raw) > MAX_RESPONSE_BYTES:
+        raise ProviderError("response too large")
+    try:
+        return json.loads(raw)
+    except ValueError as e:                     # invalid JSON (json.JSONDecodeError, bad encoding)
+        raise ProviderError(_redact(f"invalid response from {base_url}: {e}", api_key)) from None
 
 
 class OpenAICompatible:
@@ -366,60 +465,149 @@ class OpenAICompatible:
 
     def _request(self, path: str, body: dict | None, timeout: float):
         """POST `body` as JSON (GET if None) and return the decoded JSON. Maps errors to ProviderError."""
-        headers = {"Accept": "application/json"}
-        if body is not None:
-            headers["Content-Type"] = "application/json"
-        try:
-            req = urllib.request.Request(self.base_url + path, headers=headers,
-                                         data=None if body is None else json.dumps(body).encode())
-            if self.api_key:
-                req.add_unredirected_header("Authorization", "Bearer " + self.api_key)
-            with self._opener.open(req, timeout=timeout) as r:
-                raw = r.read(MAX_RESPONSE_BYTES + 1)
-        except urllib.error.HTTPError as e:
-            try:
-                err_bytes = e.read(MAX_ERROR_BYTES) if e.fp is not None else b""
-            finally:
-                try:
-                    e.close()
-                except Exception:
-                    pass
-            full = err_bytes.decode("utf-8", "replace")
-            msg = _redact(full, self.api_key)[:300]
-            if _is_policy_block(e.code, full):
-                raise ContentBlocked(_redact(f"blocked by the provider's content policy ({e.code}): {msg}", self.api_key)) from None
-            if e.code in (401, 403):
-                raise AuthError(_redact(f"access denied ({e.code}): {msg}", self.api_key)) from None
-            if e.code in (400, 404, 422):
-                if e.code == 404 and path == "/chat/completions" and urlsplit(self.base_url).path in ("", "/"):
-                    raise BadRequest(_redact(
-                        f"request rejected (404) – the URL probably needs /v1 at the end "
-                        f"(e.g. http://host:port/v1); check model/URL: {msg}",
-                        self.api_key,
-                    )) from None
-                raise BadRequest(_redact(f"request rejected ({e.code}) – check model/URL: {msg}", self.api_key)) from None
-            raise ProviderError(_redact(f"HTTP {e.code}: {msg}", self.api_key)) from None
-        except ProviderError as e:
-            raise type(e)(_redact(str(e), self.api_key)) from None
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
-            raise ProviderError(_redact(f"connection failed: {e}", self.api_key)) from None
-        except (http.client.InvalidURL, ValueError) as e:      # e.g. a space in the host, bad port
-            raise ProviderError(_redact(f"invalid URL {self.base_url!r}: {e}", self.api_key)) from None
-        except (http.client.HTTPException, OSError) as e:      # broken/incomplete HTTP response
-            raise ProviderError(_redact(f"connection failed: {e}", self.api_key)) from None
-        if len(raw) > MAX_RESPONSE_BYTES:
-            raise ProviderError("response too large")
-        try:
-            return json.loads(raw)
-        except ValueError as e:                     # invalid JSON (json.JSONDecodeError, bad encoding)
-            raise ProviderError(_redact(f"invalid response from {self.base_url}: {e}", self.api_key)) from None
+        secret = ("Authorization", "Bearer " + self.api_key) if self.api_key else None
+        return _send_json(
+            self._opener,
+            self.base_url,
+            path,
+            body,
+            timeout,
+            api_key=self.api_key,
+            secret_header=secret,
+            bare_chat_404_hint=(path == "/chat/completions"),
+        )
+
+
+class AnthropicMessages:
+    """Native Claude client (Anthropic Messages API: POST {base_url}/v1/messages)."""
+
+    def __init__(self, base_url: str = "https://api.anthropic.com", api_key: str = "",
+                 max_tokens: int = ANTHROPIC_MAX_TOKENS, timeout: int = 900,
+                 extra_body: dict | None = None, prompt_suffix: str = ""):
+        self.api_key, self.max_tokens, self.timeout = api_key, max_tokens, timeout
+        validated = _validate_base_url(base_url, api_key)
+        if urlsplit(validated).path.endswith("/v1"):
+            validated = validated[:-3].rstrip("/")
+        self.base_url = validated
+        self.extra_body = dict(extra_body or {})
+        self.prompt_suffix = prompt_suffix or ""
+        self._opener = _build_opener()
+
+    def clone(self, extra_body: dict | None = _KEEP, prompt_suffix: str | None = _KEEP,  # type: ignore[assignment]
+              timeout: int | None = _KEEP) -> AnthropicMessages:                         # type: ignore[assignment]
+        """Copy this client (keeping URL, API key and max_tokens), optionally replacing request options."""
+        return type(self)(
+            self.base_url,
+            self.api_key,
+            max_tokens=self.max_tokens,
+            timeout=self.timeout if timeout is _KEEP or timeout is None else timeout,
+            extra_body=self.extra_body if extra_body is _KEEP else extra_body,
+            prompt_suffix=self.prompt_suffix if prompt_suffix is _KEEP or prompt_suffix is None else prompt_suffix,
+        )
+
+    def chat(self, model: str, system: str, user: str) -> tuple[str, Usage]:
+        extra = {k: v for k, v in self.extra_body.items() if k not in _ANTHROPIC_DROP_KEYS}
+        body: dict = {
+            **extra,
+            "model": model,
+            "max_tokens": extra.get("max_tokens", self.max_tokens),
+            "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
+            "messages": [{"role": "user", "content": user + ("\n" + self.prompt_suffix if self.prompt_suffix else "")}],
+        }
+        data = self._request("/v1/messages", body, timeout=self.timeout)
+        if not isinstance(data, dict):
+            raise ProviderError(_redact(f"unexpected response: {_redact(str(data), self.api_key)[:200]}", self.api_key))
+        if data.get("stop_reason") == "refusal":
+            details = data.get("stop_details") if isinstance(data.get("stop_details"), dict) else {}
+            cat = details.get("category") or ""
+            expl = details.get("explanation") or ""
+            parts = [str(x).strip() for x in (cat, expl) if x and str(x).strip()]
+            why = ": ".join(parts) if parts else "refused by model"
+            raise ContentBlocked(_redact(f"refused by Claude ({why})", self.api_key))
+        blocks = data.get("content")
+        if not isinstance(blocks, list):
+            raise ProviderError(_redact(f"unexpected response: {_redact(str(data), self.api_key)[:200]}", self.api_key))
+        texts: list[str] = []
+        for block in blocks:
+            if isinstance(block, dict) and block.get("type") == "text":
+                t = block.get("text")
+                if isinstance(t, str):
+                    texts.append(t)
+        u = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        in_tok = int(u.get("input_tokens", 0) or 0)
+        out_tok = int(u.get("output_tokens", 0) or 0)
+        cache_write = int(u.get("cache_creation_input_tokens", 0) or 0)
+        cache_read = int(u.get("cache_read_input_tokens", 0) or 0)
+        return "".join(texts), Usage(
+            prompt_tokens=in_tok + cache_write + cache_read,
+            completion_tokens=out_tok,
+            reasoning_tokens=0,
+            cache_read_tokens=cache_read,
+            cache_write_tokens=cache_write,
+        )
+
+    def list_model_infos(self, timeout: int = 20) -> list[ModelInfo]:
+        """Models offered by the Claude API (GET {base_url}/v1/models?limit=1000, paginated)."""
+        infos: dict[str, ModelInfo] = {}
+        seen_cursors: set[str] = set()
+        path = "/v1/models?limit=1000"
+        while True:
+            data = self._request(path, None, timeout=timeout)
+            items = data.get("data") if isinstance(data, dict) else None
+            if not isinstance(items, list):
+                raise ProviderError(
+                    _redact(f"unexpected response: {_redact(str(data), self.api_key)[:200]}", self.api_key)
+                )
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                mid = item.get("id")
+                if not isinstance(mid, str) or not mid.strip():
+                    continue
+                mid = mid.strip()
+                if mid not in infos:
+                    infos[mid] = ModelInfo(mid, None, None, _positive_int(item.get("max_input_tokens")), True)
+            last_id = data.get("last_id") if isinstance(data, dict) else None
+            if (not isinstance(data, dict) or not data.get("has_more")
+                    or not isinstance(last_id, str) or not last_id.strip() or last_id in seen_cursors):
+                break
+            seen_cursors.add(last_id)
+            path = f"/v1/models?limit=1000&after_id={quote(last_id, safe='')}"
+        return sorted(infos.values(), key=lambda i: (i.id.lower(), i.id))
+
+    def list_models(self, timeout: int = 20) -> list[str]:
+        """Model ids offered by the server, sorted and unique."""
+        return [i.id for i in self.list_model_infos(timeout=timeout)]
+
+    def _request(self, path: str, body: dict | None, timeout: float):
+        secret = ("x-api-key", self.api_key) if self.api_key else None
+        return _send_json(
+            self._opener,
+            self.base_url,
+            path,
+            body,
+            timeout,
+            api_key=self.api_key,
+            extra_headers={"anthropic-version": ANTHROPIC_VERSION},
+            json_error_message=True,
+            secret_header=secret,
+        )
 
 
 def make_client(provider_cfg: dict, api_key: str = "", *, extra_body: dict | None = None,
-                prompt_suffix: str = "", timeout: int = 900) -> OpenAICompatible:
-    """Build the LLM client for ``provider_cfg`` (applies its URL and temperature)."""
+                prompt_suffix: str = "", timeout: int = 900) -> OpenAICompatible | AnthropicMessages:
+    """Build the LLM client for ``provider_cfg`` (``AnthropicMessages`` for ``api='anthropic'``,
+    else ``OpenAICompatible``)."""
     pcfg = provider_cfg if isinstance(provider_cfg, dict) else {}
     url = pcfg.get("url") if isinstance(pcfg.get("url"), str) else ""
+    if provider_api(pcfg) == "anthropic":
+        return AnthropicMessages(
+            url,
+            api_key,
+            timeout=timeout,
+            extra_body=extra_body,
+            prompt_suffix=prompt_suffix,
+        )
     return OpenAICompatible(
         url,
         api_key,
