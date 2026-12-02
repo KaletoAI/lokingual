@@ -276,6 +276,41 @@ def test_memory_save_and_lookups(big):
     assert took < 2                                         # hashes of known texts are cached
 
 
+def test_sqlite_memory_100k_open_and_incremental_save(tmp_path):
+    from lokingual.core.memory import TRANSLATED, TranslationMemory
+    from lokingual.core.units import text_hash
+
+    db_path = str(tmp_path / "memory-de.sqlite")
+    seed = TranslationMemory(db_path, "de", game="rimworld")
+    now = time.time()
+    for i in range(100_000):
+        src = f"Perf sentence number {i} for translation memory scaling."
+        dst = f"Perf Satz Nummer {i} für Übersetzungsspeicher."
+        seed.entries[text_hash(src)] = {
+            "src": src,
+            "dst": dst,
+            "status": TRANSLATED,
+            "model": "m",
+            "provider": "p",
+            "ts": now,
+            "src_chars": len(src),
+            "dst_chars": len(dst),
+        }
+    seed.save()
+    seed.close()
+
+    mem, open_took = _elapsed(TranslationMemory, db_path, "de", "rimworld")
+    assert len(mem.entries) == 100_000
+    assert open_took < 3.0                                  # ~0.3 s; generous limit for slow CI
+
+    for i in range(50):
+        src = f"Perf sentence number {i} for translation memory scaling."
+        mem.review(src, f"Geprüfter Satz {i}")
+    _, save_took = _elapsed(mem.save)
+    assert save_took < 0.2                                  # ~0.002 s; writes only the 50 dirty rows
+    mem.close()
+
+
 # ------------------------------------------------------------------------ GUI
 def test_gui_review_and_translate_dialog(big, qtbot, monkeypatch):
     from lokingual.gui import review_window as rwmod

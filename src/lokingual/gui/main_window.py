@@ -182,7 +182,7 @@ class MainWindow(QMainWindow):
         self._scanned = False               # a usable scan is loaded (rows shown)
         self._status_dirty = False          # recount ws.status() when returning to Packages
         self._totals_dirty = False          # recompute footer totals when returning to Packages
-        self._build_mem_state: tuple[int, tuple[int, int] | None] | None = None
+        self._build_mem_state: Any = None
         self._dialogs: list[QWidget] = []          # keep open dialogs alive
         self._review: QWidget | None = None
         self._message_box: QMessageBox | None = None
@@ -602,6 +602,8 @@ class MainWindow(QMainWindow):
             self.error_label.setText(str(e))
         except READ_ERRORS as e:                     # unreadable/damaged files: show, don't crash
             self.error_label.setText(f"Could not open the workspace for '{game}':\n{e}")
+        if self.workspace is not None and self.workspace.memory_note:
+            self.log_view.appendPlainText(self.workspace.memory_note)
         self.workspace_changed.emit()
         self.refresh()
         return True
@@ -864,7 +866,7 @@ class MainWindow(QMainWindow):
             return
         if not self._resolve_review_unsaved():
             return
-        self._build_mem_state = (ws.memory.rev, ws.memory._mtime)
+        self._build_mem_state = ws.memory.state()
         # Deploy cannot be interrupted (it swaps the output in atomically at the end): no Cancel, close waits.
         self._run("Deploy", lambda log, should_stop: ws.build(), self._build_done, cancellable=False)
 
@@ -892,7 +894,7 @@ class MainWindow(QMainWindow):
         ws = self.workspace
         before = self._build_mem_state
         self._build_mem_state = None
-        if ws is not None and before is not None and (ws.memory.rev, ws.memory._mtime) != before:
+        if ws is not None and before is not None and ws.memory.state() != before:
             self._refresh_review_after_workspace_change()
 
     def _show_message(self, icon: QMessageBox.Icon, title: str, text: str) -> QMessageBox:

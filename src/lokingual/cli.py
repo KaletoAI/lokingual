@@ -6,14 +6,16 @@ import getpass
 import json
 import os
 import shlex
+import sqlite3
 import sys
+import time
 
 from .core import reasoning, secrets
-from .core.config import Config, clean_context
+from .core.config import Config, clean_context, data_dir
 from .core.errors import LokingualError
 from .core.exchange import FORMAT as EXCHANGE_FORMAT
 from .core.llm import AuthError, OpenAICompatible, ProviderError
-from .core.memory import REVIEWED, STATUSES, TODO, TRANSLATED, Selection
+from .core.memory import REVIEWED, STATUSES, TODO, TRANSLATED, Selection, TranslationMemory
 from .core.workspace import _CFG, LANG_NAMES, Workspace, WorkspaceError
 from .plugins import load_plugins
 
@@ -31,8 +33,15 @@ def cmd_set_path(cfg, a):
     print("saved")
 
 
+def _open_workspace(cfg, game: str) -> Workspace:
+    ws = Workspace(cfg, game)
+    if ws.memory_note:
+        print(f"Note: {ws.memory_note}", file=sys.stderr)
+    return ws
+
+
 def cmd_scan(cfg, a):
-    ws = Workspace(cfg, a.game)
+    ws = _open_workspace(cfg, a.game)
     stale = ws.scan(only_active=a.only_active)
     mods, _ = ws.load_scan()
     print(f"{ws.plugin.name} {ws.install.version}: {len(mods)} packages with text, "
@@ -41,7 +50,7 @@ def cmd_scan(cfg, a):
 
 
 def cmd_status(cfg, a, ws=None):
-    ws = ws or Workspace(cfg, a.game)
+    ws = ws or _open_workspace(cfg, a.game)
     rows = sorted(ws.status(), key=lambda r: r.todo)
     print(f"\n{'todo':>6} {'done':>6} {'refused':>7} {'stale':>6} {'~tokens':>8}  package")
     for r in rows:
@@ -131,7 +140,7 @@ def cmd_translate(cfg, a):
         if provider and provider != found:
             raise WorkspaceError(f"Provider '{provider}' does not use model '{a.model}'.")
         provider = found
-    ws = Workspace(cfg, a.game)
+    ws = _open_workspace(cfg, a.game)
     sel = selection_from_args(a, cfg)
     name = ws.provider_info(provider).name
     if getattr(a, "no_length_limit", False):
@@ -163,7 +172,7 @@ def cmd_translate(cfg, a):
 
 
 def cmd_build(cfg, a, ws=None):
-    ws = ws or Workspace(cfg, a.game)
+    ws = ws or _open_workspace(cfg, a.game)
     res = ws.build()
     print(f"Wrote {res.entries} entries for {len(res.mods)} packages to {res.output_path}")
     if res.backup_path:
@@ -294,7 +303,7 @@ def _confirm() -> bool:
 
 
 def cmd_backfill_model(cfg, a):
-    ws = Workspace(cfg, a.game)
+    ws = _open_workspace(cfg, a.game)
     info = ws.provider_info(a.provider)
     if not info.model:
         raise WorkspaceError(f"Provider '{info.name}' has no model set.")
@@ -333,7 +342,7 @@ def cmd_key(cfg, a):
 
 
 def cmd_import_legacy(cfg, a):
-    ws = Workspace(cfg, a.game)
+    ws = _open_workspace(cfg, a.game)
     try:
         with open(a.file, encoding="utf-8") as f:
             pairs = json.load(f)
@@ -351,6 +360,42 @@ def cmd_import_legacy(cfg, a):
         raise WorkspaceError(f"{a.file}: {e}") from None
     ws.memory.save()
     print(f"Imported {n} translations.")
+
+
+def cmd_memory(cfg, a):
+    plugins = load_plugins()
+    if a.game not in plugins:
+        raise WorkspaceError(f"Unknown game '{a.game}'. Available: {', '.join(plugins)}")
+    if plugins[a.game].detect(dict(cfg.game(a.game))):
+        ws = _open_workspace(cfg, a.game)
+        mem, mem_dir, lang = ws.memory, ws.dir, ws.lang
+    else:
+        lang = cfg["target_language"]
+        mem_dir = os.path.join(data_dir(), a.game)
+        try:
+            mem = TranslationMemory(os.path.join(mem_dir, f"memory-{lang}.sqlite"), lang, game=a.game)
+        except (sqlite3.DatabaseError, ValueError):
+            raise WorkspaceError(f"The translation memory in {mem_dir} is damaged. "
+                                 f"Restore it from a backup or move it away.") from None
+        if mem.migrated_from is not None:
+            kept = mem._migrated_to or f"{mem.migrated_from}.migrated"
+            print(f"Note: Translation memory converted to SQLite: {len(mem.entries)} strings "
+                  f"(old file kept as {kept})", file=sys.stderr)
+    ext = "json" if a.json else "sqlite"
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    dest = (
+        os.path.expanduser(a.path)
+        if a.path
+        else os.path.join(mem_dir, f"memory-{lang}.backup-{stamp}.{ext}")
+    )
+    try:
+        if a.json:
+            mem.export_json(dest)
+        else:
+            mem.backup(dest)
+    except (OSError, ValueError, sqlite3.Error) as e:
+        raise WorkspaceError(f"Cannot back up translation memory to {dest}: {e}") from None
+    print(dest)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -412,6 +457,11 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("action", choices=["set", "delete"]); x.add_argument("provider")
     x = s.add_parser("import-legacy", help="import an en->target JSON dictionary")
     x.add_argument("game"); x.add_argument("file")
+    x = s.add_parser("memory", help="manage the translation memory")
+    x.add_argument("action", choices=["backup"])
+    x.add_argument("game")
+    x.add_argument("path", nargs="?", help="destination file (default: timestamped file in the data folder)")
+    x.add_argument("--json", action="store_true", help="write a JSON export instead of an SQLite copy")
     return p
 
 
@@ -430,7 +480,8 @@ def main(argv=None):
             p.error("provider duplicate SOURCE [NEW] --model MODEL")
         {"games": cmd_games, "set-path": cmd_set_path, "scan": cmd_scan, "status": cmd_status,
          "translate": cmd_translate, "build": cmd_build, "deploy": cmd_build, "provider": cmd_provider,
-         "key": cmd_key, "import-legacy": cmd_import_legacy, "backfill-model": cmd_backfill_model}[a.cmd](cfg, a)
+         "key": cmd_key, "import-legacy": cmd_import_legacy, "backfill-model": cmd_backfill_model,
+         "memory": cmd_memory}[a.cmd](cfg, a)
     except LokingualError as e:
         sys.exit(str(e))
 

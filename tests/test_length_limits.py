@@ -401,30 +401,28 @@ def test_memory_v1_to_v2_migration_workspace_save_and_char_counts(tmp_path, monk
     path.write_text(json.dumps({"version": 1, "lang": "de", "entries": v1_entries, "units": {}}),
                     encoding="utf-8")
 
-    # Opening Workspace migrates v1 -> v2 and immediately persists version 2 on disk
+    # Opening Workspace migrates v1 JSON -> SQLite with char counts and keeps .json.migrated
     ws = Workspace(cfg, "rimworld")
     assert ws.memory.migrated == 2
+    assert ws.memory.migrated_from == str(path)
+    assert (mem_dir / "memory-de.sqlite").exists()
+    assert not path.exists() and (mem_dir / "memory-de.json.migrated").exists()
     e1 = ws.memory.get("Line 1\r\nLine 2")
     assert e1["src_chars"] == 13 and e1["dst_chars"] == 15
     e2 = ws.memory.get("Untranslated")
     assert e2["src_chars"] == 12 and "dst_chars" not in e2
 
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    assert raw["version"] == 2
-
     ws2 = Workspace(cfg, "rimworld")
-    assert ws2.memory.migrated == 0
+    assert ws2.memory.migrated == 0 and ws2.memory.migrated_from is None
     assert ws2.memory.get("Line 1\r\nLine 2")["dst_chars"] == 15
 
     reloaded = ws2.memory
-    # Merge from a v1 disk file written by another process counts merged entries too
-    other_v1 = dict(raw, version=1)
-    other_v1["entries"][text_hash("From disk\r\nx")] = {
+    # Merge from another process whose entry lacks char counts computes them on merge too
+    other = TranslationMemory(ws2.memory.path, "de", game="rimworld")
+    other.entries[text_hash("From disk\r\nx")] = {
         "src": "From disk\r\nx", "dst": "Von Platte\r\ny", "status": TRANSLATED, "ts": time.time() + 10,
     }
-    path.write_text(json.dumps(other_v1), encoding="utf-8")
-    st = os.stat(path)
-    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    other.save()
     reloaded.set("Local\r\na", "Lokal\r\nbc", TRANSLATED, "m")
     reloaded.save()
     assert reloaded.get("From disk\r\nx")["src_chars"] == 11

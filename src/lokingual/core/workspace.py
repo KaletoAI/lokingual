@@ -10,6 +10,7 @@ import dataclasses
 
 import json
 import os
+import sqlite3
 import threading
 import time
 from collections import Counter
@@ -175,10 +176,20 @@ class Workspace:
         self.dir = os.path.join(data_dir(), game)
         self.scan_path = os.path.join(self.dir, "scan.json")
         try:
-            self.memory = TranslationMemory(os.path.join(self.dir, f"memory-{self.lang}.json"), self.lang)
-        except ValueError:
-            raise WorkspaceError(f"The translation memory in {self.dir} is damaged (invalid JSON). "
+            self.memory = TranslationMemory(
+                os.path.join(self.dir, f"memory-{self.lang}.sqlite"), self.lang, game=game
+            )
+        except (sqlite3.DatabaseError, ValueError):
+            raise WorkspaceError(f"The translation memory in {self.dir} is damaged. "
                                  f"Restore it from a backup or move it away.") from None
+        if self.memory.migrated_from is not None:
+            kept = self.memory._migrated_to or f"{self.memory.migrated_from}.migrated"
+            self.memory_note: str | None = (
+                f"Translation memory converted to SQLite: {len(self.memory.entries)} strings "
+                f"(old file kept as {kept})"
+            )
+        else:
+            self.memory_note = None
         self._scan: tuple[dict[str, ModInfo], dict[str, list[TextUnit]]] | None = None
         self._rules: RuleIndex | None = None
         self._costs: dict[str, int] = {}                        # text -> batch tokens (batch_plan)
@@ -187,8 +198,9 @@ class Workspace:
         self._reuse: tuple[tuple, ReuseIndex, dict, dict] | None = None
         # failed entries whose last output passes the current checks (e.g. after a rule change)
         self.revalidated = self.revalidate()
-        if self.memory.migrated and not self.revalidated:
-            self.memory.save()
+
+    def close(self) -> None:
+        self.memory.close()
 
     # ------------------------------------------------------------------ scan
     @property
@@ -529,8 +541,7 @@ class Workspace:
         return self._reuse[1]
 
     def _reuse_key(self) -> tuple:
-        mem = self.memory
-        return mem.rev, mem._mtime
+        return self.memory.state()
 
     def reuse_index_pending(self) -> int:
         """0 if reuse_index() is built and current, else the number of translated strings it would
