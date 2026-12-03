@@ -18,8 +18,8 @@ from dataclasses import dataclass
 from typing import Callable, Iterable
 
 from . import length, llm as _llm, masking, reasoning, refusal, secrets, translator as _translator
-from .config import (Config, clean_context, game_data_dir, game_display_name, game_ids, game_plugin_id,
-                     is_multi_instance)
+from .config import (Config, clean_context, clean_parallel, game_data_dir, game_display_name, game_ids,
+                     game_plugin_id, is_multi_instance)
 from .errors import LokingualError
 from .games import game_source_language
 from .llm import DEFAULT_TEMPERATURE, OpenAICompatible
@@ -96,6 +96,7 @@ class ProviderInfo:
     batch_tokens: int | None = None     # provider's own batch size (None = global default)
     temperature: float | None = DEFAULT_TEMPERATURE
     api: str = "openai"
+    parallel: int = 1
 
     def cost(self, prompt_tokens: int, completion_tokens: int,
              cache_read_tokens: int = 0, cache_write_tokens: int = 0) -> float | None:
@@ -372,7 +373,8 @@ class Workspace:
         price = p.get("price") or {}
         return ProviderInfo(name, p.get("url", ""), p.get("model", ""), price.get("in"), price.get("out"),
                             p.get("context"), clean_context(p.get("batch_tokens")),
-                            _llm.provider_temperature(p), _llm.provider_api(p))
+                            _llm.provider_temperature(p), _llm.provider_api(p),
+                            clean_parallel(p.get("parallel"), 1))
 
     def provider(self, name: str | None = None) -> tuple[str, OpenAICompatible]:
         info = self.provider_info(name)
@@ -662,7 +664,8 @@ class Workspace:
                   max_tokens: int | None = None, on_batch=None, reasoning_mode: str | None = None,
                   length_rule: object = _CFG,
                   max_chars: dict[str, int | None] | None = None,
-                  length_percent: object = _CFG) -> RunStats:
+                  length_percent: object = _CFG,
+                  parallel: int | None = None) -> RunStats:
         """One run with exactly one provider (= one model); never falls back to another one.
         ``reasoning_mode`` (default/off/low/medium/high) overrides the provider's stored mode for this run.
         ``selection`` picks what to (re)translate (default: open/failed/stale/refused);
@@ -684,7 +687,7 @@ class Workspace:
             info = self.provider_info(None)
             if info.model not in models:
                 info = ProviderInfo(info.name, info.url, models[0], None, None, info.context,
-                                    info.batch_tokens, info.temperature, info.api)
+                                    info.batch_tokens, info.temperature, info.api, info.parallel)
         else:
             info = self.provider_info(provider)
         if not info.model:
@@ -714,13 +717,15 @@ class Workspace:
         use_ref = self.settings.get("use_reference") is True
         references = (unit_references(units) or None) if use_ref else None
         prov = self._client(info.name, info.url, reasoning_mode)
+        eff_parallel = info.parallel if parallel is None else clean_parallel(parallel, info.parallel)
         return translate(units, self.memory, prov, [info.model],
                          language=LANG_NAMES.get(self.lang, self.lang),
                          token_budget=self.batch_tokens_for(info.name, batch_tokens), max_batches=max_batches,
                          log=log, should_stop=should_stop, max_tokens=max_tokens, on_batch=on_batch,
                          selection=sel, provider_name=info.name, rules=self.rule_index(),
                          similar=self._run_similar(), target=self.lang.upper(), max_chars=limit_fn,
-                         source_language=src_lang, contexts=contexts, references=references)
+                         source_language=src_lang, contexts=contexts, references=references,
+                         parallel=eff_parallel)
 
     def _run_similar(self):
         return self.similar_snapshot()

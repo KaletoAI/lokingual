@@ -13,9 +13,9 @@ import time
 
 from .core import llm as _llm
 from .core import reasoning, secrets
-from .core.config import (_UNSET, Config, add_single_game, clean_context, find_game_by_path, game_data_dir,
-                          game_display_name, game_ids, game_plugin_id, is_game_added, is_instance_id,
-                          is_multi_instance, remove_game)
+from .core.config import (PARALLEL_MAX, PARALLEL_MIN, _UNSET, Config, add_single_game, clean_context,
+                          clean_parallel, find_game_by_path, game_data_dir, game_display_name, game_ids,
+                          game_plugin_id, is_game_added, is_instance_id, is_multi_instance, remove_game)
 from .core.errors import LokingualError
 from .core.exchange import FORMAT as EXCHANGE_FORMAT
 from .core.games import (WORD_WRAP_MODES, add_installs, find_game_installs, migrate_single_instance_games,
@@ -297,6 +297,7 @@ def cmd_translate(cfg, a):
     if a.fallback:
         raise WorkspaceError("--fallback is no longer supported: a run uses exactly one provider. "
                              "Run again with --provider OTHER for the refused strings.")
+    par = _parallel(getattr(a, "parallel", None), unset=None)
     provider = a.provider
     if a.model:
         found = _provider_for_model(cfg, a.model)
@@ -316,7 +317,8 @@ def cmd_translate(cfg, a):
     if n:
         print(f"{n} texts -> ~{batches} batches of ~{avg:g} texts")
     try:
-        st = ws.translate(name, sel, max_batches=a.max, batch_tokens=a.tokens, length_rule=length_rule)
+        st = ws.translate(name, sel, max_batches=a.max, batch_tokens=a.tokens, length_rule=length_rule,
+                          parallel=par)
     except AuthError as e:
         extra = f"\nKeyring error: {secrets.last_error}" if secrets.last_error else ""
         raise WorkspaceError(f"{e}{extra}\nSet the key: lokingual key set {name}") from None
@@ -370,12 +372,21 @@ def _temperature(value: str | None):
     return val
 
 
+def _parallel(value: int | None, unset=_UNSET):
+    if value is None:
+        return unset
+    if isinstance(value, bool) or value < PARALLEL_MIN or value > PARALLEL_MAX:
+        raise WorkspaceError(f"Give --parallel between {PARALLEL_MIN} and {PARALLEL_MAX}.")
+    return value
+
+
 def cmd_provider(cfg, a):
     if a.action == "add":
         if a.name in cfg.provider_names():
             raise WorkspaceError(f"Provider '{a.name}' already exists.")
         price = _price(a)
         temp = _temperature(a.temperature)
+        par = _parallel(a.parallel)
         api = a.api or _llm.default_api(a.url)
         if api == "anthropic":
             url, note = a.url, None
@@ -384,7 +395,7 @@ def cmd_provider(cfg, a):
         stored_api = api if (a.api is not None or api != "openai") else _UNSET
         try:
             cfg.set_provider(a.name, url, a.model or "", price, a.context,
-                             temperature=temp, api=stored_api)
+                             temperature=temp, api=stored_api, parallel=par)
         except ValueError as e:
             raise WorkspaceError(str(e)) from None
         cfg.save()
@@ -397,9 +408,11 @@ def cmd_provider(cfg, a):
         if a.name not in cfg.provider_names():
             raise WorkspaceError(f"Unknown provider '{a.name}'.")
         dup_api = a.api if a.api is not None else _UNSET
+        par = _parallel(a.parallel)
         try:
             new, copied = cfg.duplicate_provider(a.name, a.url, a.model, _price(a), a.context,
-                                                 temperature=_temperature(a.temperature), api=dup_api)
+                                                 temperature=_temperature(a.temperature), api=dup_api,
+                                                 parallel=par)
         except ValueError as e:
             raise WorkspaceError(str(e)) from None
         cfg.save()
@@ -497,6 +510,7 @@ def cmd_provider(cfg, a):
                 temp = _llm.provider_temperature(p)
                 temp_str = "default" if temp is None else f"{temp:g}"
                 detail = f"api: {api}  temp: {temp_str}"
+            detail += f"  parallel: {clean_parallel(p.get('parallel'), 1)}"
             print(f"{mark} {n:20} {p['model'] or '-':30} {p['url']}  {detail}  key: {key}{price}")
         if keyring_err:
             print(f"Warning: {keyring_err}", file=sys.stderr)
@@ -648,6 +662,8 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--max-chars", type=int, metavar="N", help="only strings with at most N source characters")
     x.add_argument("--max", type=int, help="maximum number of batches (for testing)")
     x.add_argument("--tokens", type=int, help="input token budget per batch")
+    x.add_argument("--parallel", type=int, metavar="N",
+                   help=f"parallel requests for this run ({PARALLEL_MIN}..{PARALLEL_MAX})")
     g = x.add_mutually_exclusive_group()
     g.add_argument("--max-length-percent", type=int, metavar="N",
                    help="maximum translation length as source + N %% (overrides config)")
@@ -678,6 +694,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="sampling temperature (0..2), or 'default' for the server default")
     x.add_argument("--api", choices=list(_llm.API_TYPES),
                    help="API type: openai or anthropic (default: anthropic for api.anthropic.com, else openai)")
+    x.add_argument("--parallel", type=int, metavar="N",
+                   help=f"parallel requests ({PARALLEL_MIN}..{PARALLEL_MAX}, default: {PARALLEL_MIN})")
     x = s.add_parser("key", help="store an API key in the system keyring")
     x.add_argument("action", choices=["set", "delete"]); x.add_argument("provider")
     x = s.add_parser("import-legacy", help="import an en->target JSON dictionary")

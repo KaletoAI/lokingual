@@ -5,7 +5,9 @@ and CLI always pass exactly one model (one provider = one model, no automatic fa
 from __future__ import annotations
 
 import re
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
+from itertools import groupby
 from typing import Callable
 
 from . import masking, refusal
@@ -46,6 +48,8 @@ MAX_TEXT_CONTEXTS = 2          # max distinct context / reference lines per sour
 REFERENCE_LINE_MAX = 200       # max chars per reference line
 _STRICT_LINE = re.compile(r"^\s*([0-9a-fA-F]+)\s*\t(.*)$")
 _LINE = re.compile(r"^\s*([0-9a-fA-F]+)\s*(?:\t|\s\|\s|:\s|\s{2,})(.*)$")
+_RATE_LIMIT_RE = re.compile(r"(?i)\b429\b|rate[\s_-]?limit|too many requests")
+RATE_LIMIT_HINT = "Too many parallel requests? Lower 'Parallel requests' for this provider."
 
 
 def estimate_tokens(text: str) -> int:
@@ -144,6 +148,7 @@ class Batch:
     limits: dict[str, int] | None = None                         # id -> max chars
     contexts: dict[str, list[str]] | None = None                 # id -> context lines
     references: dict[str, list[tuple[str, str]]] | None = None   # id -> [(lang, text), ...]
+    level: int = 0
 
     def payload(self, context: str = "", similar: str = "") -> str:
         """The user message: optional context lines (terms, then similar translated texts; not
@@ -321,8 +326,10 @@ def plan_batches(texts: list[str], token_budget: int, rules: RuleIndex | None = 
     if not rules or memory is None:
         return make_batches(texts, token_budget, max_chars, contexts=contexts, references=references)
     out: list[Batch] = []
-    for level in rules.plan(texts, memory):
-        out += make_batches(level, token_budget, max_chars, contexts=contexts, references=references)
+    for lv, level in enumerate(rules.plan(texts, memory)):
+        for b in make_batches(level, token_budget, max_chars, contexts=contexts, references=references):
+            b.level = lv
+            out.append(b)
     return out
 
 
@@ -467,7 +474,8 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
               max_chars: Callable[[str], int | None] | None = None,
               source_language: str = "English",
               contexts: dict[str, list[str]] | None = None,
-              references: dict | None = None) -> RunStats:
+              references: dict | None = None,
+              parallel: int = 1) -> RunStats:
     """Translate the texts ``selection`` picks (default: open/failed/stale/refused). With several
     ``models`` each one gets what the previous ones refused (fallback chain; GUI/CLI pass one).
     Results are recorded with ``model`` and ``provider_name``.
@@ -480,6 +488,7 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
     sentences that use them and adds their current translations as a context line.
     ``similar(source) -> reuse.Match | None`` adds up to MAX_SIMILAR similar translated texts per
     batch as a second context line ("EN: … => ``target``: …")."""
+    workers = 1 if isinstance(parallel, bool) else max(1, int(parallel))
     src_name = (source_language or "").strip() or "the original language"
     src_log = (source_language or "").strip() or "original language"
     prompt = PROMPT_LIMITS if max_chars is not None else PROMPT
@@ -491,6 +500,8 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
         rules = RuleIndex(units)
     outcomes: dict[str, str] = {}
     too_long_set: set[str] = set()
+    submitted_total = 0
+    rate_limit_warned = False
 
     def finish() -> RunStats:
         stats.refused_texts = [s for s, o in outcomes.items() if o == REFUSED]
@@ -498,6 +509,40 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
         stats.too_long_texts = [s for s, o in outcomes.items() if o == TRANSLATED and s in too_long_set]
         stats.too_long = len(stats.too_long_texts)
         return stats
+
+    def _apply_ok(n: int, plan_len: int, batch_count: int, model: str, done_no: int,
+                  ok: int, ref: int, bad: int, usage: Usage, batch_over: set[str]) -> None:
+        memory.save()
+        too_long_set.update(batch_over)
+        over = len(batch_over)
+        stats.ok, stats.refused, stats.failed = stats.ok + ok, stats.refused + ref, stats.failed + bad
+        stats.too_long = len(too_long_set)
+        stats.batches += 1
+        stats.usage.prompt_tokens += usage.prompt_tokens
+        stats.usage.completion_tokens += usage.completion_tokens
+        stats.usage.reasoning_tokens += usage.reasoning_tokens
+        stats.usage.cache_read_tokens += usage.cache_read_tokens
+        stats.usage.cache_write_tokens += usage.cache_write_tokens
+        m = stats.by_model.setdefault(model, [0, 0])
+        m[0] += usage.prompt_tokens
+        m[1] += usage.completion_tokens
+        log(f"  batch {n}/{plan_len}: {ok} ok, {ref} refused, {bad} failed"
+            + (f", {over} too long" if over else "")
+            + f" (tokens {usage.prompt_tokens}+{usage.completion_tokens}"
+            + (f", of which {usage.reasoning_tokens} reasoning" if usage.reasoning_tokens else "")
+            + (f", cache read {usage.cache_read_tokens}" if usage.cache_read_tokens > 0 else "") + ")")
+        if on_batch:
+            on_batch(stats, done_no, batch_count, model)
+
+    def _skip_batch(n: int, plan_len: int, batch_count: int, model: str, done_no: int,
+                    err: ProviderError) -> None:
+        nonlocal rate_limit_warned
+        log(f"  batch {n}/{plan_len}: {err} – skipped, will be retried next run")
+        if workers > 1 and not rate_limit_warned and _RATE_LIMIT_RE.search(str(err)):
+            rate_limit_warned = True
+            log(RATE_LIMIT_HINT)
+        if on_batch:                          # progress still moves on (stats unchanged)
+            on_batch(stats, done_no, batch_count, model)
 
     for i, model in enumerate(models):
         texts = memory.select(units, selection, model)
@@ -509,63 +554,126 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
                             contexts=contexts, references=references)
         batches = plan
         if max_batches is not None:
-            batches = plan[:max(0, max_batches - stats.batches)]
+            batches = plan[:max(0, max_batches - submitted_total)]
         log(f"[{model}] {len(texts)} texts ({src_log} -> {language}) in {len(plan)} batches"
-            + (f", running {len(batches)} of {len(plan)} batches (limit)" if len(batches) < len(plan) else ""))
-        for n, b in enumerate(batches, 1):
-            if should_stop():
-                log("stopped")
-                memory.save()
-                return finish()
-            if max_tokens and stats.usage.prompt_tokens + stats.usage.completion_tokens >= max_tokens:
-                log(f"token budget of {max_tokens} reached – stopped")
-                stats.budget_reached = True
-                memory.save()
-                return finish()
-            batch_over: set[str] = set()
-            try:
-                answer, usage = provider.chat(model, system, batch_payload(b, rules, memory, similar, target))
-                ok, ref, bad = apply_response(b, answer, memory, model, provider_name,
-                                              selection.include_reviewed, outcomes, too_long=batch_over)
-            except (AuthError, BadRequest):
-                memory.save()
-                raise
-            except ContentBlocked as e:
-                log(f"  batch {n}/{len(plan)}: blocked by the provider's content policy – "
-                    f"splitting it to find the blocked texts")
+            + (f", running {len(batches)} of {len(plan)} batches (limit)" if len(batches) < len(plan) else "")
+            + (f", {workers} parallel" if workers > 1 else ""))
+        if workers == 1:
+            for n, b in enumerate(batches, 1):
+                if should_stop():
+                    log("stopped")
+                    memory.save()
+                    return finish()
+                if max_tokens and stats.usage.prompt_tokens + stats.usage.completion_tokens >= max_tokens:
+                    log(f"token budget of {max_tokens} reached – stopped")
+                    stats.budget_reached = True
+                    memory.save()
+                    return finish()
+                submitted_total += 1
+                batch_over: set[str] = set()
                 try:
-                    ok, ref, bad, usage = _split_blocked(b, e, provider, model, system, rules, memory,
-                                                         provider_name, selection.include_reviewed, outcomes, log,
-                                                         similar, target, should_stop, too_long=batch_over)
-                except BaseException:
+                    answer, usage = provider.chat(model, system, batch_payload(b, rules, memory, similar, target))
+                    ok, ref, bad = apply_response(b, answer, memory, model, provider_name,
+                                                  selection.include_reviewed, outcomes, too_long=batch_over)
+                except (AuthError, BadRequest):
                     memory.save()
                     raise
-            except ProviderError as e:
-                log(f"  batch {n}/{len(plan)}: {e} – skipped, will be retried next run")
-                if on_batch:                          # progress still moves on (stats unchanged)
-                    on_batch(stats, n, len(batches), model)
-                continue
-            memory.save()
-            too_long_set.update(batch_over)
-            over = len(batch_over)
-            stats.ok, stats.refused, stats.failed = stats.ok + ok, stats.refused + ref, stats.failed + bad
-            stats.too_long = len(too_long_set)
-            stats.batches += 1
-            stats.usage.prompt_tokens += usage.prompt_tokens
-            stats.usage.completion_tokens += usage.completion_tokens
-            stats.usage.reasoning_tokens += usage.reasoning_tokens
-            stats.usage.cache_read_tokens += usage.cache_read_tokens
-            stats.usage.cache_write_tokens += usage.cache_write_tokens
-            m = stats.by_model.setdefault(model, [0, 0])
-            m[0] += usage.prompt_tokens
-            m[1] += usage.completion_tokens
-            log(f"  batch {n}/{len(plan)}: {ok} ok, {ref} refused, {bad} failed"
-                + (f", {over} too long" if over else "")
-                + f" (tokens {usage.prompt_tokens}+{usage.completion_tokens}"
-                + (f", of which {usage.reasoning_tokens} reasoning" if usage.reasoning_tokens else "")
-                + (f", cache read {usage.cache_read_tokens}" if usage.cache_read_tokens > 0 else "") + ")")
-            if on_batch:
-                on_batch(stats, n, len(batches), model)
-        if max_batches is not None and stats.batches >= max_batches:
+                except ContentBlocked as e:
+                    log(f"  batch {n}/{len(plan)}: blocked by the provider's content policy – "
+                        f"splitting it to find the blocked texts")
+                    try:
+                        ok, ref, bad, usage = _split_blocked(b, e, provider, model, system, rules, memory,
+                                                             provider_name, selection.include_reviewed, outcomes, log,
+                                                             similar, target, should_stop, too_long=batch_over)
+                    except BaseException:
+                        memory.save()
+                        raise
+                except ProviderError as e:
+                    _skip_batch(n, len(plan), len(batches), model, n, e)
+                    continue
+                _apply_ok(n, len(plan), len(batches), model, n, ok, ref, bad, usage, batch_over)
+        else:
+            done_count = 0
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for _, group in groupby(enumerate(batches, 1), key=lambda nb: nb[1].level):
+                    level_batches = list(group)
+                    idx = 0
+                    in_flight: dict[Future, tuple[int, Batch]] = {}
+                    stop_reason: str | None = None
+                    fatal_error: BaseException | None = None
+
+                    def refill() -> None:
+                        nonlocal idx, submitted_total, stop_reason
+                        while (idx < len(level_batches) and stop_reason is None
+                               and fatal_error is None and len(in_flight) < workers):
+                            if should_stop():
+                                stop_reason = "stop"
+                                break
+                            if max_tokens and stats.usage.prompt_tokens + stats.usage.completion_tokens >= max_tokens:
+                                stop_reason = "budget"
+                                break
+                            n_sub, b_sub = level_batches[idx]
+                            idx += 1
+                            submitted_total += 1
+                            payload = batch_payload(b_sub, rules, memory, similar, target)
+                            fut = pool.submit(provider.chat, model, system, payload)
+                            in_flight[fut] = (n_sub, b_sub)
+
+                    refill()
+                    while in_flight:
+                        done_futs, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+                        for fut in sorted(done_futs, key=lambda f: in_flight[f][0]):
+                            n, b = in_flight.pop(fut)
+                            batch_over = set()
+                            try:
+                                answer, usage = fut.result()
+                                ok, ref, bad = apply_response(b, answer, memory, model, provider_name,
+                                                              selection.include_reviewed, outcomes,
+                                                              too_long=batch_over)
+                            except (AuthError, BadRequest) as e:
+                                if fatal_error is None:
+                                    fatal_error = e
+                                continue
+                            except ContentBlocked as e:
+                                if fatal_error is not None:
+                                    continue
+                                log(f"  batch {n}/{len(plan)}: blocked by the provider's content policy – "
+                                    f"splitting it to find the blocked texts")
+                                try:
+                                    ok, ref, bad, usage = _split_blocked(
+                                        b, e, provider, model, system, rules, memory,
+                                        provider_name, selection.include_reviewed, outcomes, log,
+                                        similar, target, should_stop, too_long=batch_over,
+                                    )
+                                except BaseException as split_err:
+                                    if fatal_error is None:
+                                        fatal_error = split_err
+                                    continue
+                            except ProviderError as e:
+                                done_count += 1
+                                _skip_batch(n, len(plan), len(batches), model, done_count, e)
+                                refill()
+                                continue
+                            except BaseException as e:
+                                if fatal_error is None:
+                                    fatal_error = e
+                                continue
+                            done_count += 1
+                            _apply_ok(n, len(plan), len(batches), model, done_count, ok, ref, bad, usage, batch_over)
+                            refill()
+
+                    if fatal_error is not None:
+                        memory.save()
+                        raise fatal_error
+                    if stop_reason == "stop":
+                        log("stopped")
+                        memory.save()
+                        return finish()
+                    if stop_reason == "budget":
+                        log(f"token budget of {max_tokens} reached – stopped")
+                        stats.budget_reached = True
+                        memory.save()
+                        return finish()
+        if max_batches is not None and submitted_total >= max_batches:
             break
     return finish()
