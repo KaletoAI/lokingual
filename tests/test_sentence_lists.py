@@ -120,7 +120,7 @@ def test_list_items_are_injected_one_by_one(tmp_path):
     assert [(e.tag, e.text) for e in root] == [("Opinion_Test.opinionTexts.1",
                                                 "Es ist einfach da, was soll man mehr sagen?")]
     assert root.find("Opinion_Test.opinionTexts") is None                # never the whole-list form
-    tips = ET.parse(os.path.join(di, "TipSetDef", "Opinions_TipSetDef.xml")).getroot()
+    tips = ET.parse(long_path(os.path.join(di, "TipSetDef", "Opinions_TipSetDef.xml"))).getroot()
     assert [(e.tag, e.text) for e in tips] == [("Tips_Child.tips.2", "Kind-Tipp.")]
     assert not os.path.isdir(os.path.join(di, "ThingDef"))            # nothing translated there
 
@@ -140,7 +140,7 @@ def test_export_formats_include_lists(tmp_path):
     (folder,) = p.export(*args, "author_folder", str(tmp_path / "a"))
     typ = "NudityMattersMore_opinions.OpinionDef_Situational"
     f = os.path.join(folder, "Languages", "German (Deutsch)", "DefInjected", typ, f"Opinions_{typ}.xml")
-    assert ET.parse(f).getroot().find("Opinion_Test.opinionTexts.1").text.startswith("Es ist einfach da")
+    assert ET.parse(long_path(f)).getroot().find("Opinion_Test.opinionTexts.1").text.startswith("Es ist einfach da")
     (z,) = p.export(*args, "standalone_mod", str(tmp_path / "s"), zip=True)
     with zipfile.ZipFile(z) as zf:
         assert any(n.endswith("Opinions_TipSetDef.xml") and "Kind-Tipp." in zf.read(n).decode() for n in zf.namelist())
