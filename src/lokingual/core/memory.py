@@ -751,6 +751,26 @@ class TranslationMemory:
             self._dirty.add(h)
             self.rev += 1
 
+    def migrate_entry(self, source: str, dst: str, status: str, model: str, provider: str,
+                      migrated_from: str) -> bool:
+        """Carry an existing translation over to a new source text (a plugin changed how it splits
+        texts). Only writes when ``source`` has no entry yet (or an open one without text); the
+        legacy entry is never touched. Returns True when written."""
+        if status not in DONE or not dst:
+            return False
+        with self._lock:
+            h = text_hash(source)
+            old = self.entries.get(h)
+            if old is not None and (old.get("status", OPEN) != OPEN or old.get("dst")):
+                return False
+            e = {"src": source, "dst": dst, "status": status, "model": model or "",
+                 "provider": provider or "", "migrated_from": migrated_from, "ts": time.time()}
+            self.entries[h] = e
+            _count(e)
+            self._dirty.add(h)
+            self.rev += 1
+            return True
+
     def review(self, source: str, dst: str) -> None:
         """Human-approved translation; never overwritten automatically."""
         with self._lock:
@@ -809,17 +829,17 @@ class TranslationMemory:
 
     # ----------------------------------------------------------- sync/scan
     def sync(self, units: Iterable[TextUnit]) -> int:
-        """Record current source hashes. A unit whose source changed gets a
-        ``stale`` entry carrying the old translation as suggestion. Returns
-        the number of stale strings found."""
+        """Record current source hashes. A unit whose source changed while its old source had a
+        translation gets a ``stale`` entry carrying that translation as suggestion (an old source
+        without one leaves the new text simply open). Returns the number of stale strings found."""
         with self._lock:
             stale = 0
             for u in units:
                 if not u.translatable:
                     continue
                 h, prev = u.hash, self.units.get(u.uid)
-                if prev and prev != h and h not in self.entries:
-                    old = self.entries.get(prev, {})
+                old = self.entries.get(prev, {}) if prev and prev != h else {}
+                if old.get("dst") and h not in self.entries:
                     entry = {"src": u.source, "status": STALE, "suggestion": old.get("dst", ""),
                              "ts": time.time()}
                     _count(entry)

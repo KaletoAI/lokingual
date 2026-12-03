@@ -263,6 +263,12 @@ class Workspace:
             "install": self.install.path, "version": self.install.version,
             "mods": [vars(m) for m in kept_mods.values()],
             "units": {k: [x.to_dict() for x in v] for k, v in units.items()}})
+        from .migration import migrate_legacy
+        from .translator import check_line_reason
+        self.migrated = migrate_legacy((u for v in units.values() for u in v), self.memory, self.plugin,
+                                       check_line_reason)
+        if self.migrated.summary():
+            log(self.migrated.summary())
         stale = self.memory.sync(u for v in units.values() for u in v)
         self.revalidated = self.memory.revalidate(_line_ok, _refusal_ok)
         self.memory.save()
