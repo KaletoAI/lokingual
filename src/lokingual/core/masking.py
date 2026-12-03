@@ -42,7 +42,12 @@ PRONOUN_SYMBOLS = frozenset({"pronoun", "subjective", "objective", "possessive",
 NAME_SYMBOLS = frozenset({"nameDef", "nameShort", "nameFull", "nameShortPossessive", "nameDefPossessive",
                           "nameFullPossessive", "nameIndef", "label", "labelShort", "definite", "indefinite"})
 _GENDER_SWITCH = re.compile(r"[{\[]([A-Z][A-Z0-9]*)_gender\s*\?")
+_GENDER_SWITCH_TOKEN = re.compile(
+    r"\{([A-Z][A-Z0-9]*)_gender\s*\?[^{}]*\}|\[([A-Z][A-Z0-9]*)_gender\s*\?[^\[\]]*\]"
+    r"|[{\[]([A-Z][A-Z0-9]*)_gender\s*\?"
+)
 _PAWN_SYMBOL = re.compile(r"^([\[{])([A-Z][A-Z0-9]*)_(\w+)[\]}]$")
+PLACEHOLDER_REASON_MAX = 5
 # symbols RimWorld defines for every pawn (GrammarUtility.RulesForPawn / NamedArgument)
 PAWN_SYMBOLS = frozenset("""
     nameFull nameFullDef nameShort nameShortDef nameDef nameIndef name label labelShort labelDef labelIndef
@@ -116,6 +121,79 @@ def placeholders_ok(source: str, translation: str) -> bool:
         if sym[2] not in PAWN_SYMBOLS and sym[2] not in used:
             return False
     return True
+
+
+def _ordered_placeholders(text: str) -> list[str]:
+    return list(dict.fromkeys(p for p in PLACEHOLDER.findall(text) if "?" not in p))
+
+
+def _switch_tokens_for(text: str, wanted_pawns: set[str]) -> list[str]:
+    out: list[str] = []
+    for m in _GENDER_SWITCH_TOKEN.finditer(text):
+        pawn = m.group(1) or m.group(2) or m.group(3)
+        tok = m.group(0)
+        if pawn in wanted_pawns and tok not in out:
+            out.append(tok)
+    return out
+
+
+def placeholder_problem(source: str, translation: str) -> str:
+    """Short user-facing reason when placeholders in ``translation`` do not match ``source``,
+    or ``""`` when acceptable (same rules as :func:`placeholders_ok`)."""
+    src_list = _ordered_placeholders(source)
+    dst_list = _ordered_placeholders(translation)
+    src, dst = set(src_list), set(dst_list)
+    src_syms = [s for s in map(_pawn_symbol, src) if s]
+    src_switches = [(m.group(0)[0], m.group(1)) for m in _GENDER_SWITCH.finditer(source)]
+    src_sym_pawns = {s[1] for s in src_syms}
+    src_pawns = src_sym_pawns | {p for _, p in src_switches}
+    switched = {m.group(1) for m in _GENDER_SWITCH.finditer(translation)}
+    dst_syms = [s for s in map(_pawn_symbol, dst) if s]
+
+    bad_missing: list[str] = []
+    if src - dst:
+        names_of = {(b, pawn) for b, pawn, sym in dst_syms if sym in NAME_SYMBOLS}
+        refs_of = {(b, pawn) for b, pawn, _ in dst_syms}
+        for ph in src_list:
+            if ph in dst:
+                continue
+            sym = _pawn_symbol(ph)
+            if sym is None:
+                bad_missing.append(ph)
+            elif sym[2] in NAME_SYMBOLS:
+                if (sym[0], sym[1]) not in names_of:
+                    bad_missing.append(ph)
+            elif sym[2] in PRONOUN_SYMBOLS:
+                if (sym[0], sym[1]) not in refs_of and sym[1] not in switched:
+                    bad_missing.append(ph)
+            else:
+                bad_missing.append(ph)
+    only_switched = {p for _, p in src_switches} - src_sym_pawns
+    dropped_switches = only_switched - (switched | {s[1] for s in dst_syms})
+    if dropped_switches:
+        for tok in _switch_tokens_for(source, dropped_switches):
+            if tok not in bad_missing:
+                bad_missing.append(tok)
+    if bad_missing:
+        return "placeholder missing: " + ", ".join(bad_missing[:PLACEHOLDER_REASON_MAX])
+
+    pawns = {(p[0], p[1]) for p in src_syms} | set(src_switches)
+    used = {p[2] for p in src_syms}
+    bad_extra: list[str] = []
+    for extra in dst_list:
+        if extra in src:
+            continue
+        sym = _pawn_symbol(extra)
+        if sym is None or (sym[0], sym[1]) not in pawns or (sym[2] not in PAWN_SYMBOLS and sym[2] not in used):
+            bad_extra.append(extra)
+    extra_switches = switched - src_pawns
+    if extra_switches:
+        for tok in _switch_tokens_for(translation, extra_switches):
+            if tok not in bad_extra:
+                bad_extra.append(tok)
+    if bad_extra:
+        return "unexpected placeholder: " + ", ".join(bad_extra[:PLACEHOLDER_REASON_MAX])
+    return ""
 
 
 # A real line break is sent as <br> – NOT as \n, because RimWorld texts also contain a literal

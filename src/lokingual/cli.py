@@ -328,6 +328,8 @@ def cmd_translate(cfg, a):
     over = f", {st.too_long} too long (over their length limit)" if st.too_long else ""
     print(f"Done: {st.ok} translated, {st.refused} refused, {st.failed} failed in {st.batches} batches; "
           f"tokens {st.usage.prompt_tokens}+{st.usage.completion_tokens}{cached}{over}.")
+    for line in st.failure_lines():
+        print(line)
     if st.refused_texts:
         others = [n for n in cfg.provider_names() if n != name]
         hint = f" (e.g. {', '.join(others[:3])})" if others else ""

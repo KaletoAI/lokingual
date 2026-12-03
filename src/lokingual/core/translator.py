@@ -46,6 +46,11 @@ CONTEXT_MAX_SOURCE = 40        # max source length (chars) that receives per-tex
 CONTEXT_LINE_MAX = 160         # max chars per context line
 MAX_TEXT_CONTEXTS = 2          # max distinct context / reference lines per source text
 REFERENCE_LINE_MAX = 200       # max chars per reference line
+MAX_FAIL_LOG = 5               # max failure lines appended after the run summary
+FAIL_SOURCE_PREVIEW = 60       # max chars of source preview in a failure log line
+REASON_NO_LINE = "no translation line in the answer"
+REASON_BATCH_REFUSED = "the whole answer was a refusal"
+REASON_BLOCKED = "blocked by the provider's content policy"
 _STRICT_LINE = re.compile(r"^\s*([0-9a-fA-F]+)\s*\t(.*)$")
 _LINE = re.compile(r"^\s*([0-9a-fA-F]+)\s*(?:\t|\s\|\s|:\s|\s{2,})(.*)$")
 _RATE_LIMIT_RE = re.compile(r"(?i)\b429\b|rate[\s_-]?limit|too many requests")
@@ -104,7 +109,7 @@ def _split_blocked(batch: "Batch", error: Exception, provider, model: str, syste
         if len(items) == 1:
             src = items[0][1]
             memory.set(src, f"{BLOCKED_PREFIX} {error}", REFUSED, model, provider_name,
-                       overwrite_reviewed=include_reviewed)
+                       overwrite_reviewed=include_reviewed, reason=REASON_BLOCKED)
             outcomes[src] = REFUSED
             ref += 1
             continue
@@ -182,6 +187,11 @@ class Batch:
         return [s for _, s, _, _ in self.items]
 
 
+def _source_preview(source: str, max_chars: int = FAIL_SOURCE_PREVIEW) -> str:
+    s = " ".join(source.split())
+    return s if len(s) <= max_chars else s[:max_chars - 1] + "…"
+
+
 @dataclass
 class RunStats:
     ok: int = 0
@@ -196,14 +206,25 @@ class RunStats:
     provider: str = ""
     too_long: int = 0
     too_long_texts: list = field(default_factory=list)  # unique source texts exceeding their length limit
+    failures: list[tuple[str, str]] = field(default_factory=list)  # (source, reason) for failed/refused texts
+
+    def failure_lines(self, limit: int = MAX_FAIL_LOG) -> list[str]:
+        return [f"  failed: {reason} – {_source_preview(src)}" for src, reason in self.failures[:limit]]
+
+
+def check_line_reason(source: str, translation: str) -> tuple[str | None, str]:
+    """``(None, "")`` if ``translation`` is acceptable for ``source``, else
+    ``("refused" | "failed", reason)``."""
+    problem, reason = refusal.line_problem_reason(source, translation)
+    if problem is None and not masking.placeholders_ok(source, translation):
+        # placeholders_ok decides (as before); placeholder_problem only words the reason
+        return FAILED, masking.placeholder_problem(source, translation) or "placeholders do not match the source"
+    return problem, reason
 
 
 def check_line(source: str, translation: str) -> str | None:
     """None if ``translation`` is acceptable for ``source``, else "refused" or "failed"."""
-    problem = refusal.line_problem(source, translation)
-    if problem is None and not masking.placeholders_ok(source, translation):
-        problem = FAILED
-    return problem
+    return check_line_reason(source, translation)[0]
 
 
 def _valid_limit(value: int | None) -> int | None:
@@ -431,13 +452,13 @@ def apply_response(batch: Batch, response: str, memory: TranslationMemory, model
                     parsed[k] = m.group(2).strip()
     if refusal.batch_refused(response, len(parsed), len(expected)):
         for src, _ in expected.values():
-            memory.set(src, response[:300], REFUSED, model, **kw)
+            memory.set(src, response[:300], REFUSED, model, reason=REASON_BATCH_REFUSED, **kw)
             outcomes[src] = REFUSED
         return 0, len(expected), 0
     ok = ref = bad = 0
     for i, (src, inv) in expected.items():
         if i not in parsed:
-            memory.set(src, None, FAILED, model, **kw)
+            memory.set(src, None, FAILED, model, reason=REASON_NO_LINE, **kw)
             outcomes[src] = FAILED
             bad += 1
             continue
@@ -446,13 +467,13 @@ def apply_response(batch: Batch, response: str, memory: TranslationMemory, model
         if lim is not None:
             raw = _strip_echoed_max(raw, lim)
         dst = masking.from_line(masking.unmask(raw, inv), src)
-        problem = check_line(src, dst)
+        problem, reason = check_line_reason(src, dst)
         if problem == "refused":
-            memory.set(src, dst, REFUSED, model, **kw)
+            memory.set(src, dst, REFUSED, model, reason=reason, **kw)
             outcomes[src] = REFUSED
             ref += 1
         elif problem:
-            memory.set(src, dst, FAILED, model, **kw)
+            memory.set(src, dst, FAILED, model, reason=reason, **kw)
             outcomes[src] = FAILED
             bad += 1
         else:
@@ -508,6 +529,12 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
         stats.failed_texts = [s for s, o in outcomes.items() if o == FAILED]
         stats.too_long_texts = [s for s, o in outcomes.items() if o == TRANSLATED and s in too_long_set]
         stats.too_long = len(stats.too_long_texts)
+        failures: list[tuple[str, str]] = []
+        for s, o in outcomes.items():
+            if o in (FAILED, REFUSED):
+                e = memory.get(s)
+                failures.append((s, (e.get("fail_reason") if e else None) or o))
+        stats.failures = failures
         return stats
 
     def _apply_ok(n: int, plan_len: int, batch_count: int, model: str, done_no: int,

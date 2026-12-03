@@ -266,6 +266,9 @@ class ReviewModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.ForegroundRole and c == COL_DST_CHARS:
             return _error_brush() if self.too_long(r) else None
         if role == Qt.ItemDataRole.ToolTipRole:
+            if c == COL_STATUS:
+                reason = r.get("fail_reason") or ""
+                return f"Reason: {reason}" if reason and r.get("status") in ATTENTION_STATUSES else None
             if c in (COL_SOURCE, COL_TRANSLATION):
                 return r["source"] if c == COL_SOURCE else r.get("translation", "")
             if c == COL_DST_CHARS:
@@ -930,6 +933,7 @@ class ReviewWindow(QWidget):
         self.refused_label = self._info_label(box)
         self.model_info_label = self._info_label(box)
         self.attempt_label = self._info_label(box)
+        self.reason_label = self._info_label(box)
         self.previous_label = _ClampedLabel(box, max_lines=3)
         self.suggestion_label = _ClampedLabel(box, max_lines=3)
         self.last_output_edit = CompactEdit(3, box)
@@ -946,6 +950,7 @@ class ReviewWindow(QWidget):
         self._editor_form = form
         form.addRow("Translated by:", self.model_info_label)
         form.addRow("Last attempt:", self.attempt_label)
+        form.addRow("Reason:", self.reason_label)
         form.addRow("Previous:", self.previous_label)
         form.addRow("Refused by:", self.refused_label)
         form.addRow("Suggestion:", self.suggestion_label)
@@ -1562,6 +1567,9 @@ class ReviewWindow(QWidget):
         self.model_info_label.setText(model_info(r) if r else "–")
         self.attempt_label.setText(attempt_info(r) if r else "–")
         self._editor_form.setRowVisible(self.attempt_label, self.attempt_label.text() != "–")
+        reason = (r.get("fail_reason") or "") if r.get("status") in ATTENTION_STATUSES else ""
+        self.reason_label.setText(reason or "–")
+        self._editor_form.setRowVisible(self.reason_label, bool(reason))
         prev = r.get("previous") or {}
         if prev.get("dst"):
             prev_text = f"{prev['dst']}  ({model_label(prev.get('model') or '')}, {prev.get('status', '')})"

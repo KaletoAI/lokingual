@@ -919,6 +919,8 @@ class TranslateDialog(QDialog):
         summary = self._summary(result)
         self.summary.setText(summary)
         self.log_view.appendPlainText(summary)
+        for line in getattr(result.stats, "failure_lines", lambda: ())():
+            self.log_view.appendPlainText(line)
         refused = list(getattr(result.stats, "refused_texts", []) or [])
         if refused:
             self._offer_retry(refused, result.provider)

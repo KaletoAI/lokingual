@@ -76,27 +76,44 @@ META_TALK = re.compile(r"\b(?:translat\w*|übersetz\w*|content|Inhalt\w*|polic(?
                        r"guidelines?|AI|KI|assistant|Assistent\w*|request|Anfrage)\b", re.IGNORECASE)
 
 
+REFUSAL_MATCH_MAX = 40
+
+
 def _plain(text: str) -> str:
     return text.translate(_APOSTROPHES)
+
+
+def _strong_match(text: str, source: str) -> re.Match[str] | None:
+    if STRONG.search(source):
+        return None
+    m = _HARD.search(text)
+    if m:
+        return m
+    if not SOURCE_REFUSES_HELP.search(source):
+        return HELP.search(text)
+    return None
 
 
 def _strong_hit(text: str, source: str) -> bool:
     """Strong refusal wording in ``text`` that the source does not explain. "nicht helfen" /
     "I can't help" is explained by a source that itself says no to helping ("Can't help you with
     that, [counterpart].")."""
-    if _HARD.search(text) and not STRONG.search(source):
-        return True
-    return bool(HELP.search(text)) and not STRONG.search(source) \
-        and not SOURCE_REFUSES_HELP.search(source)
+    return _strong_match(text, source) is not None
+
+
+def _soft_match(text: str, source: str) -> re.Match[str] | None:
+    m = APOLOGY.search(text)
+    if m and not (SOURCE_APOLOGY.search(source) or APOLOGY.search(source)):
+        return m
+    m = NEGATION.search(text)
+    if m and not (SOURCE_NEGATION.search(source) or NEGATION.search(source)):
+        return m
+    return None
 
 
 def _soft_hits(text: str, source: str) -> bool:
     """Soft refusal wording in ``text`` that the source does not explain."""
-    if APOLOGY.search(text) and not (SOURCE_APOLOGY.search(source) or APOLOGY.search(source)):
-        return True
-    if NEGATION.search(text) and not (SOURCE_NEGATION.search(source) or NEGATION.search(source)):
-        return True
-    return False
+    return _soft_match(text, source) is not None
 
 
 def looks_like_refusal(text: str, source: str = "") -> bool:
@@ -120,21 +137,33 @@ def plausible_translation(source: str, translation: str) -> bool:
     return all(m.lower() in src_meta for m in META_TALK.findall(translation))
 
 
+def line_problem_reason(source: str, translation: str) -> tuple[str | None, str]:
+    """Classify a single translated line: ``(None, "")`` if it looks fine,
+    otherwise ``("refused" | "failed", reason)``."""
+    t = translation.strip()
+    if not t:
+        return "failed", "empty translation"
+    t, source = _plain(t), _plain(source)
+    m = _strong_match(t, source)
+    if m is None:
+        sm = _soft_match(t, source)
+        if sm is not None and not plausible_translation(source, t):
+            m = sm
+    if m is not None:
+        words = " ".join(m.group(0).split())
+        if len(words) > REFUSAL_MATCH_MAX:
+            words = words[:REFUSAL_MATCH_MAX - 1] + "…"
+        return "refused", f'refusal wording: "{words}"'
+    # wildly different length usually means an explanation instead of a translation
+    if len(source) >= 20 and not (0.25 <= len(t) / len(source) <= 4.0):
+        return "failed", f"length implausible (source {len(source)} chars, translation {len(t)})"
+    return None, ""
+
+
 def line_problem(source: str, translation: str) -> str | None:
     """Classify a single translated line. Returns None if it looks fine,
     otherwise ``"refused"`` or ``"failed"``."""
-    t = translation.strip()
-    if not t:
-        return "failed"
-    t, source = _plain(t), _plain(source)
-    if _strong_hit(t, source):
-        return "refused"
-    if _soft_hits(t, source) and not plausible_translation(source, t):
-        return "refused"
-    # wildly different length usually means an explanation instead of a translation
-    if len(source) >= 20 and not (0.25 <= len(t) / len(source) <= 4.0):
-        return "failed"
-    return None
+    return line_problem_reason(source, translation)[0]
 
 
 def batch_refused(response: str, parsed_count: int, expected: int) -> bool:

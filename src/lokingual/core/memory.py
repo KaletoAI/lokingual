@@ -691,7 +691,7 @@ class TranslationMemory:
         return e["status"] if e else OPEN
 
     def set(self, source: str, dst: str | None, status: str, model: str = "", provider: str = "",
-            overwrite_reviewed: bool = False) -> None:
+            overwrite_reviewed: bool = False, reason: str | None = None) -> None:
         """Record a (machine) result. A reviewed entry is only replaced with ``overwrite_reviewed``.
         An entry that already has a good translation (translated/reviewed) keeps it when the new
         result is refused/failed: the refusal is recorded, status and text stay. A replaced
@@ -710,6 +710,13 @@ class TranslationMemory:
                 e.setdefault("refused_by", [])
                 if model not in e["refused_by"]:
                     e["refused_by"].append(model)
+            if status in (FAILED, REFUSED):
+                if reason:
+                    e["fail_reason"] = reason
+                else:
+                    e.pop("fail_reason", None)
+            elif status in DONE:
+                e.pop("fail_reason", None)
             if status not in DONE:
                 # "model"/"provider" name the maker of the current translation; an attempt without a
                 # result is recorded separately
@@ -753,7 +760,7 @@ class TranslationMemory:
                 e["previous"] = {"dst": e["dst"], "status": e["status"], "model": e.get("model", ""),
                                  "provider": e.get("provider", "")}
             e.update(dst=dst, status=REVIEWED, model=HUMAN, provider="", ts=time.time())
-            for k in ("backfilled", "revalidated", "reused_from"):
+            for k in ("backfilled", "revalidated", "reused_from", "fail_reason"):
                 e.pop(k, None)
             _count(e)
             self._dirty.add(h)
@@ -771,7 +778,7 @@ class TranslationMemory:
             dst = e.pop("dst", None)
             if dst:
                 e["suggestion"] = dst
-            for k in ("refused_by", "model", "provider", "backfilled", "revalidated", "reused_from"):
+            for k in ("refused_by", "fail_reason", "model", "provider", "backfilled", "revalidated", "reused_from"):
                 e.pop(k, None)
             e.update(status=OPEN, ts=time.time())
             _count(e)
@@ -942,6 +949,7 @@ class TranslationMemory:
                          ts=time.time())
                 e.pop("backfilled", None)
                 e.pop("reused_from", None)
+                e.pop("fail_reason", None)
                 _count(e)
                 self._dirty.add(h)
                 n += 1
@@ -959,7 +967,7 @@ class TranslationMemory:
                 return False
             e = self.entries.setdefault(h, {"src": source})
             e.update(dst=dst, status=TRANSLATED, model=REUSE, provider="", reused_from=reused_from, ts=time.time())
-            for k in ("backfilled", "revalidated"):
+            for k in ("backfilled", "revalidated", "fail_reason"):
                 e.pop(k, None)
             _count(e)
             self._dirty.add(h)
