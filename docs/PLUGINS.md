@@ -4,7 +4,13 @@ A plugin teaches Lokingual one game or engine: where it is installed, how to rea
 how to write the translation back. Everything else – the translation memory, the LLM calls,
 refusal handling, the review window, the GUI and the CLI – comes from the core.
 
-The RimWorld plugin (`src/lokingual/plugins/rimworld/`) is the complete reference implementation.
+Two complete plugins serve as reference:
+
+- **RimWorld** (`src/lokingual/plugins/rimworld/`): one game with many mods, XML files, a separate
+  translation mod.
+- **RPG Maker MV/MZ** (`src/lokingual/plugins/rpgmaker/`): one engine, many games (each added by
+  the user), JSON data files, control codes, a selectable source language, word wrap. Start here
+  for another engine.
 
 ## What a plugin does
 
@@ -112,16 +118,32 @@ example "the translation mod is not enabled in the game").
 
 ## Settings
 
-`settings` is the plugin's own section of the config file (`games.<plugin id>`). The GUI sets
+`settings` is the plugin's own section of the config file (`games.<game id>`). The GUI sets
 `game_path` when the user picks a game folder by hand – always honour it in `detect`.
+
+## Optional hooks
+
+The core looks for these with `getattr`, so a plugin only implements what it needs
+(see `src/lokingual/core/games.py`):
+
+| Hook | Purpose |
+|---|---|
+| `multi_instance = True` | An engine plugin: the user adds each game separately (`lokingual game add rpgmaker PATH`, or "New …" in the GUI). Each game gets the id `<plugin id>:<slug>`, its own settings section and its **own translation memory**. |
+| `probe(path) -> GameInstall \| None` | Is there a game in exactly this folder? No side effects. |
+| `find_installs(folder, max_depth=3) -> list[GameInstall]` | Search a folder for games. |
+| `source_languages(install) -> list[str]` | Languages the game ships with; the user picks one to translate from (default: the original). |
+| `source_language(install, settings) -> str` | English name of the chosen source language (e.g. `"Russian"`), used in the prompt. |
+| `word_wrap_info(install) -> str` | Name of the game's word-wrap plugin (`""` if none); enables the per-game word-wrap setting `auto` / `wordwrap` / `off`. |
 
 ## Placeholders
 
 The core protects placeholders when it talks to the model and rejects translations that lose one
-(the string is marked `failed` and retried). It currently knows `[...]`, `{...}`, `\n` and the
-`<color>`, `<b>`, `<i>`, `<size>` tags (`src/lokingual/core/masking.py`). If your engine uses
-other syntax (for example `\V[1]`, `%s`, `%1`), mention it in your pull request: the patterns live
-in the core, not in the plugin, yet.
+(the string is marked `failed` and retried). It knows `[...]`, `{...}`, `\n` and the
+`<color>`, `<b>`, `<i>`, `<size>` tags (`src/lokingual/core/masking.py`).
+
+If your engine uses other syntax (for example `\V[1]`, `%s`, `%1`), convert it to `{...}` in
+`extract` and back in `build`, losslessly (`decode(encode(s)) == s`). The RPG Maker plugin does
+this for its control codes in `rpgmaker/codes.py`.
 
 ## Rules
 
@@ -138,7 +160,7 @@ in the core, not in the plugin, yet.
 
 Put tests in `tests/test_<plugin id>.py`. Build a small fake installation in `tmp_path` and
 check that `detect`, `list_mods`, `extract` and `build` work on it; `tests/test_rimworld.py`
-shows how. Run them with `uv run pytest`.
+and the RPG Maker tests show how. Run them with `uv run pytest`.
 
 ## Export (optional)
 
