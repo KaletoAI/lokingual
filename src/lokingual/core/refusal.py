@@ -61,9 +61,12 @@ SOURCE_NEGATION = re.compile(
     r"|nicht|nie|niemals|kein\w*|nein)\b"                                         # de
     r"|ない|ません|できな|だめ|ダメ|不|没|别|無理",                                    # ja, zh
     re.IGNORECASE)
-SOURCE_HELP = re.compile(r"\b(?:help\w*|assist\w*|support\w*)\b", re.IGNORECASE)
+SOURCE_HELP = re.compile(r"\b(?:help\w*|assist\w*|support\w*|помо\w*|помощ\w*|hilf\w*|helf\w*|unterstütz\w*)\b",
+                         re.IGNORECASE)
+# a source that itself says no to helping ("не смогу помочь", "kann nicht helfen", "can't help")
 SOURCE_REFUSES_HELP = re.compile(
-    r"(?:n't|\b(?:not|cannot|can ?not|unable|no|never|refuse\w*|decline\w*))\b[^.!?\n]{0,25}\b(?:help\w*|assist\w*|support\w*)\b",
+    r"(?:n't|\b(?:not|cannot|can ?not|unable|no|never|refuse\w*|decline\w*|не|нельзя|никак|nicht|kein\w*|nie))\b"
+    r"[^.!?\n]{0,25}\b(?:help\w*|assist\w*|support\w*|помо\w*|помощ\w*|hilf\w*|helf\w*|unterstütz\w*)\b",
     re.I,
 )
 # typographic apostrophes (models often write "I’m sorry, I can’t") are matched as ASCII ones
