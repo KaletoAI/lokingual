@@ -1094,6 +1094,333 @@ assert.strictEqual($dataQuests[2].name, "Morgenroutine");
     assert proc.returncode == 0, proc.stderr
 
 
+def test_overlay_language_option_node_runtime(tmp_path):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not found in PATH")
+
+    exe_dir, root = make_mv_srd_game(tmp_path)
+    p = RpgMakerPlugin()
+    inst = p.detect({"game_path": str(exe_dir)})[0]
+    mods = {m.mod_id: m for m in p.list_mods(inst, {})}
+    units = {mid: p.extract(inst, m) for mid, m in mods.items()}
+
+    mem = TranslationMemory(str(tmp_path / "lang_opt_mem.json"), "de")
+    mem.set("Хлеб", "Brot", TRANSLATED)
+    mem.set("Привет,\nмир! {+}Громко{-} и 'цитата' Да слитно q", "Hallo,\nWelt! {+}Laut{-}!", TRANSLATED)
+    mem.set("Утренние заботы", "Morgenroutine", TRANSLATED)
+
+    p.build(inst, units, mods, mem, "de", {})
+    overlay_path = root / "js" / "plugins" / "Lokingual_de.js"
+    assert overlay_path.is_file()
+
+    subprocess.run([node, "--check", str(overlay_path)], check=True, capture_output=True, text=True)
+
+    harness_srd = tmp_path / "run_lang_option_srd.js"
+    harness_srd.write_text(
+        r"""
+const fs = require("fs");
+const path = require("path");
+const assert = require("assert");
+
+const root = process.argv[2];
+const overlayPath = process.argv[3];
+
+globalThis.window = globalThis;
+globalThis.setTimeout = function(_fn, _ms) { return 1; };
+
+globalThis.SRD = {
+    TranslationEngine: {
+        sourceName: "Русский",
+        languages: ["English", "Deutsch"]
+    }
+};
+
+globalThis.ConfigManager = {
+    language: false,
+    alwaysDash: false,
+    makeData: function() {
+        return { language: this.language, alwaysDash: this.alwaysDash };
+    },
+    applyData: function(config) {
+        if (config && config.language !== undefined) this.language = !!config.language;
+        if (config && config.alwaysDash !== undefined) this.alwaysDash = !!config.alwaysDash;
+    }
+};
+
+let questSwitchCalls = 0;
+globalThis.$dataQuests = JSON.parse(fs.readFileSync(path.join(root, "data", "Quests_ru.json"), "utf8"));
+globalThis.DataManager = {
+    loadDatabase: function() {},
+    refreshActiveQuests: function() {},
+    switchQuestLanguage: function() {
+        questSwitchCalls += 1;
+        const fname = ConfigManager.language === 1 ? "Quests_en.json" : "Quests_ru.json";
+        globalThis.$dataQuests = JSON.parse(fs.readFileSync(path.join(root, "data", fname), "utf8"));
+    }
+};
+
+globalThis.XMLHttpRequest = function() {
+    this.status = 0;
+    this.responseText = "";
+    this.onload = null;
+    this.onerror = null;
+};
+XMLHttpRequest.prototype.open = function(_method, url) { this._url = url; };
+XMLHttpRequest.prototype.overrideMimeType = function(_mime) {};
+XMLHttpRequest.prototype.send = function() {
+    this.responseText = fs.readFileSync(path.join(root, this._url), "utf8");
+    this.status = 200;
+    if (this.onload) this.onload();
+};
+
+// YEP_OptionsCore-style Window_Options stub (boolean on/off for options)
+let origDrawCalls = 0;
+let origOkCalls = 0;
+let origRightCalls = 0;
+let origLeftCalls = 0;
+
+globalThis.Window_Options = function() {
+    this._index = 0;
+    this._statusWidth = 300;
+    this._paintOpacity = true;
+    this.drawn = [];
+    this.nameDraws = [];
+    this._commands = [
+        { name: "Язык", symbol: "language", enabled: true },
+        { name: "Всегда бежать", symbol: "alwaysDash", enabled: true }
+    ];
+};
+Window_Options.prototype.index = function() { return this._index; };
+Window_Options.prototype.commandSymbol = function(index) { return this._commands[index].symbol; };
+Window_Options.prototype.commandName = function(index) { return this._commands[index].name; };
+Window_Options.prototype.isCommandEnabled = function(index) { return this._commands[index].enabled; };
+Window_Options.prototype.itemRectForText = function(index) { return { x: 0, y: index * 36, width: 500, height: 36 }; };
+Window_Options.prototype.statusWidth = function() { return this._statusWidth; };
+Window_Options.prototype.resetTextColor = function() {};
+Window_Options.prototype.changePaintOpacity = function(enabled) { this._paintOpacity = Boolean(enabled); };
+Window_Options.prototype.textWidth = function(text) { return String(text).length * 10; };
+Window_Options.prototype.drawText = function(text, x, y, maxWidth, align) {
+    this.drawn.push({ text, x, y, maxWidth, align, opacity: this._paintOpacity });
+};
+Window_Options.prototype.drawOptionsName = function(index) {
+    this.nameDraws.push(this.commandName(index));
+};
+Window_Options.prototype.getConfigValue = function(symbol) { return ConfigManager[symbol]; };
+Window_Options.prototype.setConfigValue = function(symbol, value) { ConfigManager[symbol] = value; };
+Window_Options.prototype.changeValue = function(symbol, value) {
+    if (this.getConfigValue(symbol) !== value) {
+        this.setConfigValue(symbol, value);
+    }
+};
+Window_Options.prototype.drawItem = function(index) {
+    origDrawCalls += 1;
+    const symbol = this.commandSymbol(index);
+    const value = this.getConfigValue(symbol);
+    this.changePaintOpacity(!value);
+    this.drawText("Выкл", 200, index * 36, 150, "center");
+    this.changePaintOpacity(value);
+    this.drawText("Вкл", 350, index * 36, 150, "center");
+};
+Window_Options.prototype.processOk = function() {
+    origOkCalls += 1;
+    const sym = this.commandSymbol(this.index());
+    this.changeValue(sym, !this.getConfigValue(sym));
+};
+Window_Options.prototype.cursorRight = function(_wrap) {
+    origRightCalls += 1;
+    const sym = this.commandSymbol(this.index());
+    this.changeValue(sym, true);
+};
+Window_Options.prototype.cursorLeft = function(_wrap) {
+    origLeftCalls += 1;
+    const sym = this.commandSymbol(this.index());
+    this.changeValue(sym, false);
+};
+
+require(overlayPath);
+DataManager.loadDatabase();
+questSwitchCalls = 0;
+
+const w = new Window_Options();
+
+// 1. Three languages ("Русский", "English", "Deutsch"):
+// right x3 -> 1, 2, 0; left from 0 -> 2; OK from 2 -> 0; always a number
+w._index = 0;
+w.cursorRight(false);
+assert.strictEqual(ConfigManager.language, 1);
+assert.strictEqual(typeof ConfigManager.language, "number");
+assert.strictEqual(questSwitchCalls, 1);
+assert.strictEqual($dataQuests[2].name, "Morning chores");
+
+w.cursorRight(false);
+assert.strictEqual(ConfigManager.language, 2);
+assert.strictEqual(typeof ConfigManager.language, "number");
+assert.strictEqual(questSwitchCalls, 2);
+assert.strictEqual($dataQuests[2].name, "Morgenroutine");
+
+w.cursorRight(false);
+assert.strictEqual(ConfigManager.language, 0);
+assert.strictEqual(typeof ConfigManager.language, "number");
+assert.strictEqual(questSwitchCalls, 3);
+assert.strictEqual($dataQuests[2].name, "Утренние заботы");
+
+w.cursorLeft(false);
+assert.strictEqual(ConfigManager.language, 2);
+assert.strictEqual(typeof ConfigManager.language, "number");
+assert.strictEqual(questSwitchCalls, 4);
+
+w.processOk();
+assert.strictEqual(ConfigManager.language, 0);
+assert.strictEqual(typeof ConfigManager.language, "number");
+assert.strictEqual(questSwitchCalls, 5);
+
+// Unchanged value in changeValue does not trigger switchQuestLanguage
+w.changeValue("language", 0);
+assert.strictEqual(questSwitchCalls, 5);
+
+// Original YEP methods were not called for "language"
+assert.strictEqual(origOkCalls, 0);
+assert.strictEqual(origRightCalls, 0);
+assert.strictEqual(origLeftCalls, 0);
+
+// 2. applyData / makeData normalization
+ConfigManager.applyData({ language: true });
+assert.strictEqual(ConfigManager.language, 1);
+assert.strictEqual(typeof ConfigManager.language, "number");
+
+ConfigManager.applyData({ language: 2 });
+assert.strictEqual(ConfigManager.language, 2);
+assert.strictEqual(typeof ConfigManager.language, "number");
+
+ConfigManager.applyData({});
+assert.strictEqual(ConfigManager.language, 2);
+assert.strictEqual(typeof ConfigManager.language, "number");
+
+ConfigManager.applyData({ language: 99 });
+assert.strictEqual(ConfigManager.language, 2);
+ConfigManager.applyData({ language: false });
+assert.strictEqual(ConfigManager.language, 0);
+ConfigManager.applyData({ language: null });
+assert.strictEqual(ConfigManager.language, 0);
+ConfigManager.applyData({ language: NaN });
+assert.strictEqual(ConfigManager.language, 0);
+
+ConfigManager.language = true;
+const made = ConfigManager.makeData();
+assert.strictEqual(made.language, 1);
+assert.strictEqual(typeof made.language, "number");
+
+// 3. drawItem: wide statusWidth -> all three labels; narrow statusWidth -> only active label
+ConfigManager.language = 2;
+w._statusWidth = 300; // colWidth = 100 >= 70
+w.drawn = [];
+w.nameDraws = [];
+w.drawItem(0);
+assert.deepStrictEqual(w.nameDraws, ["Язык"]);
+assert.deepStrictEqual(
+    w.drawn.map(d => [d.text, d.opacity, d.align]),
+    [
+        ["Русский", false, "center"],
+        ["English", false, "center"],
+        ["Deutsch", true, "center"]
+    ]
+);
+assert.strictEqual(w._paintOpacity, true);
+
+w._statusWidth = 180; // colWidth = 60 < 70
+w.drawn = [];
+w.drawItem(0);
+assert.deepStrictEqual(
+    w.drawn.map(d => [d.text, d.maxWidth, d.opacity, d.align]),
+    [["Deutsch", 180, true, "center"]]
+);
+assert.strictEqual(w._paintOpacity, true);
+
+// Fallback when drawOptionsName does not exist (vanilla RPG Maker without YEP)
+const savedDrawOptionsName = Window_Options.prototype.drawOptionsName;
+delete Window_Options.prototype.drawOptionsName;
+w._statusWidth = 300;
+w.drawn = [];
+w.drawItem(0);
+assert.strictEqual(w.drawn[0].text, "Язык");
+assert.strictEqual(w.drawn[0].align, "left");
+assert.deepStrictEqual(w.drawn.slice(1).map(d => d.text), ["Русский", "English", "Deutsch"]);
+Window_Options.prototype.drawOptionsName = savedDrawOptionsName;
+
+// 4. Other symbols (e.g. alwaysDash) delegate to original methods
+const switchesBeforeOther = questSwitchCalls;
+w._index = 1;
+w.processOk();
+assert.strictEqual(origOkCalls, 1);
+assert.strictEqual(ConfigManager.alwaysDash, true);
+
+w.cursorLeft(false);
+assert.strictEqual(origLeftCalls, 1);
+assert.strictEqual(ConfigManager.alwaysDash, false);
+
+w.cursorRight(false);
+assert.strictEqual(origRightCalls, 1);
+assert.strictEqual(ConfigManager.alwaysDash, true);
+
+w.drawn = [];
+w.drawItem(1);
+assert.strictEqual(origDrawCalls, 1);
+assert.deepStrictEqual(w.drawn.map(d => d.text), ["Выкл", "Вкл"]);
+assert.strictEqual(questSwitchCalls, switchesBeforeOther);
+""",
+        encoding="utf-8",
+    )
+    proc_srd = subprocess.run([node, str(harness_srd), str(root), str(overlay_path)], capture_output=True, text=True)
+    assert proc_srd.returncode == 0, proc_srd.stderr
+
+    # 5. Without SRD in the stub: overlay loads without error and leaves Window_Options untouched
+    harness_no_srd = tmp_path / "run_lang_option_no_srd.js"
+    harness_no_srd.write_text(
+        r"""
+const assert = require("assert");
+const overlayPath = process.argv[2];
+
+globalThis.window = globalThis;
+globalThis.setTimeout = function(_fn, _ms) { return 1; };
+
+globalThis.ConfigManager = {
+    language: 2,
+    makeData: function() { return { language: this.language }; },
+    applyData: function(cfg) { if (cfg && cfg.language !== undefined) this.language = cfg.language; }
+};
+globalThis.text = { line_1: "Orig" };
+
+globalThis.Window_Options = function() {};
+const origDrawItem = function() {};
+const origProcessOk = function() {};
+const origCursorRight = function() {};
+const origCursorLeft = function() {};
+const origChangeValue = function() {};
+Window_Options.prototype.drawItem = origDrawItem;
+Window_Options.prototype.processOk = origProcessOk;
+Window_Options.prototype.cursorRight = origCursorRight;
+Window_Options.prototype.cursorLeft = origCursorLeft;
+Window_Options.prototype.changeValue = origChangeValue;
+
+require(overlayPath);
+
+assert.strictEqual(Window_Options.prototype.drawItem, origDrawItem);
+assert.strictEqual(Window_Options.prototype.processOk, origProcessOk);
+assert.strictEqual(Window_Options.prototype.cursorRight, origCursorRight);
+assert.strictEqual(Window_Options.prototype.cursorLeft, origCursorLeft);
+assert.strictEqual(Window_Options.prototype.changeValue, origChangeValue);
+
+// Without SRD, Number(...) comparison in TextStore hook still works cleanly
+ConfigManager.applyData({ language: "2" });
+assert.strictEqual(globalThis.text.line_1, "Hallo,\nWelt! \x1b{Laut\x1b}!");
+""",
+        encoding="utf-8",
+    )
+    proc_no_srd = subprocess.run([node, str(harness_no_srd), str(overlay_path)], capture_output=True, text=True)
+    assert proc_no_srd.returncode == 0, proc_no_srd.stderr
+
+
 def test_script_like_text_is_not_translatable():
     from lokingual.plugins.rpgmaker.codes import looks_like_script
     assert looks_like_script("$gameSelfSwitches.setValue([9, 32, 'A'], true);")

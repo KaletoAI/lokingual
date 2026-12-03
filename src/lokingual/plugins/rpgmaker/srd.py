@@ -211,7 +211,7 @@ def _js_dumps(obj) -> str:
 
 
 def render_overlay_js(target_lang: str, lang_index: int, data: dict) -> str:
-    """Render ``js/plugins/Lokingual_<code>.js`` IIFE for DB, TextStore and Quests hooks."""
+    """Render ``js/plugins/Lokingual_<code>.js`` IIFE for language option, DB, TextStore and Quests hooks."""
     lang_js = _js_dumps(target_lang)
     data_js = _js_dumps(data)
     return f"""/*:
@@ -223,6 +223,124 @@ var LANG = {lang_js};
 var LANG_INDEX = {int(lang_index)};
 var DATA = {data_js};
 var win = typeof window !== "undefined" ? window : globalThis;
+var _srd = typeof SRD !== "undefined" && SRD && SRD.TranslationEngine;
+var _srdLangs = _srd && Array.isArray(_srd.languages) && _srd.languages.length > 0 ? _srd.languages : null;
+var langValue = _srdLangs ? function(v) {{
+    if (v === true) return 1;
+    if (v === false || v == null) return 0;
+    var n = Number(v);
+    if (isNaN(n) || n <= 0) return 0;
+    n = Math.floor(n);
+    return n > _srdLangs.length ? _srdLangs.length : n;
+}} : function(v) {{
+    return Number(v);
+}};
+
+if (_srdLangs && typeof Window_Options !== "undefined") {{
+    var langCount = _srdLangs.length + 1;
+    var langLabel = function(i) {{
+        return i === 0 ? (_srd.sourceName != null ? String(_srd.sourceName) : "Original") : String(_srdLangs[i - 1]);
+    }};
+    if (typeof ConfigManager !== "undefined") {{
+        var _lang_applyData = ConfigManager.applyData;
+        ConfigManager.applyData = function(config) {{
+            var prevLang = langValue(ConfigManager.language);
+            var res = _lang_applyData ? _lang_applyData.apply(this, arguments) : undefined;
+            if (config && typeof config === "object" && config.language !== undefined) {{
+                ConfigManager.language = langValue(config.language);
+            }} else if (typeof ConfigManager.language !== "number") {{
+                ConfigManager.language = prevLang;
+            }}
+            return res;
+        }};
+        var _lang_makeData = ConfigManager.makeData;
+        ConfigManager.makeData = function() {{
+            var config = _lang_makeData ? _lang_makeData.apply(this, arguments) : {{}};
+            if (config && typeof config === "object") {{
+                config.language = langValue(ConfigManager.language);
+            }}
+            return config;
+        }};
+    }}
+    var _Window_Options_drawItem = Window_Options.prototype.drawItem;
+    Window_Options.prototype.drawItem = function(index) {{
+        if (this.commandSymbol(index) === "language") {{
+            var rect = this.itemRectForText(index);
+            var statusWidth = this.statusWidth();
+            var titleWidth = rect.width - statusWidth;
+            this.resetTextColor();
+            this.changePaintOpacity(this.isCommandEnabled(index));
+            if (typeof this.drawOptionsName === "function") {{
+                this.drawOptionsName(index);
+            }} else {{
+                this.drawText(this.commandName(index), rect.x, rect.y, titleWidth, "left");
+            }}
+            var cur = langValue(this.getConfigValue("language"));
+            var colWidth = statusWidth / langCount;
+            var labels = [];
+            var fits = true;
+            for (var i = 0; i < langCount; i++) {{
+                var lbl = langLabel(i);
+                labels.push(lbl);
+                if (!(this.textWidth(lbl) <= colWidth)) {{
+                    fits = false;
+                }}
+            }}
+            if (fits) {{
+                for (var j = 0; j < langCount; j++) {{
+                    this.changePaintOpacity(j === cur);
+                    this.drawText(labels[j], titleWidth + colWidth * j, rect.y, colWidth, "center");
+                }}
+            }} else {{
+                this.changePaintOpacity(true);
+                this.drawText(labels[cur], titleWidth, rect.y, statusWidth, "center");
+            }}
+            this.changePaintOpacity(true);
+            return;
+        }}
+        return _Window_Options_drawItem ? _Window_Options_drawItem.apply(this, arguments) : undefined;
+    }};
+    var _Window_Options_processOk = Window_Options.prototype.processOk;
+    Window_Options.prototype.processOk = function() {{
+        if (this.commandSymbol(this.index()) === "language") {{
+            var v = langValue(this.getConfigValue("language"));
+            this.changeValue("language", (v + 1) % langCount);
+            return;
+        }}
+        return _Window_Options_processOk ? _Window_Options_processOk.apply(this, arguments) : undefined;
+    }};
+    var _Window_Options_cursorRight = Window_Options.prototype.cursorRight;
+    Window_Options.prototype.cursorRight = function(wrap) {{
+        if (this.commandSymbol(this.index()) === "language") {{
+            var v = langValue(this.getConfigValue("language"));
+            this.changeValue("language", (v + 1) % langCount);
+            return;
+        }}
+        return _Window_Options_cursorRight ? _Window_Options_cursorRight.apply(this, arguments) : undefined;
+    }};
+    var _Window_Options_cursorLeft = Window_Options.prototype.cursorLeft;
+    Window_Options.prototype.cursorLeft = function(wrap) {{
+        if (this.commandSymbol(this.index()) === "language") {{
+            var v = langValue(this.getConfigValue("language"));
+            this.changeValue("language", (v - 1 + langCount) % langCount);
+            return;
+        }}
+        return _Window_Options_cursorLeft ? _Window_Options_cursorLeft.apply(this, arguments) : undefined;
+    }};
+    var _Window_Options_changeValue = Window_Options.prototype.changeValue;
+    Window_Options.prototype.changeValue = function(symbol, value) {{
+        if (symbol === "language") {{
+            var next = langValue(value);
+            var prev = typeof this.getConfigValue === "function" ? this.getConfigValue(symbol) : undefined;
+            var res = _Window_Options_changeValue ? _Window_Options_changeValue.call(this, symbol, next) : undefined;
+            if (prev !== next && typeof DataManager !== "undefined" && DataManager && typeof DataManager.switchQuestLanguage === "function") {{
+                DataManager.switchQuestLanguage();
+            }}
+            return res;
+        }}
+        return _Window_Options_changeValue ? _Window_Options_changeValue.apply(this, arguments) : undefined;
+    }};
+}}
 
 if (DATA.db && typeof Scene_Boot !== "undefined") {{
     var _Scene_Boot_start = Scene_Boot.prototype.start;
@@ -254,7 +372,7 @@ if (DATA.db && typeof Scene_Boot !== "undefined") {{
 
 if (DATA.textstore && typeof ConfigManager !== "undefined") {{
     var applyTextStore = function() {{
-        if (ConfigManager.language !== LANG_INDEX) return;
+        if (langValue(ConfigManager.language) !== LANG_INDEX) return;
         Object.keys(DATA.textstore).forEach(function(objName) {{
             var t = win[objName];
             if (t && typeof t === "object") {{
@@ -317,7 +435,7 @@ if (DATA.quests && typeof DataManager !== "undefined") {{
         if (_DataManager_switchQuestLanguage) {{
             _DataManager_switchQuestLanguage.apply(this, arguments);
         }}
-        if (ConfigManager.language === LANG_INDEX && _questData) {{
+        if (langValue(ConfigManager.language) === LANG_INDEX && _questData) {{
             $dataQuests = _questData;
             win.$dataQuests = _questData;
             if (typeof this.refreshActiveQuests === "function") {{
