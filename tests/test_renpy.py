@@ -455,9 +455,22 @@ def test_crashing_script_does_not_take_lokingual_down(tmp_path, R):
     (root / "game" / "s.rpyc").write_bytes(b"RENPY RPC2" + struct.pack("<III", 1, 34, len(raw))
                                            + struct.pack("<III", 0, 0, 0) + raw)
     p = RenPyPlugin()
-    with pytest.raises(ValueError, match="crashed|failed"):
+    with pytest.raises(ValueError, match="crashed") as err:
         p.list_mods(p.probe(str(root)), {})
+    if os.name != "nt":
+        assert "exit code -" in str(err.value)                  # killed by a signal, not a clean exit
     assert p.probe(str(root)) is not None                       # still here
+    # remembered: the next call does not start another reader
+    from lokingual.plugins.renpy import isolate
+    calls = []
+    orig = isolate.run
+    isolate.run = lambda *a, **k: calls.append(a) or orig(*a, **k)
+    try:
+        with pytest.raises(ValueError, match="crashed"):
+            p.list_mods(p.probe(str(root)), {})
+    finally:
+        isolate.run = orig
+    assert calls == []
 
 
 def test_reader_time_limit(tmp_path, R):
@@ -466,3 +479,64 @@ def test_reader_time_limit(tmp_path, R):
     with pytest.raises(isolate.ScanError, match="longer than"):
         isolate.run("game", str(root), timeout=0.001)
     assert isolate.run("game", str(root))["title"] == "My Visual Novel"
+
+
+def _rpyc_raw(payload: bytes) -> bytes:
+    raw = zlib.compress(payload)
+    return b"RENPY RPC2" + struct.pack("<III", 1, 34, len(raw)) + struct.pack("<III", 0, 0, 0) + raw
+
+
+def test_reader_answer_size_limit(tmp_path, R):
+    """One stored string referenced many times: tiny file, huge answer – stopped while writing."""
+    from lokingual.plugins.renpy import isolate
+    big = "x" * 200_000
+    stmts = [tsay(R, f"amp_{i}", None, big) for i in range(50)]          # pickle memoizes the string once
+    root = _game_with(tmp_path, R, stmts)
+    assert (root / "game" / "s.rpyc").stat().st_size < 50_000
+    with pytest.raises(isolate.ScanError, match="more text than allowed"):
+        isolate.run("game", str(root), max_answer=1_000_000)
+    assert len(isolate.run("game", str(root))["dialogue"]) == 50
+
+
+def test_reader_memory_limit(tmp_path):
+    from lokingual.plugins.renpy import isolate
+    root = tmp_path / "G"
+    (root / "game").mkdir(parents=True)
+    (root / "renpy").mkdir()
+    # a 300 MB string: tiny compressed, too big for a 200 MB reader
+    payload = b"\x80\x02(}]X" + struct.pack("<I", 300 * 1024 ** 2) + b"a" * (300 * 1024 ** 2) + b"at."
+    (root / "game" / "s.rpyc").write_bytes(_rpyc_raw(payload))
+    if os.name != "nt" and sys.platform == "darwin":
+        pytest.skip("macOS ignores RLIMIT_AS")
+    with pytest.raises(isolate.ScanError, match="memory|crashed"):
+        isolate.run("game", str(root), memory_limit=200 * 1024 ** 2)
+
+
+def test_huge_line_number_does_not_break_the_scan(tmp_path, R):
+    root = _game_with(tmp_path, R, [tsay(R, "n_1", None, "Line one here.", linenumber=10 ** 5000),
+                                    tsay(R, "n_2", None, "Line two here.")])
+    p = RenPyPlugin()
+    _mods, units = _scan(p, p.probe(str(root)))
+    assert {u.key: u.extra["line"] for u in units["dialogue"]} == {"n_1": 0, "n_2": 3}
+
+
+def test_reader_that_cannot_start_is_not_called_a_crash(tmp_path, R, monkeypatch):
+    from lokingual.plugins.renpy import isolate
+    root = make_game(tmp_path, R)
+    monkeypatch.setattr(isolate, "_reader_command", lambda req, ans: [sys.executable, "-c", "raise SystemExit(1)"])
+    with pytest.raises(isolate.ScanError, match="could not run"):
+        isolate.run("game", str(root))
+
+
+def test_source_languages_never_starts_the_reader(tmp_path, R, monkeypatch):
+    """The settings dialog asks on the GUI thread."""
+    from lokingual.plugins.renpy import isolate
+    root = make_game(tmp_path, R, tl_german=True)
+    p = RenPyPlugin()
+    inst = p.probe(str(root))
+
+    def boom(*a, **k):
+        raise AssertionError("reader started")
+
+    monkeypatch.setattr(isolate, "run", boom)
+    assert p.source_languages(inst) == ["Original", "german"]

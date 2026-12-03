@@ -341,44 +341,37 @@ def _plain(text: str, limit: int = 160) -> str:
 
 
 def load_game(root: str) -> GameData:
-    """Parse all game scripts. Unreadable scripts are listed in ``errors``."""
+    """Parse all game scripts, one file at a time (each syntax tree is dropped before the next is
+    read). Unreadable scripts are listed in ``errors``. Runs in the isolated reader only."""
     data = GameData()
-    parsed = []
     sources = _script_sources(root, stale=data.stale)
+    names: dict[str, str] = {}                  # define x = Character("Name")
+    found: list[tuple[str, str]] = []           # (text, kind) in script order; kind "who" = say speaker expr
+    events: list[tuple[str, object]] = []       # ("file", None) / ("say", index) / ("menu", text)
+    who_exprs: list = []
+    seen_ids: set[str] = set()
     for name, _sig, loader in sources:
         try:
-            parsed.append((name, load_rpyc(loader())))
+            stmts = load_rpyc(loader())
         except (RpycError, OSError) as e:
             data.errors.append(f"{name}: {e}")
-    # Pass 1: character names (define x = Character("Name")) and the game title.
-    names: dict[str, str] = {}
-    for _name, stmts in parsed:
-        for node in iter_nodes(stmts):
-            if node._name != "Define":
-                continue
-            d = node.__dict__
-            store, var = d.get("store") or "store", d.get("varname")
-            src = python_source(d.get("code"))
-            if not isinstance(var, str):
-                continue
-            if store == "store":
-                nm = character_name(src)
-                if nm:
-                    names[var] = nm
-            elif store == "store.config" and var == "name" and not data.title:
-                vals = underscore_strings(src) or ([literal(src)] if literal(src) else [])
-                if vals:
-                    data.title = vals[0]
-    for nm in names.values():
-        if nm.strip():
-            data.strings.setdefault(nm, "name")
-    # Pass 2: dialogue, menus, _() strings.
-    seen_ids: set[str] = set()
-    for name, stmts in parsed:
-        prev = ""
+            continue
+        events.append(("file", None))
         for node in iter_nodes(stmts):
             kind = node._name
             d = node.__dict__
+            if kind == "Define":
+                store, var = d.get("store") or "store", d.get("varname")
+                src = python_source(d.get("code"))
+                if isinstance(var, str) and store == "store":
+                    nm = character_name(src)
+                    if nm:
+                        names[str(var)] = nm
+                elif var == "name" and store == "store.config" and not data.title:
+                    vals = underscore_strings(src) or ([literal(src)] if literal(src) else [])
+                    if vals:
+                        data.title = vals[0]
+                continue
             if kind.startswith("Translate") and isinstance(d.get("language"), str) \
                     and d["language"] not in data.languages:
                 data.languages.append(str(d["language"]))
@@ -396,13 +389,10 @@ def load_game(root: str) -> GameData:
                     continue
                 seen_ids.add(ident)
                 who = say.__dict__.get("who")
-                speaker = _speaker(who, names)
-                if isinstance(who, str) and who.strip() not in names:
-                    lit = literal(who)
-                    if lit and lit.strip():
-                        data.strings.setdefault(lit, "name")
+                found.append((who, "who"))
                 src_file = str(d["filename"]) if isinstance(d.get("filename"), str) else name
-                line_no = d["linenumber"] if type(d.get("linenumber")) is int else 0
+                line_no = d.get("linenumber")
+                line_no = line_no if type(line_no) is int and 0 <= line_no < 10 ** 9 else 0
                 plain_block = []
                 for n in block:
                     if n is say:
@@ -411,24 +401,48 @@ def load_game(root: str) -> GameData:
                         plain_block.append(["user", str(n.__dict__["line"])])
                     else:
                         plain_block.append(["other", None])
-                data.dialogue.append(Dialogue(str(ident), str(what), speaker, src_file, line_no,
+                events.append(("say", len(data.dialogue)))
+                who_exprs.append(who)
+                data.dialogue.append(Dialogue(str(ident), str(what), "", src_file, line_no,
                                               say_fields(say), plain_block))
-                if what not in data.context and prev:
-                    data.context[str(what)] = prev
-                line = _plain(what)
-                if line:
-                    prev = f"{speaker}: {line}" if speaker else line
             elif kind == "Menu":
                 for item in d.get("items") or []:
                     if isinstance(item, (tuple, list)) and item and isinstance(item[0], str) and item[0].strip():
-                        data.strings.setdefault(str(item[0]), "menu")
-                        if prev and item[0] not in data.context:
-                            data.context[str(item[0])] = prev
-        for s in iter_strings(stmts):
-            if "_(" in s:
-                for val in underscore_strings(s):
+                        found.append((str(item[0]), "menu"))
+                        events.append(("menu", str(item[0])))
+        for text in iter_strings(stmts):
+            if "_(" in text:
+                for val in underscore_strings(text):
                     if val.strip():
-                        data.strings.setdefault(val, "ui")
+                        found.append((val, "ui"))
+        del stmts
+    # strings: character names first, then speakers written as literals, menus and _() in script order
+    for nm in names.values():
+        if nm.strip():
+            data.strings.setdefault(nm, "name")
+    for text, kind in found:
+        if kind == "who":
+            if isinstance(text, str) and text.strip() not in names:
+                lit = literal(text)
+                if lit and lit.strip():
+                    data.strings.setdefault(lit, "name")
+        else:
+            data.strings.setdefault(text, kind)
+    # speakers and "previous line" context
+    prev = ""
+    for ev, val in events:
+        if ev == "file":
+            prev = ""
+        elif ev == "say":
+            dia = data.dialogue[val]
+            dia.speaker = _speaker(who_exprs[val], names)
+            if dia.what not in data.context and prev:
+                data.context[dia.what] = prev
+            line = _plain(dia.what)
+            if line:
+                prev = f"{dia.speaker}: {line}" if dia.speaker else line
+        elif ev == "menu" and prev and val not in data.context:
+            data.context[val] = prev
     compiled = {name for name, _s, _l in sources}
     data.loose_rpy_only = [r for r in _loose_rpy_without_rpyc(root) if r + "c" not in compiled]
     data.tl_archived = _archived_tl_languages(root)
@@ -593,7 +607,7 @@ def _renpy_version(root: str) -> str:
     return ""
 
 
-_CONFIG_NAME_RE = re.compile(r"""^\s*define\s+config\.name\s*=\s*(?:_\(\s*)?(u?"(?:[^"\\\n]|\\.)*"|u?'(?:[^'\\\n]|\\.)*')""",
+_CONFIG_NAME_RE = re.compile(r"""^[ \t]*define[ \t]+config\.name[ \t]*=[ \t]*(?:_\([ \t]*)?(u?"(?:[^"\\\n]|\\.)*"|u?'(?:[^'\\\n]|\\.)*')""",
                              re.M)
 
 
@@ -603,7 +617,7 @@ def _quick_title(root: str) -> str:
     game = _game_dir(root)
     try:
         with open(os.path.join(game, "options.rpy"), encoding="utf-8-sig", errors="replace") as f:
-            m = _CONFIG_NAME_RE.search(f.read(200000))
+            m = _CONFIG_NAME_RE.search(f.read(65536))
         if m and literal(m.group(1)):
             return literal(m.group(1)).strip()
     except OSError:
@@ -659,6 +673,7 @@ def _tl_from_json(raw) -> TlData:
 
 
 _SIG_EXTS = (".rpy", ".rpyc", ".rpa")
+_RETRY_AFTER = 60.0                         # seconds before a failed scan of unchanged files is tried again
 
 
 def _signature(root: str) -> tuple:
@@ -688,19 +703,34 @@ class RenPyPlugin(GamePlugin):
 
     def __init__(self) -> None:
         self._settings: dict = {}
-        self._cache: dict[str, tuple[tuple, GameData]] = {}
+        self._cache: dict[str, tuple] = {}     # path -> (signature, GameData | error text, failure time)
         self._tl_cache: dict[tuple[str, str], tuple[tuple, TlData]] = {}
 
     # ------------------------------------------------------------- cached parsing
     def _game(self, install: GameInstall) -> GameData:
-        """The parsed game, read in the isolated reader process (cached until a script file changes)."""
+        """The parsed game, read in the isolated reader process (cached until a script file changes;
+        a failure is remembered for a minute, so callers do not start reader after reader)."""
         sig = _signature(install.path)
         hit = self._cache.get(install.path)
         if hit and hit[0] == sig:
-            return hit[1]
-        data = _game_from_json(isolate.run("game", install.path))
-        self._cache[install.path] = (sig, data)
+            if isinstance(hit[1], GameData):
+                return hit[1]
+            if time.monotonic() - hit[2] < _RETRY_AFTER:
+                raise ScanError(hit[1])
+        try:
+            data = _game_from_json(isolate.run("game", install.path))
+        except ScanError as e:
+            self._cache[install.path] = (sig, str(e), time.monotonic())
+            raise
+        self._cache[install.path] = (sig, data, 0.0)
         return data
+
+    def _cached_game(self, install: GameInstall) -> GameData | None:
+        """The parsed game if it is cached and current – never starts the reader."""
+        hit = self._cache.get(install.path)
+        if hit and isinstance(hit[1], GameData) and hit[0] == _signature(install.path):
+            return hit[1]
+        return None
 
     def _tl(self, install: GameInstall, lang: str) -> TlData:
         sig = _signature(install.path)
@@ -712,15 +742,20 @@ class RenPyPlugin(GamePlugin):
         return data
 
     # ------------------------------------------------------------- languages
-    def source_languages(self, install: GameInstall) -> list[str]:
-        archived = self._game(install).tl_archived
+    def _source_languages(self, install: GameInstall, archived) -> list[str]:
         return [ORIGINAL, *[l for l in tl_languages(install.path, archived) if not self._is_own_language(install, l)]]
+
+    def source_languages(self, install: GameInstall) -> list[str]:
+        """For the settings dialog (GUI thread): cheap, never starts the reader. Translations inside
+        archives are known only after a scan."""
+        data = self._cached_game(install)
+        return self._source_languages(install, data.tl_archived if data else ())
 
     def _chosen_source(self, install: GameInstall, settings: dict | None) -> str:
         req = str((settings or {}).get("source_language") or "").strip()
         if not req or req == ORIGINAL:
             return ORIGINAL
-        valid = self.source_languages(install)
+        valid = self._source_languages(install, self._game(install).tl_archived)
         if req not in valid:
             raise ValueError(f"Unknown source_language {req!r}. Valid values: {', '.join(valid)}")
         return req
