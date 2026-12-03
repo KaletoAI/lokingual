@@ -21,8 +21,12 @@ _HASH_NOTE = (
     "Lines starting with # are context only "
     "(translations of [terms] used in the texts, similar texts translated before, "
     "reference translations, the situation a text appears in): use them for "
-    "consistent wording and meaning (translate from the original), never output them."
+    "consistent wording and meaning (translate from the original), never output them. "
+    "A line '# Before ID n' quotes what is said just before text n in the game: translate only the "
+    "text on the line starting with n, never the quoted context."
 )
+# per-text context line; worded so that models do not take the quote for the text itself
+CONTEXT_LINE = "# Before ID {i} (context only, do not translate): «{c}»"
 PROMPT = (
     "Translate texts from games and game mods ({audience}) from {source} into {language}. "
     "Input: one line per text, ID<TAB>text. Reply ONLY with the same lines as ID<TAB>translation, "
@@ -173,7 +177,7 @@ class Batch:
         for i, _, m, _ in self.items:
             if ctxs and i in ctxs:
                 for c in ctxs[i]:
-                    lines.append(f"# Context for ID {i}: {masking.to_line(c)}")
+                    lines.append(CONTEXT_LINE.format(i=i, c=masking.to_line(c)))
             if refs and i in refs:
                 for lang, r in refs[i]:
                     lines.append(
@@ -220,6 +224,54 @@ def check_line_reason(source: str, translation: str) -> tuple[str | None, str]:
         # placeholders_ok decides (as before); placeholder_problem only words the reason
         return FAILED, masking.placeholder_problem(source, translation) or "placeholders do not match the source"
     return problem, reason
+
+
+REASON_CONTEXT = "much longer than the text – probably its context line was translated"
+REASON_SHIFTED = "answer lines shifted – translations stood under the wrong IDs"
+
+
+def _answers_shifted(ids: list[str], results: dict) -> bool:
+    """The model put translations under the neighbouring IDs (e.g. after translating a context
+    line as if it were a text): several lines fail their own source but fit the neighbour's."""
+    for step in (1, -1):
+        fixed = 0
+        for n, i in enumerate(ids):
+            j = n + step
+            if i not in results or not 0 <= j < len(ids) or ids[j] not in results:
+                continue
+            src, _, problem, _ = results[i]
+            if not problem or problem == "refused":
+                continue
+            other = results[ids[j]][1]
+            if other.strip() and check_line_reason(src, other)[0] is None \
+                    and not _context_translated(src, other, []) and _plausible_pair(src, other):
+                fixed += 1
+        if fixed >= 2:                  # one line alone can fit a neighbour by chance ({fi} lines)
+            return True
+    return False
+
+
+def _plausible_pair(source: str, translation: str) -> bool:
+    n, m = len(source.strip()), len(translation.strip())
+    return m <= max(4 * n, n + 30) and n <= max(4 * m, m + 30)
+
+
+def _context_translated(source: str, translation: str, contexts: list[str]) -> bool:
+    """A short text whose "translation" is far longer than the text but about as long as one of
+    its context lines: the model translated the context instead (the general length check skips
+    sources under 20 chars)."""
+    n, m = len(source.strip()), len(translation.strip())
+    if m <= max(4 * n, n + 30):
+        return False
+    for c in contexts:
+        # only spoken lines ("Ноэми: Есть догадки?"), not descriptions ("ThoughtDef X, field label")
+        if not c.rstrip()[-1:] in ".!?…»\"'":
+            continue
+        quote = c.split(":", 1)[-1].strip(" «»")
+        # the context itself must be a long line (a real line spoken before, not a short label)
+        if len(quote) > max(3 * n, n + 25) and 0.5 <= m / len(quote) <= 2.0:
+            return True
+    return False
 
 
 def check_line(source: str, translation: str) -> str | None:
@@ -276,7 +328,7 @@ def _clean_reference_lines(refs) -> list[tuple[str, str]]:
 def _hint_cost(ctx_lines: list[str], ref_lines: list[tuple[str, str]]) -> int:
     extra = 0
     for c in ctx_lines:
-        extra += estimate_tokens(f"# Context for ID 0: {masking.to_line(c)}")
+        extra += estimate_tokens(CONTEXT_LINE.format(i=0, c=masking.to_line(c)))
     for lang, r in ref_lines:
         extra += estimate_tokens(
             f"# Reference ({masking.to_line(lang)}, may be inaccurate) for ID 0: {masking.to_line(r)}"
@@ -437,6 +489,7 @@ def apply_response(batch: Batch, response: str, memory: TranslationMemory, model
     outcomes = {} if outcomes is None else outcomes
     expected = {i.lower(): (src, inv) for i, src, _, inv in batch.items}
     limits = {k.lower(): v for k, v in batch.limits.items()} if batch.limits else {}
+    contexts = {k.lower(): v for k, v in batch.contexts.items()} if batch.contexts else {}
     parsed: dict[str, str] = {}
     lines = [line.strip("` ") for line in response.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
     for pat in (_STRICT_LINE, _LINE):
@@ -455,12 +508,9 @@ def apply_response(batch: Batch, response: str, memory: TranslationMemory, model
             memory.set(src, response[:300], REFUSED, model, reason=REASON_BATCH_REFUSED, **kw)
             outcomes[src] = REFUSED
         return 0, len(expected), 0
-    ok = ref = bad = 0
+    results: dict[str, tuple[str, str, str | None, str]] = {}      # id -> (src, dst, problem, reason)
     for i, (src, inv) in expected.items():
         if i not in parsed:
-            memory.set(src, None, FAILED, model, reason=REASON_NO_LINE, **kw)
-            outcomes[src] = FAILED
-            bad += 1
             continue
         raw = parsed[i]
         lim = _valid_limit(limits.get(i))
@@ -468,6 +518,20 @@ def apply_response(batch: Batch, response: str, memory: TranslationMemory, model
             raw = _strip_echoed_max(raw, lim)
         dst = masking.from_line(masking.unmask(raw, inv), src)
         problem, reason = check_line_reason(src, dst)
+        if problem is None and contexts.get(i) and _context_translated(src, dst, contexts[i]):
+            problem, reason = FAILED, REASON_CONTEXT
+        results[i] = (src, dst, problem, reason)
+    shifted = _answers_shifted([i for i in expected], results)
+    ok = ref = bad = 0
+    for i, (src, inv) in expected.items():
+        if i not in results:
+            memory.set(src, None, FAILED, model, reason=REASON_NO_LINE, **kw)
+            outcomes[src] = FAILED
+            bad += 1
+            continue
+        src, dst, problem, reason = results[i]
+        if shifted:
+            problem, reason = FAILED, REASON_SHIFTED
         if problem == "refused":
             memory.set(src, dst, REFUSED, model, reason=reason, **kw)
             outcomes[src] = REFUSED
@@ -479,7 +543,7 @@ def apply_response(batch: Batch, response: str, memory: TranslationMemory, model
         else:
             memory.set(src, dst, TRANSLATED, model, **kw)
             outcomes[src] = TRANSLATED
-            if too_long is not None and is_too_long(dst, lim):
+            if too_long is not None and is_too_long(dst, _valid_limit(limits.get(i))):
                 too_long.add(src)
             ok += 1
     return ok, ref, bad

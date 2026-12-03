@@ -306,13 +306,13 @@ def test_context_lines_short_only_max2_cut_placement_and_non_strings(isolated_en
     # Find "Прямо!" item line and verify the two # Context lines sit directly before it
     idx_choice = next(idx for idx, ln in enumerate(lines) if ln.endswith("\tПрямо!"))
     choice_id = lines[idx_choice].split("\t")[0]
-    assert lines[idx_choice - 2] == f"# Context for ID {choice_id}: Куда же идти дальше?"
-    assert lines[idx_choice - 1] == f"# Context for ID {choice_id}: {'X' * 160}"
+    assert lines[idx_choice - 2] == f"# Before ID {choice_id} (context only, do not translate): «Куда же идти дальше?»"
+    assert lines[idx_choice - 1] == f"# Before ID {choice_id} (context only, do not translate): «{'X' * 160}»"
 
     # 40-char text has its context directly before it; 41-char and 80-char texts have none
     idx_40 = next(idx for idx, ln in enumerate(lines) if not ln.startswith("#") and "bbbb" in ln)
     id_40 = lines[idx_40].split("\t")[0]
-    assert lines[idx_40 - 1] == f"# Context for ID {id_40}: Fits at 40"
+    assert lines[idx_40 - 1] == f"# Before ID {id_40} (context only, do not translate): «Fits at 40»"
     assert all("Excluded" not in ln for ln in lines)
     ws.close()
 
@@ -344,11 +344,11 @@ def test_context_and_reference_counted_in_batch_budget_and_preserve_system_promp
                    source_language="Russian", contexts=ctxs, log=lambda *_: None)
     assert st.batches == 3 and st.ok == 3
     assert len({sys_p for _, sys_p, _ in prov.calls}) == 1
-    # Each single-item batch starts at ID 0 and puts # Context for ID 0 directly before 0\t<text>
+    # Each single-item batch starts at ID 0 and puts # Before ID 0 directly before 0\t<text>
     for (_, _, user), src in zip(prov.calls, texts):
         u_lines = user.splitlines()
-        assert u_lines[0] == f"# Context for ID 0: {ctxs[src][0]}"
-        assert u_lines[1] == f"# Context for ID 0: {ctxs[src][1]}"
+        assert u_lines[0] == f"# Before ID 0 (context only, do not translate): «{ctxs[src][0]}»"
+        assert u_lines[1] == f"# Before ID 0 (context only, do not translate): «{ctxs[src][1]}»"
         assert u_lines[2] == f"0\t{src}"
 
 
@@ -358,7 +358,7 @@ def test_hash_lines_in_model_reply_never_parsed_as_translations(tmp_path):
 
     # Model echoes # Context and even emits "# 0\tWrong" before the real lines -> ignored
     reply = (
-        "# Context for ID 0: At the crossroads\n"
+        "# Before ID 0 (context only, do not translate): «At the crossroads»\n"
         "# 0\tWrong echoed hash translation\n"
         "0\tGeh!\n"
         "# Another comment\n"
@@ -404,7 +404,7 @@ def test_split_blocked_preserves_context_and_reference_lines(tmp_path):
     assert st.ok == 1 and st.refused == 1
     safe_sub = next(p for p in seen_payloads[1:] if "Safe choice" in p)
     assert safe_sub.splitlines() == [
-        "# Context for ID 1: Guard: Halt!",
+        "# Before ID 1 (context only, do not translate): «Guard: Halt!»",
         "# Reference (English, may be inaccurate) for ID 1: Safe option",
         "1\tSafe choice",
     ]
@@ -462,7 +462,7 @@ def test_reference_hint_opt_in_no_length_limit_and_cut_to_200(isolated_env, monk
     ws = Workspace(cfg, gid)
     ws.scan()
     ws.translate("hub", log=lambda *_: None, length_rule=None)
-    assert "# Context for ID 0: Куда идём?" in sent[-1]
+    assert "# Before ID 0 (context only, do not translate): «Куда идём?»" in sent[-1]
     assert "# Reference" not in sent[-1]
     ws.close()
 
@@ -476,7 +476,7 @@ def test_reference_hint_opt_in_no_length_limit_and_cut_to_200(isolated_env, monk
     ws_on.translate("hub", Selection({TRANSLATED}), log=lambda *_: None, length_rule=None)
     lines = sent[-1].splitlines()
     assert lines == [
-        "# Context for ID 0: Куда идём?",
+        "# Before ID 0 (context only, do not translate): «Куда идём?»",
         "# Reference (English, may be inaccurate) for ID 0: Straight ahead!",
         "0\tПрямо!",
         f"# Reference (English, may be inaccurate) for ID 1: {'R' * 200}",
@@ -588,3 +588,53 @@ def test_context_lines_without_letters_are_dropped():
     units = [N(source="Прямо!", extra={"context": "..."}, translatable=True),
              N(source="Прямо!", extra={"context": "Ноэми: «Надо вспомнить путь куда идти...»"}, translatable=True)]
     assert unit_contexts(units) == {"Прямо!": ["Ноэми: «Надо вспомнить путь куда идти...»"]}
+
+
+def test_short_text_answered_with_its_context_is_failed(tmp_path):
+    """Dilmur: "Никаких." came back as the translation of its context (the long line before it)."""
+    from lokingual.core.memory import FAILED, TranslationMemory
+    from lokingual.core.translator import apply_response, make_batches
+    m = TranslationMemory(str(tmp_path / "m.sqlite"), "de")
+    ctx = {"Никаких.": ["Фал: Поддельные ID — редкая вещь, ведь требуют меток из реестра."]}
+    (b,) = make_batches(["Никаких.", "Да."], 2000, contexts=ctx)
+    payload = b.payload()
+    assert "# Before ID 0 (context only, do not translate): «Фал:" in payload
+    ok, ref, bad = apply_response(b, "0\tGefälschte IDs sind selten, denn sie brauchen Marker aus dem Register.\n1\tJa.", m, "m")
+    assert (ok, bad) == (1, 1) and m.get("Никаких.")["status"] == FAILED
+    assert "context line was translated" in m.get("Никаких.")["fail_reason"]
+
+
+def test_shifted_answer_lines_fail_the_whole_batch(tmp_path):
+    """Dilmur: translations stood one ID off ("Никаких." got the {fi} line's translation)."""
+    from lokingual.core.memory import FAILED, TranslationMemory
+    from lokingual.core.translator import REASON_SHIFTED, apply_response, make_batches
+    m = TranslationMemory(str(tmp_path / "m.sqlite"), "de")
+    srcs = ["Да.", "{fi}«Поддельные ID — редкая вещь.»", "Никаких.", "Пока."]
+    (b,) = make_batches(srcs, 2000)
+    ids = [i for i, *_ in b.items]
+    ans = ["Ja.", "Sicher nicht.", "{fi}«Gefälschte IDs sind selten.»", "Tschüss."]
+    ok, ref, bad = apply_response(b, "\n".join(f"{i}\t{a}" for i, a in zip(ids, ans)), m, "m")
+    assert (ok, bad) == (0, 4)
+    assert all(m.get(s)["fail_reason"] == REASON_SHIFTED for s in srcs)
+
+
+def test_aligned_answer_with_one_bad_line_is_not_shifted(tmp_path):
+    from lokingual.core.memory import TranslationMemory
+    from lokingual.core.translator import apply_response, make_batches
+    m = TranslationMemory(str(tmp_path / "m.sqlite"), "de")
+    srcs = ["Да.", "{fi}«Нет.»", "Пока."]
+    (b,) = make_batches(srcs, 2000)
+    ids = [i for i, *_ in b.items]
+    ok, ref, bad = apply_response(b, "\n".join(f"{i}\t{a}" for i, a in zip(ids, ["Ja.", "«Nein.»", "Tschüss."])), m, "m")
+    assert (ok, bad) == (2, 1)
+
+
+def test_one_dropped_code_next_to_a_similar_line_is_not_a_shift(tmp_path):
+    from lokingual.core.memory import TranslationMemory
+    from lokingual.core.translator import apply_response, make_batches
+    m = TranslationMemory(str(tmp_path / "m.sqlite"), "de")
+    srcs = ["{fi}«Старик кончает.»", "{fi}«Игрушка — бомба.»", "Ах…"]
+    (b,) = make_batches(srcs, 2000)
+    ids = [i for i, *_ in b.items]
+    ans = ["«Der Alte kommt.»", "{fi}«Das Spielzeug ist der Hammer.»", "Ah…"]
+    assert apply_response(b, "\n".join(f"{i}\t{a}" for i, a in zip(ids, ans)), m, "m") == (2, 0, 1)
