@@ -72,6 +72,12 @@ def _container(base):
     return {"__setstate__": setstate}
 
 
+class _FrozenType(type):
+    """Stub classes: a pickle must not change them (BUILD on the class object)."""
+    def __setattr__(cls, name, value):
+        raise pickle.UnpicklingError("forbidden class attribute assignment")
+
+
 _STUBS: dict[tuple[str, str], type] = {}
 _CONTAINERS = {"RevertableList": list, "RevertableDict": dict, "RevertableSet": set,
                "RevertableObject": None}
@@ -83,40 +89,80 @@ def _stub(mod: str, name: str) -> type:
     if cls is None:
         base = _CONTAINERS.get(name)
         if base is not None:
-            cls = type(name, (base,), {"_mod": mod, "_name": name, **_container(base)})
+            cls = _FrozenType(name, (base,), {"_mod": mod, "_name": name, **_container(base)})
         elif name == "PyExpr":
-            cls = type(name, (StrNode,), {"_mod": mod, "_name": name})
+            cls = _FrozenType(name, (StrNode,), {"_mod": mod, "_name": name})
         else:
-            cls = type(name, (Node,), {"_mod": mod, "_name": name})
+            cls = _FrozenType(name, (Node,), {"_mod": mod, "_name": name})
         _STUBS[key] = cls
     return cls
 
 
-def _newobj(cls, *args):
+class _Helper:
+    """A callable the pickle may name. Instances have no attributes a pickle could change (BUILD fails)."""
+    __slots__ = ("_fn",)
+
+    def __init__(self, fn):
+        object.__setattr__(self, "_fn", fn)
+
+    def __call__(self, *args, **kwargs):
+        return self._fn(*args, **kwargs)
+
+    def __setattr__(self, name, value):
+        raise pickle.UnpicklingError("forbidden attribute assignment")
+
+
+def _newobj_fn(cls, *args):
     if isinstance(cls, type) and issubclass(cls, (Node, StrNode, list, dict, set)):
         return cls.__new__(cls, *args) if issubclass(cls, StrNode) else cls.__new__(cls)
     raise pickle.UnpicklingError("forbidden __newobj__ target")
 
 
-def _reconstructor(cls, base, state=None):
-    if isinstance(cls, type) and issubclass(cls, (Node, StrNode)):
-        return cls.__new__(cls) if not issubclass(cls, StrNode) else cls.__new__(cls, state or "")
-    if isinstance(cls, type) and issubclass(cls, (list, dict, set)):
+def _reconstructor_fn(cls, base, state=None):
+    if isinstance(cls, type) and issubclass(cls, StrNode):
+        return cls.__new__(cls, state if isinstance(state, str) else "")
+    if isinstance(cls, type) and issubclass(cls, (Node, list, dict, set)):
         return cls.__new__(cls)
     raise pickle.UnpicklingError("forbidden _reconstructor target")
 
 
+def _guarded(t, *arg_types):
+    """``t()`` or ``t(x)`` with ``x`` of ``arg_types`` only – no ``bytes(2**40)``, no ``str(huge_graph)``."""
+    def make(*args):
+        if not args:
+            return t()
+        if len(args) == 1 and isinstance(args[0], arg_types):
+            return t(args[0])
+        raise pickle.UnpicklingError(f"forbidden call {t.__name__}{tuple(type(a).__name__ for a in args)}")
+    return _Helper(make)
+
+
+def _codecs_encode_fn(text, encoding="utf-8", errors="strict"):
+    """``_codecs.encode`` as protocol-2 pickles use it for ``bytes`` – latin-1 only."""
+    if not isinstance(text, str) or not isinstance(encoding, str) \
+            or encoding.replace("-", "").replace("_", "").lower() != "latin1":
+        raise pickle.UnpicklingError("forbidden _codecs.encode call")
+    return text.encode("latin-1")
+
+
+_newobj = _Helper(_newobj_fn)
+_reconstructor = _Helper(_reconstructor_fn)
+_codecs_encode = _Helper(_codecs_encode_fn)
+_SEQ = (list, tuple)
 _SAFE: dict[tuple[str, str], object] = {
-    ("collections", "OrderedDict"): collections.OrderedDict,
-    ("collections", "defaultdict"): collections.defaultdict,
+    ("collections", "OrderedDict"): _guarded(collections.OrderedDict, list, tuple, dict),
+    ("collections", "defaultdict"): _Helper(lambda *a: collections.defaultdict()),
     ("copy_reg", "_reconstructor"): _reconstructor,
     ("copyreg", "_reconstructor"): _reconstructor,
+    ("_codecs", "encode"): _codecs_encode,
 }
 for _m in ("builtins", "__builtin__"):
-    for _n, _t in (("list", list), ("dict", dict), ("tuple", tuple), ("set", set), ("frozenset", frozenset),
-                   ("str", str), ("unicode", str), ("bytes", bytes), ("int", int), ("long", int),
-                   ("float", float), ("bool", bool), ("complex", complex), ("object", object)):
-        _SAFE[(_m, _n)] = _t
+    for _n, _g in (("list", _guarded(list, *_SEQ)), ("tuple", _guarded(tuple, *_SEQ)),
+                   ("dict", _guarded(dict, dict)), ("set", _guarded(set, *_SEQ)),
+                   ("frozenset", _guarded(frozenset, *_SEQ)), ("bytes", _guarded(bytes, bytes)),
+                   ("object", object)):
+        _SAFE[(_m, _n)] = _g
+_INDEX_SAFE = {k: v for k, v in _SAFE.items() if k[1] in ("bytes", "list", "tuple", "dict", "encode")}
 
 
 class _SafeUnpickler(pickle.Unpickler):
@@ -131,18 +177,6 @@ class _SafeUnpickler(pickle.Unpickler):
                 raise pickle.UnpicklingError(f"forbidden class name {name!r}")
             return _stub(module, name)
         raise pickle.UnpicklingError(f"forbidden class {module}.{name}")
-
-
-def _codecs_encode(text, encoding="utf-8", errors="strict"):
-    """``_codecs.encode`` as protocol-2 pickles use it for ``bytes`` – latin-1 only."""
-    if not isinstance(text, str) or str(encoding).replace("-", "").replace("_", "").lower() not in ("latin1",):
-        raise pickle.UnpicklingError("forbidden _codecs.encode call")
-    return text.encode("latin-1")
-
-
-_SAFE[("_codecs", "encode")] = _codecs_encode
-_INDEX_SAFE = {k: v for k, v in _SAFE.items()
-               if k[1] in ("bytes", "str", "unicode", "int", "long", "list", "tuple", "dict", "encode")}
 
 
 class _IndexUnpickler(pickle.Unpickler):
@@ -198,60 +232,70 @@ def load_rpyc(data: bytes) -> list:
 
 
 # ----------------------------------------------------------------------------- archives
-def read_rpa_index(path: str) -> dict[str, tuple[int, int, bytes]]:
-    """``{name: (offset, length, prefix)}`` of an ``.rpa`` archive (RPA-2.0 / 3.x)."""
+MAX_INDEX = 64 * 1024 * 1024           # compressed .rpa index
+
+Segment = tuple[int, int, bytes]       # (offset, length, prefix)
+
+
+def read_rpa_index(path: str) -> dict[str, list[Segment]]:
+    """``{name: [(offset, length, prefix), …]}`` of an ``.rpa`` archive (RPA-2.0 / RPA-3.0)."""
     try:
         with open(path, "rb") as f:
-            header = f.readline(200)
-            parts = header.split()
-            if not parts or parts[0] not in (b"RPA-2.0", b"RPA-3.0", b"RPA-3.2"):
+            parts = f.readline(200).split()
+            if not parts or parts[0] not in (b"RPA-2.0", b"RPA-3.0"):
                 raise RpycError("unsupported archive format")
             offset = int(parts[1], 16)
-            key = 0
-            for sub in parts[2:]:
-                key ^= int(sub, 16)
+            key = int(parts[2], 16) if parts[0] == b"RPA-3.0" else 0
             f.seek(offset)
-            raw = _inflate(f.read())
+            compressed = f.read(MAX_INDEX + 1)
     except (OSError, IndexError, ValueError) as e:
         if isinstance(e, RpycError):
             raise
         raise RpycError(f"cannot read archive: {e}") from e
-    index = _unpickle(raw, _IndexUnpickler)
+    if len(compressed) > MAX_INDEX:
+        raise RpycError("archive index is too large")
+    index = _unpickle(_inflate(compressed), _IndexUnpickler)
     if not isinstance(index, dict):
         raise RpycError("unexpected archive index")
-    out: dict[str, tuple[int, int, bytes]] = {}
+    out: dict[str, list[Segment]] = {}
     for name, entries in index.items():
         if isinstance(name, bytes):
             name = name.decode("utf-8", "replace")
         if not isinstance(name, str) or not isinstance(entries, list) or not entries:
             continue
-        e = entries[0]
-        if not isinstance(e, (tuple, list)) or len(e) < 2:
-            continue
-        try:
-            off, length = int(e[0]) ^ key, int(e[1]) ^ key
-        except (TypeError, ValueError):
-            continue
-        prefix = e[2] if len(e) > 2 else b""
-        if isinstance(prefix, str):
-            prefix = prefix.encode("latin-1", "replace")
-        if not isinstance(prefix, bytes):
-            prefix = b""
-        out[name.replace("\\", "/")] = (off, length, prefix)
+        segments = []
+        for e in entries:
+            if not isinstance(e, (tuple, list)) or len(e) < 2:
+                segments = []
+                break
+            try:
+                off, length = int(e[0]) ^ key, int(e[1]) ^ key
+            except (TypeError, ValueError):
+                segments = []
+                break
+            prefix = e[2] if len(e) > 2 else b""
+            if isinstance(prefix, str):
+                prefix = prefix.encode("latin-1", "replace")
+            segments.append((off, length, prefix if isinstance(prefix, bytes) else b""))
+        if segments:
+            out[name.replace("\\", "/")] = segments
     return out
 
 
-def read_rpa_file(path: str, entry: tuple[int, int, bytes]) -> bytes:
-    off, length, prefix = entry
-    if off < 0 or length < len(prefix) or length > MAX_UNPACKED:
-        raise RpycError("bad archive entry")
+def read_rpa_file(path: str, segments: list[Segment]) -> bytes:
+    """One archived file: its segments joined (Ren'Py stores a prefix only for one-segment files)."""
+    out, total = [], 0
     try:
         with open(path, "rb") as f:
-            f.seek(off)
-            data = f.read(length - len(prefix))
+            for off, length, prefix in segments:
+                total += length
+                if off < 0 or length < len(prefix) or total > MAX_UNPACKED:
+                    raise RpycError("bad archive entry")
+                f.seek(off)                     # like Ren'Py's SubFile: the prefix counts towards length
+                out.append(prefix + f.read(length - len(prefix)))
     except OSError as e:
         raise RpycError(f"cannot read archive: {e}") from e
-    return prefix + data
+    return b"".join(out)
 
 
 # ----------------------------------------------------------------------------- walking
@@ -365,7 +409,7 @@ def encode_say_string(s: str) -> str:
     return "\"" + s + "\""
 
 
-def _arguments_code(args) -> str:
+def arguments_code(args) -> str:
     if not isinstance(args, Node):
         return ""
     d = args.__dict__
@@ -411,7 +455,7 @@ def say_code(node: Node, what: str) -> str:
         rv.append("id")
         rv.append(str(d["identifier"]))
     if d.get("arguments"):
-        code = _arguments_code(d["arguments"])
+        code = arguments_code(d["arguments"])
         if code:
             rv.append(code)
     if d.get("with_"):

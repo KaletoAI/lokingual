@@ -16,7 +16,8 @@ from lokingual.plugins.renpy.rpyc import RpycError, encode_say_string, load_rpyc
 
 # ------------------------------------------------------------------ fake Ren'Py classes
 def _fake_renpy():
-    """Classes named like Ren'Py's, so pickles reference ``renpy.ast.Say`` etc."""
+    """Classes named like Ren'Py's, pickled the way Ren'Py's are: protocol 2 (NEWOBJ opcode), node
+    state as ``(None, slots)``, ``PyCode`` state as a tuple, ``PyExpr`` via ``__getnewargs__``."""
     mod_ast = types.ModuleType("renpy.ast")
     mod_sl = types.ModuleType("renpy.sl2.slast")
 
@@ -24,31 +25,36 @@ def _fake_renpy():
         def __init__(self, **kw):
             self.__dict__.update(kw)
 
-        def __reduce_ex__(self, proto):
-            return (_newobj, (type(self),), (None, dict(self.__dict__)))
+        def __getstate__(self):
+            return (None, dict(self.__dict__))
 
-    def _newobj(cls, *a):
-        return cls.__new__(cls)
-
-    _newobj.__module__ = "renpy.ast"
-    _newobj.__qualname__ = _newobj.__name__ = "__newobj__"
-    mod_ast.__newobj__ = _newobj
     classes = {}
-    for name in ("Say", "TranslateSay", "Translate", "EndTranslate", "Menu", "Define", "UserStatement", "PyCode",
+    for name in ("Say", "TranslateSay", "Translate", "EndTranslate", "Menu", "Define", "UserStatement",
                  "Label", "TranslateString", "Init", "Python", "ArgumentInfo"):
         cls = type(name, (_N,), {"__module__": "renpy.ast", "__qualname__": name})
         setattr(mod_ast, name, cls)
         classes[name] = cls
+
+    class PyCode(_N):
+        def __getstate__(self):
+            return (1, self.source, ("game/x.rpy", 1), "exec", 3)
+
+    PyCode.__module__ = "renpy.ast"
+    PyCode.__qualname__ = "PyCode"
+    mod_ast.PyCode = PyCode
+    classes["PyCode"] = PyCode
     sl = type("SLDisplayable", (_N,), {"__module__": "renpy.sl2.slast", "__qualname__": "SLDisplayable"})
     mod_sl.SLDisplayable = sl
     classes["SLDisplayable"] = sl
 
     class PyExpr(str):
-        def __reduce_ex__(self, proto):
-            return (PyExpr, (str(self), "f.rpy", 1))
+        def __new__(cls, s, filename="f.rpy", linenumber=1):
+            self = str.__new__(cls, s)
+            self.filename, self.linenumber = filename, linenumber
+            return self
 
-        def __new__(cls, s, *a):
-            return str.__new__(cls, s)
+        def __getnewargs__(self):
+            return (str(self), self.filename, self.linenumber)
 
     PyExpr.__module__ = "renpy.ast"
     PyExpr.__qualname__ = "PyExpr"
@@ -95,9 +101,11 @@ def write_rpa(path, files: dict[str, bytes], key=0x42424242) -> None:
 
 
 def tsay(R, ident, who, what, lang=None, **kw):
-    return R.TranslateSay(identifier=ident, who=who, what=what, language=lang, attributes=None,
-                          temporary_attributes=None, interact=True, with_=None, arguments=None,
-                          explicit_identifier=False, alternate=None, filename="game/script.rpy", linenumber=3, **kw)
+    fields = dict(identifier=ident, who=who, what=what, language=lang, attributes=None, temporary_attributes=None,
+                  interact=True, with_=None, arguments=None, explicit_identifier=False, alternate=None,
+                  filename="game/script.rpy", linenumber=3)
+    fields.update(kw)
+    return R.TranslateSay(**fields)
 
 
 def make_game(tmp_path, R, *, in_archive=False, tl_german=False):
@@ -261,7 +269,7 @@ def test_build_refuses_foreign_file_and_uses_separate_language(tmp_path, R):
         p.build(inst, units, mods, Mem(), "../x", {}, "")
 
 
-def test_build_skips_identifier_or_statement_with_line_break(tmp_path, R):
+def test_build_skips_unsafe_identifier_and_statements(tmp_path, R):
     root = tmp_path / "G"
     (root / "game").mkdir(parents=True)
     (root / "renpy").mkdir()
@@ -277,8 +285,11 @@ def test_build_skips_identifier_or_statement_with_line_break(tmp_path, R):
     mods, units = _scan(p, inst)
     res = p.build(inst, units, mods, Mem(), "de", {}, "")
     text = open(res.output_path, encoding="utf-8").read()
-    assert "ok_2" in text and "ok_1" not in text and "bad" not in text
-    assert any("2 dialogue line(s)" in w for w in res.warnings)
+    assert "ok_2" in text and "bad" not in text
+    assert 'translate german ok_1:\n    "DE: Line two here."' in text          # the odd statement is left out
+    assert "init python" not in text.split("translate german", 1)[1]
+    assert any("1 dialogue line(s)" in w for w in res.warnings)
+    assert any("1 statement(s)" in w for w in res.warnings)
 
 
 def test_rpy_only_game_explains(tmp_path):
@@ -288,7 +299,7 @@ def test_rpy_only_game_explains(tmp_path):
     (root / "game" / "script.rpy").write_text('label start:\n    "Hi"\n')
     p = RenPyPlugin()
     inst = p.probe(str(root))
-    with pytest.raises(ValueError, match="start it once"):
+    with pytest.raises(ValueError, match="start the game once"):
         p.list_mods(inst, {})
 
 
@@ -314,3 +325,116 @@ def test_say_code_and_quoting(R):
                        identifier="lbl_1", explicit_identifier=True, with_="fade", arguments=None)
     assert say_code(s, 'Hi  "you"\\') == 'e a b @ c "Hi \\ \\"you\\"\\\\" nointeract id lbl_1 with fade'
     assert encode_say_string("a\nb") == '"a\\nb"'
+
+
+def _game_with(tmp_path, R, stmts, name="G"):
+    root = tmp_path / name
+    (root / "game").mkdir(parents=True)
+    (root / "renpy").mkdir()
+    (root / "game" / "s.rpyc").write_bytes(rpyc_bytes(stmts))
+    return root
+
+
+def test_strings_block_is_python_literal(tmp_path, R):
+    """``translate strings`` values are evaluated as Python: a double space must stay a double space."""
+    import ast
+    root = _game_with(tmp_path, R, [R.Menu(items=[("Save  game\\now", "True", [])])])
+    p = RenPyPlugin()
+    inst = p.probe(str(root))
+    mods, units = _scan(p, inst)
+    res = p.build(inst, units, mods, Mem({"Save  game\\now": "Spiel  speichern\tjetzt"}), "de", {}, "")
+    lines = open(res.output_path, encoding="utf-8").read().splitlines()
+    old = next(line for line in lines if line.startswith("    old "))
+    new = next(line for line in lines if line.startswith("    new "))
+    assert ast.literal_eval(old[8:]) == "Save  game\\now"
+    assert ast.literal_eval(new[8:]) == "Spiel  speichern\tjetzt"
+
+
+def test_archive_precedence_and_nested_archives(tmp_path, R):
+    root = tmp_path / "G"
+    game = root / "game"
+    (game / "extras").mkdir(parents=True)
+    (root / "renpy").mkdir()
+    write_rpa(game / "archive.rpa", {"s.rpyc": rpyc_bytes([tsay(R, "a_1", None, "Old text here.")])})
+    write_rpa(game / "patch.rpa", {"s.rpyc": rpyc_bytes([tsay(R, "a_2", None, "Patched text here.")])})
+    write_rpa(game / "extras" / "unused.rpa", {"u.rpyc": rpyc_bytes([tsay(R, "u_1", None, "Never loaded.")])})
+    p = RenPyPlugin()
+    _mods, units = _scan(p, p.probe(str(root)))
+    assert [u.key for u in units["dialogue"]] == ["a_2"]           # Ren'Py: the last archive wins
+
+
+def test_stale_rpyc_is_left_out(tmp_path, R):
+    import hashlib
+    root = _game_with(tmp_path, R, [tsay(R, "s_1", None, "Compiled line here.")])
+    rpyc = root / "game" / "s.rpyc"
+    (root / "game" / "s.rpy").write_text('label start:\n    "Compiled line here."\n')
+    rpyc.write_bytes(rpyc.read_bytes() + hashlib.md5((root / "game" / "s.rpy").read_bytes()).digest())
+    p = RenPyPlugin()
+    assert [u.key for u in _scan(p, p.probe(str(root)))[1]["dialogue"]] == ["s_1"]
+    (root / "game" / "s.rpy").write_text('label start:\n    "Edited line."\n')   # Ren'Py would recompile
+    p = RenPyPlugin()
+    with pytest.raises(ValueError, match="start the game once"):
+        p.list_mods(p.probe(str(root)), {})
+
+
+def test_shipped_language_detection(tmp_path, R):
+    # a tl folder with only .rpy files, and a translate block inside the main scripts
+    root = _game_with(tmp_path, R, [tsay(R, "x_1", None, "Hello there."),
+                                    R.TranslateString(language="french", old="Hello there.", new="Salut.")])
+    (root / "game" / "tl" / "german").mkdir(parents=True)
+    (root / "game" / "tl" / "german" / "s.rpy").write_text("translate german strings:\n")
+    p = RenPyPlugin()
+    inst = p.probe(str(root))
+    assert p.source_languages(inst) == ["Original"]                  # nothing compiled to read from
+    mods, units = _scan(p, inst)
+    assert "german_lokingual" in p.build(inst, units, mods, Mem(), "de", {}, "").output_path
+    assert "french_lokingual" in p.build(inst, units, mods, Mem(), "fr", {}, "").output_path
+
+
+def test_unicode_identifier(tmp_path, R):
+    root = _game_with(tmp_path, R, [tsay(R, "начало_1a2b3c4d", None, "Привет, мир!")])
+    p = RenPyPlugin()
+    inst = p.probe(str(root))
+    mods, units = _scan(p, inst)
+    res = p.build(inst, units, mods, Mem(), "de", {}, "")
+    assert "translate german начало_1a2b3c4d:" in open(res.output_path, encoding="utf-8").read()
+    assert not res.warnings
+
+
+def test_unsafe_say_parts_are_not_copied(tmp_path, R):
+    root = _game_with(tmp_path, R, [
+        tsay(R, "w_1", '$ renpy.notify("x") #', "Who is code."),
+        tsay(R, "w_2", "e", "With is code.", with_='renpy.notify("x")'),
+        tsay(R, "w_3", "e", "Fine line here.", with_="Dissolve(0.5)"),
+    ])
+    p = RenPyPlugin()
+    inst = p.probe(str(root))
+    mods, units = _scan(p, inst)
+    res = p.build(inst, units, mods, Mem(), "de", {}, "")
+    text = open(res.output_path, encoding="utf-8").read()
+    assert 'e "DE: Fine line here." with Dissolve(0.5)' in text
+    assert "w_1" not in text and "w_2" not in text and "notify" not in text
+
+
+def test_multi_segment_archive_entry(tmp_path):
+    from lokingual.plugins.renpy.rpyc import read_rpa_file
+    arc = tmp_path / "a.rpa"
+    key = 0x1234
+    body = b"hello world"
+    idx = {"x.rpyc": [(34 ^ key, 5 ^ key), ((34 + 5) ^ key, 6 ^ key)]}
+    arc.write_bytes(b"RPA-3.0 %016x %08x\n" % (34 + len(body), key) + body + zlib.compress(pickle.dumps(idx, 2)))
+    index = read_rpa_index(str(arc))
+    assert read_rpa_file(str(arc), index["x.rpyc"]) == b"hello world"
+
+
+@pytest.mark.parametrize("payload", [
+    b"\x80\x02c__builtin__\nbytes\nJ\x00\x00\x00\x08\x85R.",                 # bytes(2**27)
+    b"\x80\x02c__builtin__\nlist\nc__builtin__\nbytes\nK\x10\x85R\x85R.",      # list(bytes(16))
+    b"\x80\x02c__builtin__\nstr\nK\x01\x85R.",                                 # str(1)
+    b"\x80\x02ccopyreg\n_reconstructor\n}X\x01\x00\x00\x00aK\x01sb.",         # BUILD on a helper
+    b"\x80\x02crenpy.ast\nSay\n}X\x01\x00\x00\x00aK\x01sb.",                  # BUILD on a stub class
+])
+def test_unpickler_refuses_gadgets(payload):
+    from lokingual.plugins.renpy.rpyc import _unpickle
+    with pytest.raises(RpycError):
+        _unpickle(payload)
