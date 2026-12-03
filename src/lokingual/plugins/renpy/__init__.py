@@ -15,16 +15,19 @@ import os
 import re
 import shutil
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 
 from ...core.fsutil import atomic_write_text, long_path
 from ...core.memory import TranslationMemory
 from ...core.units import ModInfo, TextUnit, is_translatable
 from ..base import BuildResult, GameInstall, GamePlugin, free_path, inside
+from . import isolate
+from .isolate import ScanError
 from .rpyc import (
     Node,
     RpycError,
     arguments_code,
+    say_fields,
     character_name,
     encode_say_string,
     iter_nodes,
@@ -94,8 +97,8 @@ class Dialogue:
     speaker: str
     file: str
     line: int
-    block: list                     # statements of the translate block (Say / UserStatement nodes)
-    say: Node
+    say: dict                       # rpyc.say_fields() of the say statement
+    block: list                     # the translate block: ["say", None] / ["user", line] / ["other", None]
 
 
 @dataclass
@@ -107,7 +110,8 @@ class GameData:
     errors: list[str] = field(default_factory=list)
     loose_rpy_only: list[str] = field(default_factory=list)
     stale: list[str] = field(default_factory=list)              # .rpyc older than its .rpy
-    languages: set[str] = field(default_factory=set)            # translate <lang> … in the main scripts
+    languages: list[str] = field(default_factory=list)          # translate <lang> … in the main scripts
+    tl_archived: list[str] = field(default_factory=list)        # tl/<lang>/… inside top-level archives
 
 
 @dataclass
@@ -170,30 +174,32 @@ def _safe_expr(code: str) -> bool:
     return True
 
 
-def _safe_say(say: Node) -> bool:
-    """The say statement's own parts (speaker, attributes, ``with``, arguments) are plain enough to
-    copy into the translation file."""
-    d = say.__dict__
-    who = d.get("who")
+def _safe_say(fields: dict) -> bool:
+    """The say statement's own parts (speaker, attributes, ``with``, arguments, ``id``) are plain
+    enough to copy into the translation file (``fields``: rpyc.say_fields())."""
+    if not isinstance(fields, dict) or fields.get("invalid") is not False:
+        return False
+    who = fields.get("who")
     if who is not None:
-        if not isinstance(who, str):
+        if not isinstance(who, str) or len(who) > 300:
             return False
         lit = literal(who)
         if not (_DOTTED_RE.fullmatch(who.strip()) or (lit is not None and not _LINE_BREAK_RE.search(who))):
             return False
     for key in ("attributes", "temporary_attributes"):
-        attrs = d.get(key)
-        if attrs is not None and not (isinstance(attrs, (tuple, list))
+        attrs = fields.get(key)
+        if attrs is not None and not (isinstance(attrs, list)
                                       and all(isinstance(a, str) and _ATTRIBUTE_RE.fullmatch(a) for a in attrs)):
             return False
-    if d.get("with_") is not None and not _safe_expr(d.get("with_")):
+    if fields.get("with") is not None and not _safe_expr(fields.get("with")):
         return False
-    if d.get("arguments") is not None:
-        code = arguments_code(d["arguments"])
-        if not code or not _safe_expr("f" + code):
-            return False
-    ident = d.get("identifier")
+    if fields.get("arguments") is not None and not (isinstance(fields["arguments"], str)
+                                                    and _safe_expr("f" + fields["arguments"])):
+        return False
+    ident = fields.get("id")
     if ident is not None and not (isinstance(ident, str) and _IDENT_RE.fullmatch(ident)):
+        return False
+    if not isinstance(fields.get("interact"), bool):
         return False
     return True
 
@@ -373,8 +379,9 @@ def load_game(root: str) -> GameData:
         for node in iter_nodes(stmts):
             kind = node._name
             d = node.__dict__
-            if kind.startswith("Translate") and isinstance(d.get("language"), str):
-                data.languages.add(d["language"])
+            if kind.startswith("Translate") and isinstance(d.get("language"), str) \
+                    and d["language"] not in data.languages:
+                data.languages.append(str(d["language"]))
             if kind in ("Translate", "TranslateSay") and d.get("language") is None:
                 if kind == "Translate":
                     block = list(d.get("block") or [])
@@ -394,21 +401,29 @@ def load_game(root: str) -> GameData:
                     lit = literal(who)
                     if lit and lit.strip():
                         data.strings.setdefault(lit, "name")
-                src_file = d.get("filename") if isinstance(d.get("filename"), str) else name
-                line_no = d.get("linenumber") if isinstance(d.get("linenumber"), int) else 0
-                data.dialogue.append(Dialogue(ident, what, speaker, src_file, line_no,
-                                              block, say))
+                src_file = str(d["filename"]) if isinstance(d.get("filename"), str) else name
+                line_no = d["linenumber"] if type(d.get("linenumber")) is int else 0
+                plain_block = []
+                for n in block:
+                    if n is say:
+                        plain_block.append(["say", None])
+                    elif isinstance(n, Node) and n._name == "UserStatement" and isinstance(n.__dict__.get("line"), str):
+                        plain_block.append(["user", str(n.__dict__["line"])])
+                    else:
+                        plain_block.append(["other", None])
+                data.dialogue.append(Dialogue(str(ident), str(what), speaker, src_file, line_no,
+                                              say_fields(say), plain_block))
                 if what not in data.context and prev:
-                    data.context[what] = prev
+                    data.context[str(what)] = prev
                 line = _plain(what)
                 if line:
                     prev = f"{speaker}: {line}" if speaker else line
             elif kind == "Menu":
                 for item in d.get("items") or []:
                     if isinstance(item, (tuple, list)) and item and isinstance(item[0], str) and item[0].strip():
-                        data.strings.setdefault(item[0], "menu")
+                        data.strings.setdefault(str(item[0]), "menu")
                         if prev and item[0] not in data.context:
-                            data.context[item[0]] = prev
+                            data.context[str(item[0])] = prev
         for s in iter_strings(stmts):
             if "_(" in s:
                 for val in underscore_strings(s):
@@ -416,6 +431,7 @@ def load_game(root: str) -> GameData:
                         data.strings.setdefault(val, "ui")
     compiled = {name for name, _s, _l in sources}
     data.loose_rpy_only = [r for r in _loose_rpy_without_rpyc(root) if r + "c" not in compiled]
+    data.tl_archived = _archived_tl_languages(root)
     return data
 
 
@@ -434,16 +450,16 @@ def load_tl(root: str, lang: str) -> TlData:
             if node._name == "TranslateSay":
                 what = d.get("what")
                 if isinstance(d.get("identifier"), str) and isinstance(what, str):
-                    tl.dialogue.setdefault(d["identifier"], what)
+                    tl.dialogue.setdefault(str(d["identifier"]), str(what))
             elif node._name == "Translate":
                 say = _last_say(d.get("block"))
                 what = say.__dict__.get("what") if say is not None else None
                 if isinstance(d.get("identifier"), str) and isinstance(what, str):
-                    tl.dialogue.setdefault(d["identifier"], what)
+                    tl.dialogue.setdefault(str(d["identifier"]), str(what))
             elif node._name == "TranslateString":
                 old, new = d.get("old"), d.get("new")
                 if isinstance(old, str) and isinstance(new, str):
-                    tl.strings.setdefault(old, new)
+                    tl.strings.setdefault(str(old), str(new))
     return tl
 
 
@@ -455,14 +471,34 @@ def _is_ours(path: str) -> bool:
         return False
 
 
-def tl_languages(root: str, *, with_source: bool = False) -> list[str]:
-    """Languages the game ships in ``game/tl`` (compiled, loose or in archives), without Lokingual's
-    own. ``with_source=True`` also counts folders that hold only ``.rpy`` files."""
+def _archived_tl_languages(root: str) -> list[str]:
+    """Languages with scripts below ``tl/`` inside the top-level archives (reads archive indexes:
+    run it in the isolated reader only)."""
     game = _game_dir(root)
     langs: set[str] = set()
+    for arc in sorted(f for f in _listdir(game) if f.lower().endswith(".rpa")):
+        path = os.path.join(game, arc)
+        if os.path.islink(path) or not os.path.isfile(path):
+            continue
+        try:
+            for name in read_rpa_index(path):
+                parts = name.split("/")
+                if len(parts) > 2 and parts[0] == "tl" and parts[1] != "None" and name.endswith(_SCRIPT_EXTS) \
+                        and _LANG_NAME_RE.fullmatch(parts[1]):
+                    langs.add(str(parts[1]))
+        except RpycError:
+            continue
+    return sorted(langs, key=str.casefold)
+
+
+def tl_languages(root: str, archived=(), *, with_source: bool = False) -> list[str]:
+    """Languages the game ships in ``game/tl`` – loose files plus ``archived`` (from the scan) –
+    without Lokingual's own. ``with_source=True`` also counts folders that hold only ``.rpy`` files."""
+    game = _game_dir(root)
+    langs: set[str] = set(archived)
     tl_dir = os.path.join(game, "tl")
     if os.path.isdir(tl_dir):
-        for entry in sorted(os.listdir(tl_dir)):
+        for entry in sorted(_listdir(tl_dir)):
             folder = os.path.join(tl_dir, entry)
             if entry == "None" or not os.path.isdir(folder) or not _LANG_NAME_RE.fullmatch(entry):
                 continue
@@ -470,19 +506,6 @@ def tl_languages(root: str, *, with_source: bool = False) -> list[str]:
             files = [f for _d, _s, fs in os.walk(folder) for f in fs if f.endswith(exts)]
             if any(f not in ("lokingual.rpyc", OUTPUT_NAME) for f in files):
                 langs.add(entry)
-    try:
-        archives = [os.path.join(game, f) for f in os.listdir(game) if f.lower().endswith(".rpa")]
-    except OSError:
-        archives = []
-    for arc in archives:
-        try:
-            for name in read_rpa_index(arc):
-                parts = name.split("/")
-                if len(parts) > 2 and parts[0] == "tl" and parts[1] != "None" and name.endswith(_SCRIPT_EXTS) \
-                        and _LANG_NAME_RE.fullmatch(parts[1]):
-                    langs.add(parts[1])
-        except RpycError:
-            continue
     return sorted(langs, key=str.casefold)
 
 
@@ -575,7 +598,8 @@ _CONFIG_NAME_RE = re.compile(r"""^\s*define\s+config\.name\s*=\s*(?:_\(\s*)?(u?"
 
 
 def _quick_title(root: str) -> str:
-    """``config.name`` from ``game/options.rpy`` or ``options.rpyc`` (cheap: one small file)."""
+    """``config.name`` from ``game/options.rpy`` (text only: compiled scripts are read only by the
+    isolated reader; the scan replaces the title with the one from the scripts)."""
     game = _game_dir(root)
     try:
         with open(os.path.join(game, "options.rpy"), encoding="utf-8-sig", errors="replace") as f:
@@ -584,20 +608,75 @@ def _quick_title(root: str) -> str:
             return literal(m.group(1)).strip()
     except OSError:
         pass
-    try:
-        if os.path.getsize(os.path.join(game, "options.rpyc")) > 4 * 1024 * 1024:
-            return ""
-        stmts = load_rpyc(_read_file(os.path.join(game, "options.rpyc")))
-    except (OSError, RpycError):
-        return ""
-    for node in iter_nodes(stmts):
-        d = node.__dict__
-        if node._name == "Define" and d.get("store") == "store.config" and d.get("varname") == "name":
-            src = python_source(d.get("code"))
-            vals = underscore_strings(src) or ([literal(src)] if literal(src) else [])
-            if vals and vals[0].strip():
-                return vals[0].strip()
     return ""
+
+
+# ============================================================================ isolation
+def _isolated_task(task: str, *args):
+    """Runs in the reader process (see ``isolate.py``): plain JSON-able results only."""
+    if task == "game":
+        return asdict(load_game(args[0]))
+    if task == "tl":
+        return asdict(load_tl(args[0], args[1]))
+    raise ValueError(f"unknown task {task!r}")
+
+
+def _str_dict(value) -> dict[str, str]:
+    if not isinstance(value, dict):
+        return {}
+    return {k: v for k, v in value.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def _str_list(value) -> list[str]:
+    return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
+
+
+def _game_from_json(raw) -> GameData:
+    if not isinstance(raw, dict):
+        raise ScanError("The script reader sent an unexpected answer.")
+    data = GameData(strings=_str_dict(raw.get("strings")), context=_str_dict(raw.get("context")),
+                    title=raw.get("title") if isinstance(raw.get("title"), str) else "",
+                    errors=_str_list(raw.get("errors")), loose_rpy_only=_str_list(raw.get("loose_rpy_only")),
+                    stale=_str_list(raw.get("stale")), languages=_str_list(raw.get("languages")),
+                    tl_archived=_str_list(raw.get("tl_archived")))
+    for d in raw.get("dialogue") or []:
+        if not isinstance(d, dict):
+            continue
+        ident, what, say, block = d.get("identifier"), d.get("what"), d.get("say"), d.get("block")
+        if not (isinstance(ident, str) and isinstance(what, str) and isinstance(say, dict)
+                and isinstance(block, list)):
+            continue
+        data.dialogue.append(Dialogue(ident, what, d.get("speaker") if isinstance(d.get("speaker"), str) else "",
+                                      d.get("file") if isinstance(d.get("file"), str) else "",
+                                      d.get("line") if type(d.get("line")) is int else 0, say, block))
+    return data
+
+
+def _tl_from_json(raw) -> TlData:
+    if not isinstance(raw, dict):
+        raise ScanError("The script reader sent an unexpected answer.")
+    return TlData(dialogue=_str_dict(raw.get("dialogue")), strings=_str_dict(raw.get("strings")))
+
+
+_SIG_EXTS = (".rpy", ".rpyc", ".rpa")
+
+
+def _signature(root: str) -> tuple:
+    """Names, sizes and times of the files a scan reads – without reading them."""
+    game = _game_dir(root)
+    out = []
+    for dirpath, dirnames, filenames in os.walk(game):
+        if os.path.normcase(os.path.realpath(dirpath)) == os.path.normcase(os.path.realpath(game)):
+            dirnames[:] = [d for d in dirnames if d not in ("saves", "cache", "__pycache__")]
+        for fn in filenames:
+            if not fn.lower().endswith(_SIG_EXTS) or fn in (OUTPUT_NAME, OUTPUT_NAME + "c"):
+                continue
+            try:
+                st = os.stat(os.path.join(dirpath, fn))
+            except OSError:
+                continue
+            out.append((os.path.relpath(os.path.join(dirpath, fn), game), st.st_size, st.st_mtime_ns))
+    return tuple(sorted(out))
 
 
 # ============================================================================ plugin
@@ -614,26 +693,28 @@ class RenPyPlugin(GamePlugin):
 
     # ------------------------------------------------------------- cached parsing
     def _game(self, install: GameInstall) -> GameData:
-        sig = tuple(s for _n, s, _l in _script_sources(install.path))
+        """The parsed game, read in the isolated reader process (cached until a script file changes)."""
+        sig = _signature(install.path)
         hit = self._cache.get(install.path)
         if hit and hit[0] == sig:
             return hit[1]
-        data = load_game(install.path)
+        data = _game_from_json(isolate.run("game", install.path))
         self._cache[install.path] = (sig, data)
         return data
 
     def _tl(self, install: GameInstall, lang: str) -> TlData:
-        sig = tuple(s for _n, s, _l in _script_sources(install.path, lang))
+        sig = _signature(install.path)
         hit = self._tl_cache.get((install.path, lang))
         if hit and hit[0] == sig:
             return hit[1]
-        data = load_tl(install.path, lang)
+        data = _tl_from_json(isolate.run("tl", install.path, lang))
         self._tl_cache[(install.path, lang)] = (sig, data)
         return data
 
     # ------------------------------------------------------------- languages
     def source_languages(self, install: GameInstall) -> list[str]:
-        return [ORIGINAL, *[l for l in tl_languages(install.path) if not self._is_own_language(install, l)]]
+        archived = self._game(install).tl_archived
+        return [ORIGINAL, *[l for l in tl_languages(install.path, archived) if not self._is_own_language(install, l)]]
 
     def _chosen_source(self, install: GameInstall, settings: dict | None) -> str:
         req = str((settings or {}).get("source_language") or "").strip()
@@ -784,7 +865,9 @@ class RenPyPlugin(GamePlugin):
         name = self.languages.get(lang)
         if not name:
             raise ValueError(f"{self.name} has no language {lang!r}")
-        in_tl = name in tl_languages(install.path, with_source=True) and not self._is_own_language(install, name)
+        archived = self._game(install).tl_archived
+        in_tl = name in tl_languages(install.path, archived, with_source=True) \
+            and not self._is_own_language(install, name)
         if in_tl or name in self._game(install).languages:
             alt = f"{name}_lokingual"
             return alt, [f"The game already has its own '{name}' translation. Lokingual's translation is "
@@ -834,11 +917,12 @@ class RenPyPlugin(GamePlugin):
                 skipped += 1
                 continue
             block = []
-            for n in d.block:
-                if n is d.say:
-                    block.append(say_code(n, _clean_translation(dst)))
-                elif isinstance(n, Node) and n._name == "UserStatement" and _safe_user_line(n.__dict__.get("line")):
-                    block.append(n.__dict__["line"].strip())
+            for entry in d.block:
+                kind, line = (entry + [None, None])[:2] if isinstance(entry, list) else (None, None)
+                if kind == "say":
+                    block.append(say_code(d.say, _clean_translation(dst)))
+                elif kind == "user" and _safe_user_line(line):
+                    block.append(line.strip())
                 else:
                     omitted += 1
             if any(_LINE_BREAK_RE.search(b) for b in block):

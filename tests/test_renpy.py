@@ -321,9 +321,11 @@ def test_unpickler_refuses_code(tmp_path):
 
 
 def test_say_code_and_quoting(R):
+    from lokingual.plugins.renpy.rpyc import say_fields
     s = R.TranslateSay(who="e", what="x", attributes=("a", "b"), temporary_attributes=("c",), interact=False,
                        identifier="lbl_1", explicit_identifier=True, with_="fade", arguments=None)
-    assert say_code(s, 'Hi  "you"\\') == 'e a b @ c "Hi \\ \\"you\\"\\\\" nointeract id lbl_1 with fade'
+    node = load_rpyc(rpyc_bytes([s]))[0]
+    assert say_code(say_fields(node), 'Hi  "you"\\') == 'e a b @ c "Hi \\ \\"you\\"\\\\" nointeract id lbl_1 with fade'
     assert encode_say_string("a\nb") == '"a\\nb"'
 
 
@@ -438,3 +440,29 @@ def test_unpickler_refuses_gadgets(payload):
     from lokingual.plugins.renpy.rpyc import _unpickle
     with pytest.raises(RpycError):
         _unpickle(payload)
+
+
+def _crashing_pickle(depth=3_000_000) -> bytes:
+    """A dict whose key is a tuple nested ``depth`` times: hashing it overflows CPython's C stack."""
+    return b"\x80\x02}" + b")" + b"\x85" * depth + b"K\x01s."
+
+
+def test_crashing_script_does_not_take_lokingual_down(tmp_path, R):
+    root = tmp_path / "G"
+    (root / "game").mkdir(parents=True)
+    (root / "renpy").mkdir()
+    raw = zlib.compress(_crashing_pickle())
+    (root / "game" / "s.rpyc").write_bytes(b"RENPY RPC2" + struct.pack("<III", 1, 34, len(raw))
+                                           + struct.pack("<III", 0, 0, 0) + raw)
+    p = RenPyPlugin()
+    with pytest.raises(ValueError, match="crashed|failed"):
+        p.list_mods(p.probe(str(root)), {})
+    assert p.probe(str(root)) is not None                       # still here
+
+
+def test_reader_time_limit(tmp_path, R):
+    from lokingual.plugins.renpy import isolate
+    root = make_game(tmp_path, R)
+    with pytest.raises(isolate.ScanError, match="longer than"):
+        isolate.run("game", str(root), timeout=0.001)
+    assert isolate.run("game", str(root))["title"] == "My Visual Novel"

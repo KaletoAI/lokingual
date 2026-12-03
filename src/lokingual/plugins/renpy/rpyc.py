@@ -38,9 +38,9 @@ class Node:
                 and (state[1] is None or isinstance(state[1], dict)):
             for part in state:
                 if part:
-                    self.__dict__.update({str(k): v for k, v in part.items()})
+                    self.__dict__.update({str(k): v for k, v in part.items() if isinstance(k, str)})
         elif isinstance(state, dict):
-            self.__dict__.update({str(k): v for k, v in state.items()})
+            self.__dict__.update({str(k): v for k, v in state.items() if isinstance(k, str)})
         else:
             self._state = state
 
@@ -410,55 +410,103 @@ def encode_say_string(s: str) -> str:
 
 
 def arguments_code(args) -> str:
+    """``(…)`` of an ``ArgumentInfo`` (``ArgumentInfo.get_code``); ``""`` when a part is not a string."""
     if not isinstance(args, Node):
         return ""
     d = args.__dict__
     items = d.get("arguments") or []
-    starred = set(d.get("starred_indexes") or ())
-    dstarred = set(d.get("doublestarred_indexes") or ())
+    starred = d.get("starred_indexes") or ()
+    dstarred = d.get("doublestarred_indexes") or ()
+    if not isinstance(items, list) or not isinstance(starred, (set, list, tuple, frozenset)) \
+            or not isinstance(dstarred, (set, list, tuple, frozenset)):
+        return ""
     parts = []
     for i, item in enumerate(items):
         if not isinstance(item, (tuple, list)) or len(item) != 2:
-            continue
+            return ""
         keyword, expr = item
+        if not isinstance(expr, str) or (keyword is not None and not isinstance(keyword, str)):
+            return ""
+        expr = str(expr)
         if i in starred:
-            parts.append("*" + str(expr))
+            parts.append("*" + expr)
         elif i in dstarred:
-            parts.append("**" + str(expr))
+            parts.append("**" + expr)
         elif keyword is not None:
             parts.append(f"{keyword}={expr}")
         else:
-            parts.append(str(expr))
-    if d.get("extrapos"):
-        parts.append("*" + str(d["extrapos"]))
-    if d.get("extrakw"):
-        parts.append("**" + str(d["extrakw"]))
+            parts.append(expr)
+    for key, star in (("extrapos", "*"), ("extrakw", "**")):
+        v = d.get(key)
+        if v:
+            if not isinstance(v, str):
+                return ""
+            parts.append(star + str(v))
     return "(" + ", ".join(parts) + ")"
 
 
-def say_code(node: Node, what: str) -> str:
-    """A say statement like ``node`` but with the text ``what`` (``Say.get_code``)."""
+def _plain_str(value) -> str | None:
+    return str(value) if isinstance(value, str) else None
+
+
+def say_fields(node: Node) -> dict:
+    """The parts of a say statement as plain data (JSON-safe): ``who``, ``attributes``,
+    ``temporary_attributes``, ``interact``, ``id`` (only when the script wrote ``id …``),
+    ``arguments`` (code), ``with``. ``invalid`` is True when a part has an unexpected type."""
     d = node.__dict__
-    rv: list[str] = []
-    if d.get("who"):
-        rv.append(str(d["who"]))
-    if d.get("attributes") is not None:
-        rv.extend(str(a) for a in d["attributes"])
-    if d.get("temporary_attributes"):
-        rv.append("@")
-        rv.extend(str(a) for a in d["temporary_attributes"])
-    rv.append(encode_say_string(what))
-    if d.get("interact") is False:
-        rv.append("nointeract")
+    out: dict = {"invalid": False}
+
+    def text(key):
+        v = d.get(key)
+        if v is not None and not isinstance(v, str):
+            out["invalid"] = True
+        return _plain_str(v)
+
+    def words(key):
+        v = d.get(key)
+        if v is None:
+            return None
+        if not isinstance(v, (tuple, list)) or not all(isinstance(a, str) for a in v):
+            out["invalid"] = True
+            return None
+        return [str(a) for a in v]
+
+    out["who"] = text("who")
+    out["attributes"] = words("attributes")
+    out["temporary_attributes"] = words("temporary_attributes")
+    out["interact"] = d.get("interact") is not False
     explicit = d.get("explicit_identifier")
-    if d.get("identifier") and (explicit or (explicit is None and node._name == "Say")):
-        rv.append("id")
-        rv.append(str(d["identifier"]))
-    if d.get("arguments"):
+    ident = text("identifier")
+    out["id"] = ident if ident and (explicit or (explicit is None and node._name == "Say")) else None
+    out["with"] = text("with_")
+    out["arguments"] = None
+    if d.get("arguments") is not None:
         code = arguments_code(d["arguments"])
         if code:
-            rv.append(code)
-    if d.get("with_"):
-        rv.append("with")
-        rv.append(str(d["with_"]))
+            out["arguments"] = code
+        else:
+            out["invalid"] = True
+    return out
+
+
+def say_code(fields: dict, what: str) -> str:
+    """A say statement with the parts ``fields`` (see :func:`say_fields`) and the text ``what``
+    (``Say.get_code``)."""
+    rv: list[str] = []
+    if fields.get("who"):
+        rv.append(fields["who"])
+    if fields.get("attributes") is not None:
+        rv.extend(fields["attributes"])
+    if fields.get("temporary_attributes"):
+        rv.append("@")
+        rv.extend(fields["temporary_attributes"])
+    rv.append(encode_say_string(what))
+    if fields.get("interact") is False:
+        rv.append("nointeract")
+    if fields.get("id"):
+        rv += ["id", fields["id"]]
+    if fields.get("arguments"):
+        rv.append(fields["arguments"])
+    if fields.get("with"):
+        rv += ["with", fields["with"]]
     return " ".join(rv)
