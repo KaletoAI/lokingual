@@ -101,8 +101,13 @@ def _strip_codes(text: str) -> str:
     return _WS_RE.sub(" ", _STRIP_CODE_RE.sub("", text)).strip()
 
 
+# Inside a name: a code written with an escaped backslash (``\\c[30]``, the game shows it literally)
+# counts as one code, so it does not leave ``c[30]`` behind in the plain name.
+_NAME_CODE_RE = re.compile(r"\\\\[A-Za-z]+\[\d+\]|" + _STRIP_CODE_RE.pattern)
+
+
 def _plain_name(content: str) -> str:
-    return _STRIP_CODE_RE.sub("", content).strip()
+    return _NAME_CODE_RE.sub("", content).strip()
 
 
 def split_name_window(raw: str) -> tuple[str, str, str] | None:
@@ -138,7 +143,7 @@ def render_name_window(prefix_raw: str, name_plain: str, new_name: str) -> str:
     inner = m.group(1)
     parts: list[tuple[bool, str]] = []
     pos = 0
-    for cm in _STRIP_CODE_RE.finditer(inner):
+    for cm in _NAME_CODE_RE.finditer(inner):
         if cm.start() > pos:
             parts.append((False, inner[pos : cm.start()]))
         parts.append((True, cm.group(0)))

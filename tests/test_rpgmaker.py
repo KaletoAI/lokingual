@@ -2767,3 +2767,12 @@ def test_migrate_speaker_name_left_untranslated_returns_none():
     legacy = encode("\\n<Лира>Привет!")
     assert plugin.migrate_translation(u, legacy, encode("\\n<Лира>Hallo!")) is None
     assert plugin.migrate_translation(u, legacy, encode("\\n<Lira>Hallo!")) == "Lira"
+
+
+def test_name_window_escaped_backslash_codes_are_not_part_of_the_name():
+    from lokingual.plugins.rpgmaker import render_name_window, split_name_window
+
+    prefix, name, rest = split_name_window("\\nr<\\\\c[30]Лира\\\\c[0]>Вот.")
+    assert name == "Лира"
+    assert rest == "Вот."
+    assert render_name_window(prefix, name, "Lira") == "\\nr<\\\\c[30]Lira\\\\c[0]>"
