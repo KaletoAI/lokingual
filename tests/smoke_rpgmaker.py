@@ -66,6 +66,7 @@ def main(argv: list[str]) -> int:
     except ValueError as exc:
         src_en = f"<error: {exc}>"
     print(f"Source language (English name): {src_en}")
+    print(f"Word wrap plugin: {plugin.word_wrap_info(inst) or '-'}")
     print()
 
     mods = plugin.list_mods(inst, settings)

@@ -14,7 +14,7 @@ from ...core.fsutil import atomic_write_json, atomic_write_text
 from ...core.memory import TranslationMemory
 from ...core.units import ModInfo, TextUnit
 from ..base import BuildResult, GameInstall, GamePlugin, inside
-from .codes import context_line, decode, encode, is_translatable, looks_like_script
+from .codes import context_line, decode, encode, is_translatable, looks_like_script, wrap_message
 from .srd import (
     SrdConfig,
     active_plugins,
@@ -33,6 +33,8 @@ __all__ = [
     "encode",
     "is_translatable",
     "source_languages",
+    "word_wrap_plugin",
+    "wrap_message",
 ]
 
 LANGUAGES: dict[str, str] = {
@@ -439,6 +441,45 @@ def _srd_config(install: GameInstall) -> SrdConfig:
     return cfg
 
 
+WORD_WRAP_PLUGINS: tuple[str, ...] = ("YEP_MessageCore", "VisuMZ_1_MessageCore")
+_NO_WRAP_PLUGIN_WARNING = (
+    "Word wrap requested, but no word-wrap plugin "
+    "(YEP_MessageCore / VisuMZ_1_MessageCore) is active; messages keep their line breaks."
+)
+
+
+def word_wrap_plugin(root: str | os.PathLike[str]) -> str:
+    """Active word-wrap plugin name in ``<root>/js/plugins.js``, or ``""``."""
+    try:
+        root_str = os.fspath(root)
+    except TypeError:
+        return ""
+    if not isinstance(root_str, str) or not root_str:
+        return ""
+    active = active_plugins(_peek_optional(root_str, "js/plugins.js"))
+    for name in WORD_WRAP_PLUGINS:
+        if name in active:
+            return name
+    return ""
+
+
+def _resolve_word_wrap(root: str, settings: dict) -> tuple[bool, list[str]]:
+    mode = settings.get("word_wrap", "auto")
+    plugin_name = word_wrap_plugin(root)
+    warnings: list[str] = []
+    if mode == "off":
+        return False, warnings
+    if mode == "auto":
+        return bool(plugin_name), warnings
+    if mode == "wordwrap":
+        if plugin_name:
+            return True, warnings
+        warnings.append(_NO_WRAP_PLUGIN_WARNING)
+        return False, warnings
+    warnings.append(f"Unknown word_wrap setting {mode!r}; using 'auto'.")
+    return bool(plugin_name), warnings
+
+
 def source_languages(install: GameInstall) -> list[str]:
     """Available source languages for ``install``: Original name first, followed by SRD ``Languages``."""
     cfg = _srd_config(install)
@@ -746,6 +787,10 @@ class RpgMakerPlugin(GamePlugin):
 
     def source_languages(self, install: GameInstall) -> list[str]:
         return source_languages(install)
+
+    def word_wrap_info(self, install: GameInstall) -> str:
+        """Active word-wrap plugin name for ``install`` (``""`` if none or unreadable)."""
+        return word_wrap_plugin(install.path) if install and install.path else ""
 
     def source_language(self, install: GameInstall, settings: dict | None) -> str:
         """English name of the chosen source language (e.g. ``"Russian"``), ``""`` if unknown.
@@ -1581,7 +1626,7 @@ class RpgMakerPlugin(GamePlugin):
             if not isinstance(trans_data.get(section), dict):
                 trans_data[section] = {}
 
-        warnings: list[str] = []
+        use_word_wrap, warnings = _resolve_word_wrap(root, settings)
         srd_json_changed = False
         db_edits: dict[str, dict[int, dict[str, str]]] = {}
         ts_edits: dict[str, dict[str, str]] = {}
@@ -1606,7 +1651,7 @@ class RpgMakerPlugin(GamePlugin):
                         continue
                     entry = trans_data["msg"].setdefault(srd_key, {})
                     if isinstance(entry, dict):
-                        entry[target_name] = dst
+                        entry[target_name] = wrap_message(dst) if (use_word_wrap and u.kind == "message") else dst
                         srd_json_changed = True
                         if ("msg", srd_key) not in seen_srd:
                             seen_srd.add(("msg", srd_key))
@@ -1814,7 +1859,7 @@ class RpgMakerPlugin(GamePlugin):
         settings: dict,
     ) -> BuildResult:
         root = install.path
-        warnings: list[str] = []
+        use_word_wrap, warnings = _resolve_word_wrap(root, settings)
         per_file: dict[str, list[tuple[str, TextUnit, str]]] = {}
 
         for mod_id, mod_units in units.items():
@@ -1845,7 +1890,7 @@ class RpgMakerPlugin(GamePlugin):
             elif fname in DB_FILES and isinstance(data, list):
                 self._apply_inplace_db(data, edits, counts_by_mod)
             else:
-                self._apply_inplace_events(fname, data, edits, counts_by_mod)
+                self._apply_inplace_events(fname, data, edits, counts_by_mod, word_wrap=use_word_wrap)
             if sum(counts_by_mod.values()) > before:
                 _write_compact_json_with_backup(root, rel_file, data, files, created)
                 written_rels.add(rel_file)
@@ -2021,7 +2066,14 @@ class RpgMakerPlugin(GamePlugin):
                     counts[mod_id] = counts.get(mod_id, 0) + 1
 
     @staticmethod
-    def _apply_inplace_events(fname: str, data, edits: list[tuple[str, TextUnit, str]], counts: dict[str, int]) -> None:
+    def _apply_inplace_events(
+        fname: str,
+        data,
+        edits: list[tuple[str, TextUnit, str]],
+        counts: dict[str, int],
+        *,
+        word_wrap: bool = False,
+    ) -> None:
         grouped: dict[tuple, dict[int, list[tuple[str, TextUnit, str, str]]]] = {}
         for mod_id, u, dst in edits:
             parts = u.key.split("/")
@@ -2073,9 +2125,14 @@ class RpgMakerPlugin(GamePlugin):
                             if end_ci > ci + 1 and isinstance(cmd_list[ci + 1], dict)
                             else cmd.get("indent", 0)
                         )
+                        out_lines = (
+                            [wrap_message(dst)]
+                            if (word_wrap and u.kind == "message" and code == 101)
+                            else dst.split("\n")
+                        )
                         cmd_list[ci + 1 : end_ci] = [
                             {"code": line_code, "indent": indent, "parameters": [line]}
-                            for line in dst.split("\n")
+                            for line in out_lines
                         ]
                         counts[mod_id] = counts.get(mod_id, 0) + 1
                     elif u.kind == "choice" and sub.startswith("c") and code == 102:

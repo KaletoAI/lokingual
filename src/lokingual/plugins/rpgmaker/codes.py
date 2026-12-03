@@ -134,3 +134,25 @@ def looks_like_script(text: str) -> bool:
     """True for JavaScript the game evaluates rather than shows (``$gameSwitches.value(3)``,
     ``hide_choice(3, "...")``); translating it would break the game."""
     return bool(text) and _SCRIPT_RE.search(text) is not None
+
+
+_WORDWRAP_TAG_RE = re.compile(r"<WordWrap>", re.IGNORECASE)
+_LEADING_NL_RE = re.compile(r"^(?:[ \t]*\n)+[ \t]*")
+_TRAILING_NL_RE = re.compile(r"[ \t]*(?:\n[ \t]*)+$")
+_BLANK_LINES_RE = re.compile(r"[ \t]*\n(?:[ \t]*\n)+[ \t]*")
+_SINGLE_NL_RE = re.compile(r"[ \t]*\n[ \t]*")
+
+
+def wrap_message(text: str) -> str:
+    """Prepare a decoded RPG Maker message for ``<WordWrap>`` (YEP / VisuMZ MessageCore)."""
+    if not text or _WORDWRAP_TAG_RE.search(text):
+        return text
+    s = text.replace("\r\n", "\n").replace("\r", "\n")
+    s = _LEADING_NL_RE.sub("", s)
+    s = _TRAILING_NL_RE.sub("", s)
+    if not s:
+        return ""
+    s = _BLANK_LINES_RE.sub("<br><br>", s)
+    s = _SINGLE_NL_RE.sub(" ", s)
+    return f"{s}<WordWrap>"
+
