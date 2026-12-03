@@ -8,7 +8,7 @@ import threading
 import time
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Iterable
+from typing import Callable, Iterable
 
 from .config import backup_path
 from .fsutil import atomic_write_json
@@ -924,16 +924,25 @@ class TranslationMemory:
                 self.rev += 1
             return n
 
-    def revalidate(self, checker, refused_checker=None) -> int:
+    def revalidate(self, checker, refused_checker=None,
+                   fix: Callable[[str, str], str] | None = None) -> int:
         """Re-check entries against the current rules: a failed entry whose ``last_output`` now
         passes ``checker(source, output) -> bool`` becomes translated with it (model/provider =
         the attempt that produced it, marked ``revalidated``). With ``refused_checker`` the same is
         done for refused entries (a false refusal, e.g. a game text that apologises itself);
         outputs of a content-policy block ("[blocked by content policy] …") are never promoted.
-        A promoted refusal drops ``refused_by`` (all of it: the refusal is known to be false), so
-        the string is no longer kept away from those models. Truncated outputs (``last_output_cut``,
-        or at the 500 / 8000 character cut) are skipped. Returns the number of changed entries
-        (save() after)."""
+        With ``fix``, ``fix(source, last_output)`` is applied before the check and the promoted
+        ``dst`` is the fixed text. A promoted refusal drops ``refused_by`` (all of it: the refusal
+        is known to be false), so the string is no longer kept away from those models. Truncated
+        outputs (``last_output_cut``, or at the 500 / 8000 character cut) are skipped. Returns the
+        number of changed entries (save() after)."""
+        non_translation = {
+            "no translation line in the answer",
+            "the whole answer was a refusal",
+            "blocked by the provider's content policy",
+            "much longer than the text – probably its context line was translated",
+            "answer lines shifted – translations stood under the wrong IDs",
+        }
         with self._lock:
             n = 0
             for h, e in self.entries.items():
@@ -954,7 +963,11 @@ class TranslationMemory:
                 else:
                     continue
                 if not out or not src or e.get("last_output_cut") \
-                        or len(out) in (LEGACY_LAST_OUTPUT_CUT, LAST_OUTPUT_MAX) or not check(src, out):
+                        or len(out) in (LEGACY_LAST_OUTPUT_CUT, LAST_OUTPUT_MAX) \
+                        or e.get("fail_reason") in non_translation:
+                    continue
+                fixed = fix(src, out) if fix is not None else out
+                if not check(src, fixed):
                     continue
                 if "last_output_model" in e:
                     model, provider = e["last_output_model"], e.get("last_output_provider", "")
@@ -965,7 +978,7 @@ class TranslationMemory:
                     # the refusals were judged by the old, wrong rule (only the last output is kept,
                     # so the other models' "refusals" cannot be re-checked): none of them stands
                     e.pop("refused_by", None)
-                e.update(dst=out, status=TRANSLATED, model=model, provider=provider, revalidated=True,
+                e.update(dst=fixed, status=TRANSLATED, model=model, provider=provider, revalidated=True,
                          ts=time.time())
                 e.pop("backfilled", None)
                 e.pop("reused_from", None)

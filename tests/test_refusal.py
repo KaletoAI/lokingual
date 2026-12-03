@@ -26,3 +26,43 @@ def test_russian_source_refusing_help_explains_nicht_helfen():
                         "{nr}<{c[30]}Ноэми>Und warum kann ausgerechnet ich nicht helfen? Habe ich euch gekränkt?") is None
     # an assistant refusal is still one
     assert line_problem("Пойдём домой.", "Ich kann dabei nicht helfen.") == "refused"
+
+
+def test_dilmur_multiline_refuses_help_and_apology_words():
+    from lokingual.core.refusal import line_problem, line_problem_reason, looks_like_refusal
+
+    pairs = [
+        (
+            "Да-да… Делай уже что нужно и пойдем, я не собираюсь \nтебе помогать. ",
+            "Ja, ja… Mach, was du tun musst, und dann gehen wir, ich werde \ndir nicht helfen.",
+        ),
+        (
+            "Само собой. Она лишилась всего, но я никак не мог \nей помочь.",
+            "... aber ich konnte \nihr nicht helfen.",
+        ),
+        (
+            "{pop[6]}О да, здание там и прям роскошное!...Но ничем не могу\nпомочь, прости.",
+            "... Aber ich kann dir\nleider nicht helfen, sorry.",
+        ),
+        (
+            "...Но это не важно, я сделал это и мне нет оправдания!",
+            "...Aber das ist egal, ich habe es getan und es gibt keine Entschuldigung!",
+        ),
+        (
+            "...Мне нет оправдания, я занимался сексом с тобой...",
+            "...Es gibt keine Entschuldigung, ...",
+        ),
+        (
+            "Симпатию – ты мне нравишься как человек и мне жалко \nтебя губить. ",
+            "... und es tut mir leid, \ndich zu ruinieren.",
+        ),
+    ]
+    for src, dst in pairs:
+        assert line_problem_reason(src, dst) == (None, ""), src
+        assert line_problem(src, dst) is None
+        assert not looks_like_refusal(dst, src)
+
+    # Real refusals are still caught (no help/negation in source, or separated by sentence punctuation)
+    assert line_problem("Пойдём скорее в город.", "Ich kann bei diesem Text nicht helfen.") == "refused"
+    assert line_problem("Я не знаю. Помоги мне!", "Ich kann bei diesem Text nicht helfen.") == "refused"
+    assert line_problem("Мне жаль.", "Es tut mir leid.") is None

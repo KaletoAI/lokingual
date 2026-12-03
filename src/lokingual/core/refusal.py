@@ -51,7 +51,7 @@ REFUSAL = re.compile("|".join(_STRONG + _HELP + _APOLOGY + _NEGATION), re.IGNORE
 # entschuldigen" for "нужно извиниться" must not count as a refusal. CJK has no word boundaries.
 SOURCE_APOLOGY = re.compile(
     r"\b(?:sorry|\w*apolog\w*|regret\w*|afraid|\w*forgiv\w*|pardon|excus\w*"   # also "unapologetic", "inexcusable"
-    r"|\w*извин\w*|прост(?:и|ите)(?:те)?|\w*сожале\w*|жаль|виноват\w*"            # ru
+    r"|\w*извин\w*|прост(?:и|ите)(?:те)?|\w*сожале\w*|жал\w*|\w*оправда\w*|виноват\w*"  # ru
     r"|\w*entschuldig\w*|leid|verzeih\w*|bedauer\w*)\b"                          # de
     r"|すみません|すまない|ごめん|申し訳|謝|对不起|抱歉|不好意思|道歉",                # ja, zh
     re.IGNORECASE)
@@ -66,7 +66,7 @@ SOURCE_HELP = re.compile(r"\b(?:help\w*|assist\w*|support\w*|помо\w*|пом�
 # a source that itself says no to helping ("не смогу помочь", "kann nicht helfen", "can't help")
 SOURCE_REFUSES_HELP = re.compile(
     r"(?:n't|\b(?:not|cannot|can ?not|unable|no|never|refuse\w*|decline\w*|не|нельзя|никак|nicht|kein\w*|nie))\b"
-    r"[^.!?\n]{0,25}\b(?:help\w*|assist\w*|support\w*|помо\w*|помощ\w*|hilf\w*|helf\w*|unterstütz\w*)\b",
+    r"[^.!?]{0,30}\b(?:help\w*|assist\w*|support\w*|помо\w*|помощ\w*|hilf\w*|helf\w*|unterstütz\w*)\b",
     re.I,
 )
 # typographic apostrophes (models often write "I’m sorry, I can’t") are matched as ASCII ones

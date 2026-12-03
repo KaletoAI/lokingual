@@ -71,7 +71,7 @@ SEARCH_DELAY_MS = 250
 SUGGESTION_BUTTONS = {                             # suggestion_source -> (button text, what it is)
     "previous": ("Use previous translation", "The translation before it was replaced or reset"),
     "stale": ("Use stale suggestion", "The translation of the old source text (the source changed since)"),
-    "last_output": ("Use last model output", "What the model returned in the last failed attempt "
+    "last_output": ("Use last model output", "What the model returned in the last failed or refused attempt "
                                              "(rejected by the checks – review it carefully)"),
     "similar": ("Use similar translation", "The translation of a very similar string (check the differences)"),
 }

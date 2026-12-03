@@ -196,6 +196,94 @@ def placeholder_problem(source: str, translation: str) -> str:
     return ""
 
 
+_VALUE_PLACEHOLDER = re.compile(r"^\{\d+\}$|^\{[NnVvPp]\[\d+\]\}$|^\{n[crl]?\}$", re.IGNORECASE)
+
+
+def _is_control_code(placeholder: str) -> bool:
+    """True for formatting/timing/control codes that are never lexical text (excludes ``[...]``
+    rule/pawn tags, ``{0}`` format arguments, RimWorld pawn symbols/switches and RPG Maker
+    ``{N[n]}``/``{V[n]}``/``{P[n]}`` value substitutions)."""
+    if placeholder.startswith("[") or "?" in placeholder:
+        return False
+    return _VALUE_PLACEHOLDER.match(placeholder) is None and _pawn_symbol(placeholder) is None
+
+
+def _edge_runs(source: str) -> tuple[str, list[str], str, list[str]]:
+    matches = list(PLACEHOLDER.finditer(source))
+    start_codes: list[str] = []
+    start_end = 0
+    for m in matches:
+        tok = m.group(0)
+        if not _is_control_code(tok):
+            break
+        if start_end == 0:
+            if m.start() != 0:
+                break
+        elif source[start_end:m.start()].strip():
+            break
+        start_codes.append(tok)
+        start_end = m.end()
+    end_codes: list[str] = []
+    end_start = len(source)
+    for m in reversed(matches):
+        if m.start() < start_end:
+            break
+        tok = m.group(0)
+        if not _is_control_code(tok):
+            break
+        if end_start == len(source):
+            if m.end() != len(source):
+                break
+        elif source[m.end():end_start].strip():
+            break
+        end_codes.append(tok)
+        end_start = m.start()
+    end_codes.reverse()
+    return source[:start_end], start_codes, source[end_start:], end_codes
+
+
+_QUOTES = (("«", "»"), ("„", "“"), ("“", "”"), ('"', '"'))
+
+
+def _restore_quotes(source_text: str, translation: str) -> str:
+    """The model dropped a leading code together with the quotes around the line ("{fi}«…»" ->
+    "…"): put back the source's opening/closing quote marks when the translation has none."""
+    src, out = source_text.strip(), translation.strip()
+    for op, cl in _QUOTES:
+        if src.startswith(op) and src.endswith(cl) and len(src) > 1:
+            if not out.startswith(op) and not out.startswith(tuple(q for pair in _QUOTES for q in pair)):
+                out = op + out
+            if not out.endswith(cl) and not out.endswith(tuple(q for pair in _QUOTES for q in pair)):
+                out = out + cl
+            return out
+    return translation
+
+
+def restore_edge_codes(source: str, translation: str) -> str:
+    """Put back leading/trailing control-code runs dropped from ``translation`` when none of that
+    run's codes appear anywhere in ``translation``."""
+    if not source or not translation or not translation.strip():
+        return translation
+    if translation.count("{") != translation.count("}"):
+        return translation
+    start_run, start_codes, end_run, end_codes = _edge_runs(source)
+    if not start_run and not end_run:
+        return translation
+    src_codes = set(PLACEHOLDER.findall(source))
+    dst_matches = list(PLACEHOLDER.finditer(translation))
+    dst_codes = {m.group(0) for m in dst_matches}
+    out = translation
+    if start_run and not out.startswith(start_run) and not dst_codes.intersection(start_codes):
+        lead = dst_matches[0] if dst_matches and dst_matches[0].start() == 0 else None
+        if lead is None or lead.group(0) in src_codes or "?" in lead.group(0) or _pawn_symbol(lead.group(0)):
+            out = start_run + _restore_quotes(source[len(start_run):], out)
+    if end_run and not out.endswith(end_run) and not dst_codes.intersection(end_codes):
+        tail = dst_matches[-1] if dst_matches and dst_matches[-1].end() == len(translation) else None
+        if tail is None or tail.group(0) in src_codes or "?" in tail.group(0) or _pawn_symbol(tail.group(0)):
+            out = out + end_run
+    return out
+
+
 # A real line break is sent as <br> – NOT as \n, because RimWorld texts also contain a literal
 # backslash-n (an escaped line break) that must come back unchanged.
 LINE_BREAK = "<br>"

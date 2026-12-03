@@ -532,7 +532,8 @@ def apply_response(batch: Batch, response: str, memory: TranslationMemory, model
             memory.set(src, response[:300], REFUSED, model, reason=REASON_BATCH_REFUSED, **kw)
             outcomes[src] = REFUSED
         return 0, len(expected), 0
-    results: dict[str, tuple[str, str, str | None, str]] = {}      # id -> (src, dst, problem, reason)
+    raw_results: dict[str, tuple[str, str, str | None, str]] = {}   # id -> (src, dst, problem, reason)
+    results: dict[str, tuple[str, str, str | None, str]] = {}
     for i, (src, inv) in expected.items():
         if i not in parsed:
             continue
@@ -540,12 +541,22 @@ def apply_response(batch: Batch, response: str, memory: TranslationMemory, model
         lim = _valid_limit(limits.get(i))
         if lim is not None:
             raw = _strip_echoed_max(raw, lim)
-        dst = masking.from_line(masking.unmask(raw, inv), src)
-        problem, reason = check_line_reason(src, dst)
-        if problem is None and contexts.get(i) and _context_translated(src, dst, contexts[i]):
-            problem, reason = FAILED, REASON_CONTEXT
+        raw_dst = masking.from_line(masking.unmask(raw, inv), src)
+        raw_prob, raw_reason = check_line_reason(src, raw_dst)
+        if raw_prob is None and contexts.get(i) and _context_translated(src, raw_dst, contexts[i]):
+            raw_prob, raw_reason = FAILED, REASON_CONTEXT
+        raw_results[i] = (src, raw_dst, raw_prob, raw_reason)
+        dst = masking.restore_edge_codes(src, raw_dst)
+        if dst != raw_dst:
+            problem, reason = check_line_reason(src, dst)
+            if problem is None and contexts.get(i) and _context_translated(src, dst, contexts[i]):
+                problem, reason = FAILED, REASON_CONTEXT
+        else:
+            problem, reason = raw_prob, raw_reason
         results[i] = (src, dst, problem, reason)
-    shifted = _answers_shifted([i for i in expected], results)
+    shifted = any(p for _, _, p, _ in results.values()) and _answers_shifted([i for i in expected], raw_results)
+    if shifted:
+        results = raw_results
     ok = ref = bad = 0
     for i, (src, inv) in expected.items():
         if i not in results:

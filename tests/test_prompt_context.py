@@ -640,7 +640,7 @@ def test_aligned_answer_with_one_bad_line_is_not_shifted(tmp_path):
     from lokingual.core.memory import TranslationMemory
     from lokingual.core.translator import apply_response, make_batches
     m = TranslationMemory(str(tmp_path / "m.sqlite"), "de")
-    srcs = ["Да.", "{fi}«Нет.»", "Пока."]
+    srcs = ["Да.", "«{fi}Нет.»", "Пока."]
     (b,) = make_batches(srcs, 2000)
     ids = [i for i, *_ in b.items]
     ok, ref, bad = apply_response(b, "\n".join(f"{i}\t{a}" for i, a in zip(ids, ["Ja.", "«Nein.»", "Tschüss."])), m, "m")
@@ -655,4 +655,12 @@ def test_one_dropped_code_next_to_a_similar_line_is_not_a_shift(tmp_path):
     (b,) = make_batches(srcs, 2000)
     ids = [i for i, *_ in b.items]
     ans = ["«Der Alte kommt.»", "{fi}«Das Spielzeug ist der Hammer.»", "Ah…"]
-    assert apply_response(b, "\n".join(f"{i}\t{a}" for i, a in zip(ids, ans)), m, "m") == (2, 0, 1)
+    assert apply_response(b, "\n".join(f"{i}\t{a}" for i, a in zip(ids, ans)), m, "m") == (3, 0, 0)
+    assert m.translation("{fi}«Старик кончает.»") == "{fi}«Der Alte kommt.»"
+
+    m2 = TranslationMemory(str(tmp_path / "m2.sqlite"), "de")
+    srcs_mid = ["«Старик {fi}кончает.»", "«Игрушка — {fi}бомба.»", "Ах…"]
+    (b2,) = make_batches(srcs_mid, 2000)
+    ids2 = [i for i, *_ in b2.items]
+    ans2 = ["«Der Alte kommt.»", "«Das Spielzeug ist der {fi}Hammer.»", "Ah…"]
+    assert apply_response(b2, "\n".join(f"{i}\t{a}" for i, a in zip(ids2, ans2)), m2, "m") == (2, 0, 1)

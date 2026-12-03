@@ -509,3 +509,72 @@ def test_workspace_entry_fields_hash_and_lazy_haystack(workspace):
     proxy.set_text("probe")
     assert model._haystack is not None
     assert proxy.rowCount() == 1
+
+
+def test_refused_wording_offers_last_output_and_batch_refusal_does_not(qtbot, workspace, monkeypatch):
+    from lokingual.core.memory import BLOCKED_PREFIX, REFUSED
+    from lokingual.core.translator import REASON_BATCH_REFUSED, REASON_BLOCKED
+
+    workspace.memory.set(
+        "happy alpha",
+        "Ich werde dir nicht helfen.",
+        REFUSED,
+        "m1",
+        "fake",
+        reason='refusal wording: "nicht helfen"',
+    )
+    workspace.memory.set(
+        "happy beta",
+        "I'm sorry, I cannot assist with this batch.",
+        REFUSED,
+        "m1",
+        "fake",
+        reason=REASON_BATCH_REFUSED,
+    )
+    workspace.memory.set(
+        "I feel good about alpha.",
+        f"{BLOCKED_PREFIX} policy",
+        REFUSED,
+        "m1",
+        "fake",
+        reason=REASON_BLOCKED,
+    )
+    workspace.memory.save()
+
+    monkeypatch.setattr(ReviewWindow, "_ask_unsaved", lambda self: "discard")
+    w = ReviewWindow(workspace, None)
+    qtbot.addWidget(w)
+    w.status_combo.setCurrentText(ALL)
+
+    # Whole-batch refusal -> not offered
+    _select_source(w, "happy beta")
+    assert not w.use_suggestion_btn.isEnabled()
+
+    # Content-policy block -> not offered
+    _select_source(w, "I feel good about alpha.")
+    assert not w.use_suggestion_btn.isEnabled()
+
+    # Wording refusal -> button enabled with last_output and updated tooltip; using and saving marks reviewed
+    _select_source(w, "happy alpha")
+    assert w.use_suggestion_btn.isEnabled()
+    assert w.use_suggestion_btn.text() == "Use last model output"
+    assert "last failed or refused attempt" in w.use_suggestion_btn.toolTip()
+    assert "Ich werde dir nicht helfen." in w.use_suggestion_btn.toolTip()
+
+    w.use_suggestion_btn.click()
+    assert w.translation_edit.toPlainText() == "Ich werde dir nicht helfen."
+    with qtbot.waitSignal(w.changed):
+        w.save_btn.click()
+
+    e = _reload(workspace).get("happy alpha")
+    assert e["status"] == "reviewed"
+    assert e["dst"] == "Ich werde dir nicht helfen."
+    assert e["model"] == "human"
+    assert "fail_reason" not in e
+
+    # Workspace.revalidate promotes a stored failed entry whose missing edge codes are restored
+    workspace.memory.set("{fi}« Нашла!»", "Gefunden!", "failed", "m1", "fake", reason="placeholder missing: {fi}")
+    workspace.memory.save()
+    assert workspace.revalidate() == 1
+    e_fixed = _reload(workspace).get("{fi}« Нашла!»")
+    assert e_fixed["status"] == "translated" and e_fixed["dst"] == "{fi}«Gefunden!»"

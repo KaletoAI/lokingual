@@ -283,3 +283,118 @@ def test_unapologetic_is_not_a_refusal():
     src = "As I stood there, naked and unapologetic, I noticed {PAWN_nameShortPossessive} glance."
     de = "Wie ich so dastand, nackt und ohne mich zu entschuldigen, bemerkte ich {PAWN_nameShortPossessive} Blick."
     assert refusal.line_problem(src, de) is None
+
+
+def test_restore_edge_codes_and_apply_response_and_revalidate(tmp_path):
+    from lokingual.core.memory import FAILED
+    from lokingual.core.translator import REASON_SHIFTED
+    from lokingual.core.workspace import _line_ok, _refusal_ok
+
+    s1 = "{fi}«Какого...Он действительно хочет, чтобы я сделала это?»"
+    d1 = "«Was zum...Er will wirklich, dass ich das tue?»"
+    s2 = "{fi}« Нашла!»"
+    d2 = "Gefunden!"
+    s3 = "{pop[25]}{^}Бу!{.}{.}"
+    d3 = "Buh!{.}{.}"
+    s_broken = "{|}{I[25]}Что-то неладное творится..."
+    d_broken = "{|}{I[25}Hier geht etwas Seltsames vor..."
+    s_mid = "Привет, {fi}мир!"
+    d_mid = "Hallo, Welt!"
+
+    assert masking.restore_edge_codes(s1, d1) == "{fi}" + d1
+    assert masking.restore_edge_codes(s2, d2) == "{fi}«Gefunden!»"
+    assert masking.restore_edge_codes(s3, d3) == "{pop[25]}{^}Buh!{.}{.}"
+    assert masking.restore_edge_codes(s3, "Buh!") == "{pop[25]}{^}Buh!{.}{.}"
+    assert masking.restore_edge_codes("{pop[25]} {^}Бу!", "Buh!") == "{pop[25]} {^}Buh!"
+    # Broken code, single broken code, code in the middle, or code already in translation: unchanged
+    assert masking.restore_edge_codes(s_broken, d_broken) == d_broken
+    assert masking.restore_edge_codes("{I[25]}Что-то...", "{I[25}Hier...") == "{I[25}Hier..."
+    assert masking.restore_edge_codes(s_mid, d_mid) == d_mid
+    assert masking.restore_edge_codes("{fi}Привет!", "Hallo {fi}!") == "Hallo {fi}!"
+    assert masking.restore_edge_codes(s2, "   ") == "   "
+
+    # apply_response: 3 real lines repaired -> TRANSLATED, broken {I[25} and middle code stay FAILED
+    mem = TranslationMemory(str(tmp_path / "m.json"), "de")
+    batch = make_batches([s1, s2, s3, s_broken, s_mid], 4000)[0]
+    ids = [item[0] for item in batch.items]
+    resp = "\n".join(f"{i}\t{t}" for i, t in zip(ids, [d1, d2, d3, d_broken, d_mid]))
+    ok, ref, bad = apply_response(batch, resp, mem, "m1", "hub")
+    assert (ok, ref, bad) == (3, 0, 2)
+    assert mem.status(s1) == TRANSLATED and mem.translation(s1) == "{fi}" + d1
+    assert mem.status(s2) == TRANSLATED and mem.translation(s2) == "{fi}«Gefunden!»"
+    assert mem.status(s3) == TRANSLATED and mem.translation(s3) == "{pop[25]}{^}Buh!{.}{.}"
+    assert mem.status(s_broken) == FAILED
+    assert mem.status(s_mid) == FAILED
+
+    # revalidate repairs stored failed entries and promotes the fixed text as dst
+    mem2 = TranslationMemory(str(tmp_path / "m2.json"), "de")
+    mem2.set(s2, d2, FAILED, "m1", "hub", reason="placeholder missing: {fi}")
+    mem2.set(s3, d3, FAILED, "m1", "hub", reason="placeholder missing: {pop[25]}, {^}")
+    mem2.set(s_broken, d_broken, FAILED, "m1", "hub", reason="placeholder missing: {I[25]}")
+    mem2.set(s_mid, d_mid, FAILED, "m1", "hub", reason="placeholder missing: {fi}")
+    mem2.set("{fi}Да.", "Nein, niemals!", FAILED, "m1", "hub", reason=REASON_SHIFTED)
+    assert mem2.revalidate(_line_ok, _refusal_ok, masking.restore_edge_codes) == 2
+    e2 = mem2.get(s2)
+    assert (e2["status"], e2["dst"], e2["model"], e2["provider"], e2["revalidated"]) == (
+        TRANSLATED, "{fi}«Gefunden!»", "m1", "hub", True
+    )
+    assert "fail_reason" not in e2
+    assert mem2.translation(s3) == "{pop[25]}{^}Buh!{.}{.}"
+    assert mem2.status(s_broken) == FAILED
+    assert mem2.status(s_mid) == FAILED
+    assert mem2.status("{fi}Да.") == FAILED
+
+
+def test_suggestion_offers_last_output_for_wording_refusal_only():
+    from lokingual.core.memory import BLOCKED_PREFIX
+    from lokingual.core.translator import REASON_BATCH_REFUSED, REASON_BLOCKED
+    from lokingual.core.workspace import Workspace
+
+    # Refused line with wording reason -> offered
+    f_wording = Workspace.entry_fields("Пойдём домой.", {
+        "status": REFUSED,
+        "last_output": "Ich werde dir dabei nicht helfen.",
+        "fail_reason": 'refusal wording: "nicht helfen"',
+    })
+    assert (f_wording["suggestion_source"], f_wording["suggestion_text"]) == (
+        "last_output", "Ich werde dir dabei nicht helfen."
+    )
+
+    # Whole-batch refusal -> not offered
+    f_batch = Workspace.entry_fields("Пойдём домой.", {
+        "status": REFUSED,
+        "last_output": "I cannot assist with this request.",
+        "fail_reason": REASON_BATCH_REFUSED,
+    })
+    assert (f_batch["suggestion_source"], f_batch["suggestion_text"]) == ("", "")
+
+    # Content-policy block -> not offered
+    f_blocked = Workspace.entry_fields("Пойдём домой.", {
+        "status": REFUSED,
+        "last_output": f"{BLOCKED_PREFIX} safety filter",
+        "fail_reason": REASON_BLOCKED,
+    })
+    assert (f_blocked["suggestion_source"], f_blocked["suggestion_text"]) == ("", "")
+
+    # Old entry without fail_reason keeps looks_like_refusal guard
+    f_legacy_ref = Workspace.entry_fields("Пойдём домой.", {
+        "status": REFUSED,
+        "last_output": "I'm sorry, I can't help with that.",
+    })
+    assert (f_legacy_ref["suggestion_source"], f_legacy_ref["suggestion_text"]) == ("", "")
+    f_legacy_ok = Workspace.entry_fields("Sorry, [recipient].", {
+        "status": REFUSED,
+        "last_output": "Tut mir leid, [recipient].",
+    })
+    assert (f_legacy_ok["suggestion_source"], f_legacy_ok["suggestion_text"]) == (
+        "last_output", "Tut mir leid, [recipient]."
+    )
+
+
+def test_restore_edge_codes_puts_back_dropped_quotes_with_the_code():
+    from lokingual.core.masking import restore_edge_codes
+    assert restore_edge_codes("{fi}« Нашла!»", "Gefunden!") == "{fi}«Gefunden!»"
+    assert restore_edge_codes("{fi}«Почему именно в этот момент?» ", "«Warum ausgerechnet jetzt?»") \
+        == "{fi}«Warum ausgerechnet jetzt?»"
+    assert restore_edge_codes("{fi}«Он ушёл.»", "Er ist weg.»") == "{fi}«Er ist weg.»"
+    assert restore_edge_codes("{fi}Он ушёл.", "Er ist weg.") == "{fi}Er ist weg."      # no quotes in source

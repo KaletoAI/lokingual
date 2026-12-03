@@ -23,7 +23,7 @@ from .config import (Config, clean_context, clean_parallel, game_data_dir, game_
 from .errors import LokingualError
 from .games import game_source_language
 from .llm import DEFAULT_TEMPERATURE, OpenAICompatible
-from .memory import DONE, REFUSED, REVIEWED, STALE, Selection, TranslationMemory
+from .memory import BLOCKED_PREFIX, DONE, REFUSED, REVIEWED, STALE, Selection, TranslationMemory
 from .reuse import Match, ReuseIndex
 from .rules import RuleIndex
 from .translator import (RunStats, check_line, count_batches, estimate_tokens,
@@ -122,11 +122,15 @@ class PackageStatus:
 
 
 def _line_ok(source: str, output: str) -> bool:
-    """Revalidation check: only the relaxed placeholder rule can turn an old failure into a good
-    line (an output that adds pawn symbols such as [RECIPIENT_pronoun]); outputs that failed for
-    other reasons (length, missing line) are not promoted, even if today's check lets them pass."""
-    added = masking.placeholders(output) - masking.placeholders(source)
-    return bool(added) and check_line(source, output) is None
+    """Revalidation check: only the relaxed placeholder rule or restored edge codes can turn an
+    old failure into a good line; outputs that failed for other reasons (length, missing line)
+    are not promoted, even if today's check lets them pass."""
+    if check_line(source, output) is not None:
+        return False
+    if masking.placeholders(output) - masking.placeholders(source):
+        return True
+    start_run, _, end_run, _ = masking._edge_runs(source)
+    return bool(start_run or end_run)
 
 
 def _refusal_ok(source: str, output: str) -> bool:
@@ -147,16 +151,24 @@ class ReuseReport:
 def _suggestion(row: dict, source: str | None = None) -> tuple[str, str]:
     """Best text to offer as a starting point in the review:
     ("stale"|"last_output"|"previous"|"similar"|"", text).
-    stale = translation of the old source text; last_output = what the last failed/attempted run
-    returned (not a refusal); previous = the replaced translation (or the one before a reset);
+    stale = translation of the old source text; last_output = what the last failed/refused run
+    returned (when usable); previous = the replaced translation (or the one before a reset);
     similar = translation of a very similar translated string (row["similar"])."""
     status = row.get("status", "open")
     if status == STALE and row.get("suggestion"):
         return "stale", row["suggestion"]
     out = row.get("last_output") or ""
     src = row.get("source", "") if source is None else source
-    if status not in DONE and status != REFUSED and out and not refusal.looks_like_refusal(out, src):
-        return "last_output", out
+    if status not in DONE and out and not out.startswith(BLOCKED_PREFIX):
+        reason = row.get("fail_reason") or ""
+        if status == REFUSED:
+            if reason:
+                if reason not in (_translator.REASON_BATCH_REFUSED, _translator.REASON_BLOCKED):
+                    return "last_output", out
+            elif not refusal.looks_like_refusal(out, src):
+                return "last_output", out
+        elif not refusal.looks_like_refusal(out, src):
+            return "last_output", out
     prev = (row.get("previous") or {}).get("dst") or ""
     if status in DONE:
         return ("previous", prev) if prev and prev != row.get("translation") else ("", "")
@@ -270,7 +282,7 @@ class Workspace:
         if self.migrated.summary():
             log(self.migrated.summary())
         stale = self.memory.sync(u for v in units.values() for u in v)
-        self.revalidated = self.memory.revalidate(_line_ok, _refusal_ok)
+        self.revalidated = self.memory.revalidate(_line_ok, _refusal_ok, masking.restore_edge_codes)
         self.memory.save()
         self._scan = (kept_mods, units)
         self._rules = None
@@ -281,7 +293,7 @@ class Workspace:
         """Promote failed entries whose last output now passes the checks, and refused entries
         that were false refusals (not content-policy blocks); saves if any.
         Returns the number of promoted entries (also done on open and after a scan)."""
-        n = self.memory.revalidate(_line_ok, _refusal_ok)
+        n = self.memory.revalidate(_line_ok, _refusal_ok, masking.restore_edge_codes)
         if n:
             self.memory.save()
         return n
