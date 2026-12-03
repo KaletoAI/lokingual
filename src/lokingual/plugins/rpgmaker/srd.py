@@ -211,7 +211,7 @@ def _js_dumps(obj) -> str:
 
 
 def render_overlay_js(target_lang: str, lang_index: int, data: dict) -> str:
-    """Render ``js/plugins/Lokingual_<code>.js`` IIFE for language option, DB, TextStore and Quests hooks."""
+    """Render ``js/plugins/Lokingual_<code>.js`` IIFE for language option, image fallbacks, DB, TextStore and Quests hooks."""
     lang_js = _js_dumps(target_lang)
     data_js = _js_dumps(data)
     return f"""/*:
@@ -339,6 +339,36 @@ if (_srdLangs && typeof Window_Options !== "undefined") {{
             return res;
         }}
         return _Window_Options_changeValue ? _Window_Options_changeValue.apply(this, arguments) : undefined;
+    }};
+}}
+
+if (DATA.images && typeof ImageManager !== "undefined" && ImageManager && typeof ImageManager.loadBitmap === "function") {{
+    var _ImageManager_loadBitmap = ImageManager.loadBitmap;
+    ImageManager.loadBitmap = function(folder, filename, hue, smooth) {{
+        if (
+            typeof ConfigManager !== "undefined" &&
+            langValue(ConfigManager.language) === LANG_INDEX &&
+            typeof folder === "string" &&
+            typeof filename === "string"
+        ) {{
+            var key = folder + filename;
+            if (Object.prototype.hasOwnProperty.call(DATA.images, key)) {{
+                var fallback = DATA.images[key];
+                if (fallback === "Original") {{
+                    var prevLang = ConfigManager._language;
+                    ConfigManager._language = 0;
+                    try {{
+                        return _ImageManager_loadBitmap.apply(this, arguments);
+                    }} finally {{
+                        ConfigManager._language = prevLang;
+                    }}
+                }}
+                var args = Array.prototype.slice.call(arguments);
+                args[1] = filename.slice(0, -11) + "_[" + fallback + "]";
+                return _ImageManager_loadBitmap.apply(this, args);
+            }}
+        }}
+        return _ImageManager_loadBitmap.apply(this, arguments);
     }};
 }}
 

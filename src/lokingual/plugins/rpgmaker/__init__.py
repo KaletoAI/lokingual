@@ -667,6 +667,72 @@ def _map_files(root: str) -> list[str]:
     return [fn for _, fn in matched]
 
 
+_IMAGE_EXTS = frozenset({".png", ".rpgmvp", ".png_"})
+_ORIG_IMAGE_SUFFIX = "_[Original]"
+
+
+def _image_fallbacks(
+    root: str | os.PathLike[str],
+    target_name: str,
+    srd_languages: list[str],
+) -> dict[str, str]:
+    """Map ``<folder><base>_[Original]`` -> fallback language (or ``"Original"``)
+    for ``_[Original]`` images under ``<root>/img/`` missing a ``_[<target_name>]`` variant."""
+    root_str = os.fspath(root)
+    img_root = os.path.join(root_str, "img")
+    if os.path.islink(img_root) or not os.path.isdir(img_root) or not inside(img_root, root_str):
+        return {}
+
+    candidates = [lang for lang in srd_languages if isinstance(lang, str) and lang and lang != target_name]
+    result: dict[str, str] = {}
+    stack = [img_root]
+
+    while stack:
+        cur_dir = stack.pop()
+        if not inside(cur_dir, root_str):
+            continue
+        try:
+            with os.scandir(cur_dir) as it:
+                entries = list(it)
+        except OSError:
+            continue
+
+        present: set[tuple[str, str]] = set()
+        orig_items: list[tuple[str, str]] = []
+        for entry in entries:
+            try:
+                if entry.is_symlink():
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(entry.path)
+                elif entry.is_file(follow_symlinks=False):
+                    stem, ext = os.path.splitext(entry.name)
+                    ext_cf = ext.casefold()
+                    if ext_cf in _IMAGE_EXTS:
+                        present.add((stem, ext_cf))
+                        if stem.endswith(_ORIG_IMAGE_SUFFIX):
+                            orig_items.append((stem[: -len(_ORIG_IMAGE_SUFFIX)], ext_cf))
+            except OSError:
+                continue
+
+        if not orig_items:
+            continue
+
+        rel_dir = os.path.relpath(cur_dir, root_str).replace(os.sep, "/")
+        folder = rel_dir + "/"
+        for base, ext_cf in sorted(orig_items):
+            if (f"{base}_[{target_name}]", ext_cf) in present:
+                continue
+            fallback = "Original"
+            for lang in candidates:
+                if (f"{base}_[{lang}]", ext_cf) in present:
+                    fallback = lang
+                    break
+            result[f"{folder}{base}{_ORIG_IMAGE_SUFFIX}"] = fallback
+
+    return dict(sorted(result.items()))
+
+
 # ---------------------------------------------------------------------- plugin
 class RpgMakerPlugin(GamePlugin):
     id = "rpgmaker"
@@ -1694,25 +1760,28 @@ class RpgMakerPlugin(GamePlugin):
             overlay_data["textstore"] = ts_edits
         if quests_rel:
             overlay_data["quests"] = quests_rel
-        need_overlay = bool(overlay_data)
+        need_overlay = srd_json_changed or bool(overlay_data)
+        if need_overlay:
+            img_fallbacks = _image_fallbacks(root, target_name, srd_cfg.languages)
+            if img_fallbacks:
+                overlay_data["images"] = img_fallbacks
 
         if srd_json_changed:
             _write_compact_json_with_backup(root, "data/Translations.json", trans_data, files, created)
             written_rels.add("data/Translations.json")
 
-        if srd_json_changed or need_overlay:
+        if need_overlay:
             set_default = bool(settings.get("srd_set_default", True))
             new_plugins, lang_index = update_plugins_js(
                 raw_plugins,
                 target_name,
                 set_default=set_default,
-                overlay_name=overlay_stem if need_overlay else None,
+                overlay_name=overlay_stem,
             )
-            if need_overlay:
-                overlay_rel = f"js/plugins/{overlay_stem}.js"
-                overlay_js = render_overlay_js(target_name, lang_index, overlay_data)
-                _write_bytes_with_backup(root, overlay_rel, overlay_js.encode("utf-8"), files, created)
-                written_rels.add(overlay_rel)
+            overlay_rel = f"js/plugins/{overlay_stem}.js"
+            overlay_js = render_overlay_js(target_name, lang_index, overlay_data)
+            _write_bytes_with_backup(root, overlay_rel, overlay_js.encode("utf-8"), files, created)
+            written_rels.add(overlay_rel)
             _write_bytes_with_backup(root, "js/plugins.js", new_plugins, files, created)
             written_rels.add("js/plugins.js")
 

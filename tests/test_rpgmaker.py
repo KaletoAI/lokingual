@@ -899,7 +899,7 @@ def test_empty_package_omitted_srd_default_flag_and_path_safety(tmp_path):
     mods = p.list_mods(inst, {})
     assert [m.mod_id for m in mods] == ["database"]
 
-    # srd_set_default=False keeps existing Default Language, and dialogue-only build creates NO overlay!
+    # srd_set_default=False keeps existing Default Language, and dialogue-only build still writes the overlay!
     exe_dir, srd_root = make_mv_srd_game(tmp_path / "srd2", with_extras=False)
     srd_inst = p.detect({"game_path": str(exe_dir)})[0]
     srd_mods = {m.mod_id: m for m in p.list_mods(srd_inst, {})}
@@ -907,11 +907,14 @@ def test_empty_package_omitted_srd_default_flag_and_path_safety(tmp_path):
     mem = TranslationMemory(str(tmp_path / "m2.json"), "de")
     mem.set("z1\nz2", "Z1\nZ2", TRANSLATED)
     p.build(srd_inst, srd_units, srd_mods, mem, "de", {"srd_set_default": False})
-    assert not (srd_root / "js" / "plugins" / "Lokingual_de.js").exists()
+    overlay_path = srd_root / "js" / "plugins" / "Lokingual_de.js"
+    assert overlay_path.is_file()
+    assert _extract_overlay_data(overlay_path.read_text(encoding="utf-8")) == ("Deutsch", 2, {})
     plugins_lines = (srd_root / "js" / "plugins.js").read_bytes().splitlines()
-    assert len(plugins_lines) == len(PLUGINS_JS_LINES)
+    assert len(plugins_lines) == len(PLUGINS_JS_LINES) + 1
     srd_line = plugins_lines[5].decode("utf-8").rstrip(",")
     assert json.loads(srd_line)["parameters"]["Default Language"] == "English"
+    assert json.loads(plugins_lines[9].decode("utf-8"))["name"] == "Lokingual_de"
 
     evil = TextUnit("database", "term", "System.json/gameTitle", "Mini", context="name", extra={"file": "../../evil.json"})
     mem.set("Mini", "Klein", TRANSLATED)
@@ -1795,3 +1798,268 @@ def test_choice_source_falls_back_to_srd_custom_table(tmp_path):
     assert choices["Да"].source == "Yes"                       # cmd table wins
     assert choices["Нет"].source == "No"                       # custom table fallback
     assert choices["Нет"].extra["source_lang"] == "English"
+
+
+# ----------------------------------------- 8. SRD image fallbacks & overlay
+def test_image_fallbacks(tmp_path):
+    from lokingual.plugins.rpgmaker import _image_fallbacks
+
+    root = tmp_path / "game"
+    root.mkdir()
+    assert _image_fallbacks(root, "Deutsch", ["English", "Deutsch"]) == {}
+
+    pics = root / "img" / "pictures"
+    sys_dir = root / "img" / "system"
+    pics.mkdir(parents=True)
+    sys_dir.mkdir(parents=True)
+
+    # A: English variant exists -> "English"
+    (pics / "A_[Original].png").write_bytes(b"png")
+    (pics / "A_[English].png").write_bytes(b"png")
+    # B: no variants -> "Original"
+    (pics / "B_[Original].png").write_bytes(b"png")
+    # C: target variant exists -> omitted
+    (pics / "C_[Original].png").write_bytes(b"png")
+    (pics / "C_[Deutsch].png").write_bytes(b"png")
+    # Subfolder img/system/: priority order in srd_languages (excluding target_name)
+    (sys_dir / "Title_[Original].png").write_bytes(b"png")
+    (sys_dir / "Title_[Español].png").write_bytes(b"png")
+    (sys_dir / "Title_[English].png").write_bytes(b"png")
+    (sys_dir / "SubOnlyEs_[Original].png").write_bytes(b"png")
+    (sys_dir / "SubOnlyEs_[Español].png").write_bytes(b"png")
+    # Encrypted extensions (.rpgmvp, .png_, case-insensitive)
+    (pics / "Enc_[Original].rpgmvp").write_bytes(b"enc")
+    (pics / "Enc_[English].rpgmvp").write_bytes(b"enc")
+    (pics / "Mz_[Original].PNG_").write_bytes(b"mz")
+    # Different extension does not count as matching variant
+    (pics / "DiffExt_[Original].png").write_bytes(b"png")
+    (pics / "DiffExt_[English].rpgmvp").write_bytes(b"enc")
+    # Non-image extension ignored
+    (pics / "Voice_[Original].ogg").write_bytes(b"ogg")
+    # Plain filename without _[Original] ignored
+    (pics / "Plain.png").write_bytes(b"png")
+
+    # Symlinks (both files and folders) must not be followed
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "Hidden_[Original].png").write_bytes(b"png")
+    (outside / "Real.png").write_bytes(b"png")
+    os.symlink(str(outside), str(root / "img" / "linked_dir"))
+    os.symlink(str(outside / "Real.png"), str(pics / "Sym_[Original].png"))
+    os.symlink(str(outside / "Real.png"), str(pics / "B_[English].png"))
+
+    res = _image_fallbacks(root, "Deutsch", ["Deutsch", "English", "Español"])
+    assert res == {
+        "img/pictures/A_[Original]": "English",
+        "img/pictures/B_[Original]": "Original",
+        "img/pictures/DiffExt_[Original]": "Original",
+        "img/pictures/Enc_[Original]": "English",
+        "img/pictures/Mz_[Original]": "Original",
+        "img/system/SubOnlyEs_[Original]": "Español",
+        "img/system/Title_[Original]": "English",
+    }
+    assert list(res.keys()) == sorted(res.keys())
+    assert "Deutsch" not in res.values()
+
+
+def test_build_srd_image_fallbacks_and_dialogue_only_overlay(tmp_path):
+    from lokingual.plugins.rpgmaker.srd import active_plugins
+
+    # 1. SRD build with images -> overlay contains DATA.images; no image files touched
+    exe_dir, root = make_mv_srd_game(tmp_path / "with_imgs", with_extras=False)
+    pics = root / "img" / "pictures"
+    sys_dir = root / "img" / "system"
+    pics.mkdir(parents=True)
+    sys_dir.mkdir(parents=True)
+    (pics / "A_[Original].png").write_bytes(b"a0")
+    (pics / "A_[English].png").write_bytes(b"a1")
+    (pics / "B_[Original].png").write_bytes(b"b0")
+    (pics / "C_[Original].png").write_bytes(b"c0")
+    (pics / "C_[Deutsch].png").write_bytes(b"cde")
+    (sys_dir / "Logo_[Original].rpgmvp").write_bytes(b"l0")
+    (sys_dir / "Logo_[English].rpgmvp").write_bytes(b"l1")
+    img_before = _snapshot(root / "img")
+
+    p = RpgMakerPlugin()
+    inst = p.detect({"game_path": str(exe_dir)})[0]
+    mods = {m.mod_id: m for m in p.list_mods(inst, {})}
+    units = {mid: p.extract(inst, m) for mid, m in mods.items()}
+    mem = TranslationMemory(str(tmp_path / "mem_img.json"), "de")
+    mem.set("z1\nz2", "Z1\nZ2", TRANSLATED)
+
+    res = p.build(inst, units, mods, mem, "de", {})
+    assert res.entries == 1
+    overlay_file = root / "js" / "plugins" / "Lokingual_de.js"
+    assert overlay_file.is_file()
+    ov_lang, ov_idx, ov_data = _extract_overlay_data(overlay_file.read_text(encoding="utf-8"))
+    assert (ov_lang, ov_idx) == ("Deutsch", 2)
+    assert ov_data == {
+        "images": {
+            "img/pictures/A_[Original]": "English",
+            "img/pictures/B_[Original]": "Original",
+            "img/system/Logo_[Original]": "English",
+        }
+    }
+    assert "Lokingual_de" in active_plugins((root / "js" / "plugins.js").read_bytes())
+    assert _snapshot(root / "img") == img_before
+
+    # Empty memory restores game cleanly even when images exist
+    empty_mem = TranslationMemory(str(tmp_path / "empty_img.json"), "de")
+    p.build(inst, units, mods, empty_mem, "de", {})
+    assert not overlay_file.exists()
+    assert "Lokingual_de" not in active_plugins((root / "js" / "plugins.js").read_bytes())
+
+    # 2. Dialogue-only SRD build without images -> overlay is still written and added to plugins.js
+    exe_dir2, root2 = make_mv_srd_game(tmp_path / "dlg_only", with_extras=False)
+    inst2 = p.detect({"game_path": str(exe_dir2)})[0]
+    mods2 = {m.mod_id: m for m in p.list_mods(inst2, {})}
+    units2 = {mid: p.extract(inst2, m) for mid, m in mods2.items()}
+    p.build(inst2, units2, mods2, mem, "de", {})
+    overlay_file2 = root2 / "js" / "plugins" / "Lokingual_de.js"
+    assert overlay_file2.is_file()
+    assert _extract_overlay_data(overlay_file2.read_text(encoding="utf-8")) == ("Deutsch", 2, {})
+    assert "Lokingual_de" in active_plugins((root2 / "js" / "plugins.js").read_bytes())
+
+
+def test_overlay_image_fallbacks_node_runtime(tmp_path):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not found in PATH")
+
+    exe_dir, root = make_mv_srd_game(tmp_path, with_extras=False)
+    pics = root / "img" / "pictures"
+    pics.mkdir(parents=True)
+    (pics / "A_[Original].png").write_bytes(b"png")
+    (pics / "A_[English].png").write_bytes(b"png")
+    (pics / "B_[Original].png").write_bytes(b"png")
+    (pics / "C_[Original].png").write_bytes(b"png")
+    (pics / "C_[Deutsch].png").write_bytes(b"png")
+
+    p = RpgMakerPlugin()
+    inst = p.detect({"game_path": str(exe_dir)})[0]
+    mods = {m.mod_id: m for m in p.list_mods(inst, {})}
+    units = {mid: p.extract(inst, m) for mid, m in mods.items()}
+    mem = TranslationMemory(str(tmp_path / "node_img_mem.json"), "de")
+    mem.set("z1\nz2", "Z1\nZ2", TRANSLATED)
+    p.build(inst, units, mods, mem, "de", {})
+
+    overlay_path = root / "js" / "plugins" / "Lokingual_de.js"
+    assert overlay_path.is_file()
+    subprocess.run([node, "--check", str(overlay_path)], check=True, capture_output=True, text=True)
+
+    harness = tmp_path / "run_image_overlay.js"
+    harness.write_text(
+        r"""
+const assert = require("assert");
+const overlayPath = process.argv[2];
+
+globalThis.window = globalThis;
+
+globalThis.SRD = {
+    TranslationEngine: {
+        sourceName: "Русский",
+        languages: ["English", "Deutsch"]
+    }
+};
+
+let setterCalls = 0;
+globalThis.ConfigManager = {
+    _language: 2,
+    get language() { return this._language; },
+    set language(val) { setterCalls += 1; this._language = val; },
+    isDefaultLanguage: function() { return this._language === 0; },
+    getLanguage: function() {
+        return this._language === 0
+            ? SRD.TranslationEngine.sourceName
+            : SRD.TranslationEngine.languages[this._language - 1];
+    }
+};
+
+const loaded = [];
+let throwNext = false;
+globalThis.ImageManager = {
+    loadBitmap: function(folder, filename, hue, smooth) {
+        if (throwNext) {
+            throwNext = false;
+            throw new Error("boom");
+        }
+        loaded.push({ folder, filename, hue, smooth });
+        return { folder, filename };
+    }
+};
+
+// SRD_TranslationEngine wrapper (outermost before Lokingual overlay)
+const srdOrigLoadBitmap = ImageManager.loadBitmap;
+ImageManager.loadBitmap = function(folder, filename, hue, smooth) {
+    if (!ConfigManager.isDefaultLanguage() && filename.match(/_\[Original\]$/)) {
+        var lang = ConfigManager.getLanguage();
+        var name = filename.slice(0, -11) + "_[" + lang + "]";
+        try { return srdOrigLoadBitmap.call(this, folder, name, hue, smooth); }
+        catch (e) { return srdOrigLoadBitmap.apply(this, arguments); }
+    }
+    return srdOrigLoadBitmap.apply(this, arguments);
+};
+
+require(overlayPath);
+
+// 1. Language === LANG_INDEX (2 = Deutsch)
+assert.deepStrictEqual(
+    ImageManager.loadBitmap("img/pictures/", "A_[Original]", 15, true),
+    { folder: "img/pictures/", filename: "A_[English]" }
+);
+assert.deepStrictEqual(loaded.pop(), {
+    folder: "img/pictures/",
+    filename: "A_[English]",
+    hue: 15,
+    smooth: true
+});
+
+assert.deepStrictEqual(
+    ImageManager.loadBitmap("img/pictures/", "B_[Original]", 0, false),
+    { folder: "img/pictures/", filename: "B_[Original]" }
+);
+assert.deepStrictEqual(loaded.pop(), {
+    folder: "img/pictures/",
+    filename: "B_[Original]",
+    hue: 0,
+    smooth: false
+});
+assert.strictEqual(ConfigManager._language, 2);
+assert.strictEqual(setterCalls, 0);
+
+// try/finally restores _language even if underlying loadBitmap throws
+throwNext = true;
+assert.throws(() => ImageManager.loadBitmap("img/pictures/", "B_[Original]", 0, true), /boom/);
+assert.strictEqual(ConfigManager._language, 2);
+assert.strictEqual(setterCalls, 0);
+
+// C_[Original] has C_[Deutsch].png -> not in DATA.images -> SRD loads C_[Deutsch]
+ImageManager.loadBitmap("img/pictures/", "C_[Original]", 0, true);
+assert.strictEqual(loaded.pop().filename, "C_[Deutsch]");
+
+// Unknown names pass unchanged through overlay into SRD
+ImageManager.loadBitmap("img/pictures/", "PlainPic", 0, true);
+assert.strictEqual(loaded.pop().filename, "PlainPic");
+
+ImageManager.loadBitmap("img/system/", "A_[Original]", 0, true);
+assert.strictEqual(loaded.pop().filename, "A_[Deutsch]");
+
+// 2. Other languages -> SRD behaviour unchanged
+ConfigManager._language = 1; // English
+ImageManager.loadBitmap("img/pictures/", "A_[Original]", 0, true);
+assert.strictEqual(loaded.pop().filename, "A_[English]");
+ImageManager.loadBitmap("img/pictures/", "B_[Original]", 0, true);
+assert.strictEqual(loaded.pop().filename, "B_[English]");
+ImageManager.loadBitmap("img/pictures/", "PlainPic", 0, true);
+assert.strictEqual(loaded.pop().filename, "PlainPic");
+
+ConfigManager._language = 0; // Original
+ImageManager.loadBitmap("img/pictures/", "A_[Original]", 0, true);
+assert.strictEqual(loaded.pop().filename, "A_[Original]");
+ImageManager.loadBitmap("img/pictures/", "B_[Original]", 0, true);
+assert.strictEqual(loaded.pop().filename, "B_[Original]");
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.run([node, str(harness), str(overlay_path)], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
