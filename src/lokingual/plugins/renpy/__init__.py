@@ -37,6 +37,7 @@ from .rpyc import (
     python_source,
     read_rpa_file,
     read_rpa_index,
+    rpa_tl_languages_raw,
     say_code,
     underscore_strings,
 )
@@ -746,10 +747,18 @@ class RenPyPlugin(GamePlugin):
         return [ORIGINAL, *[l for l in tl_languages(install.path, archived) if not self._is_own_language(install, l)]]
 
     def source_languages(self, install: GameInstall) -> list[str]:
-        """For the settings dialog (GUI thread): cheap, never starts the reader. Translations inside
-        archives are known only after a scan."""
+        """For the settings dialog (GUI thread): never starts the reader. Without cached scan data,
+        translations inside archives are found by a byte search in the archive index."""
         data = self._cached_game(install)
-        return self._source_languages(install, data.tl_archived if data else ())
+        if data is not None:
+            return self._source_languages(install, data.tl_archived)
+        game = _game_dir(install.path)
+        archived: set[str] = set()
+        for arc in sorted(f for f in _listdir(game) if f.lower().endswith(".rpa")):
+            path = os.path.join(game, arc)
+            if os.path.isfile(path) and not os.path.islink(path):
+                archived |= rpa_tl_languages_raw(path)
+        return self._source_languages(install, sorted(archived))
 
     def _chosen_source(self, install: GameInstall, settings: dict | None) -> str:
         req = str((settings or {}).get("source_language") or "").strip()

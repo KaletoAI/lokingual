@@ -188,10 +188,10 @@ class _IndexUnpickler(pickle.Unpickler):
         raise pickle.UnpicklingError(f"forbidden class {module}.{name}")
 
 
-def _inflate(data: bytes) -> bytes:
+def _inflate(data: bytes, limit: int = MAX_UNPACKED) -> bytes:
     d = zlib.decompressobj()
     try:
-        out = d.decompress(data, MAX_UNPACKED)
+        out = d.decompress(data, limit)
     except zlib.error as e:
         raise RpycError(f"broken compressed data: {e}") from e
     if d.unconsumed_tail:
@@ -246,9 +246,11 @@ def read_rpa_index(path: str) -> dict[str, list[Segment]]:
                 raise RpycError("unsupported archive format")
             offset = int(parts[1], 16)
             key = int(parts[2], 16) if parts[0] == b"RPA-3.0" else 0
+            if not 0 <= offset < 2 ** 62:
+                raise RpycError("bad archive index offset")
             f.seek(offset)
             compressed = f.read(MAX_INDEX + 1)
-    except (OSError, IndexError, ValueError) as e:
+    except (OSError, IndexError, ValueError, OverflowError) as e:
         if isinstance(e, RpycError):
             raise
         raise RpycError(f"cannot read archive: {e}") from e
@@ -282,6 +284,30 @@ def read_rpa_index(path: str) -> dict[str, list[Segment]]:
     return out
 
 
+_TL_NAME_RE = re.compile(rb"tl[/\\]((?!\d)\w{1,64})[/\\][^\x00-\x1f]{0,1024}?\.rpyc")
+
+
+def rpa_tl_languages_raw(path: str, limit: int = 32 * 1024 * 1024) -> set[str]:
+    """Language folders (``tl/<lang>/….rpyc``) named in an archive index, found by a plain byte
+    search in the decompressed index – no unpickling, safe for the main process."""
+    try:
+        with open(path, "rb") as f:
+            parts = f.readline(200).split()
+            if not parts or parts[0] not in (b"RPA-2.0", b"RPA-3.0"):
+                return set()
+            offset = int(parts[1], 16)
+            if not 0 <= offset < 2 ** 62:
+                return set()
+            f.seek(offset)
+            compressed = f.read(MAX_INDEX + 1)
+        if len(compressed) > MAX_INDEX:
+            return set()
+        raw = _inflate(compressed, limit)
+    except (OSError, IndexError, ValueError, OverflowError):
+        return set()
+    return {m.group(1).decode("ascii") for m in _TL_NAME_RE.finditer(raw) if m.group(1) != b"None"}
+
+
 def read_rpa_file(path: str, segments: list[Segment]) -> bytes:
     """One archived file: its segments joined (Ren'Py stores a prefix only for one-segment files)."""
     out, total = [], 0
@@ -289,11 +315,13 @@ def read_rpa_file(path: str, segments: list[Segment]) -> bytes:
         with open(path, "rb") as f:
             for off, length, prefix in segments:
                 total += length
-                if off < 0 or length < len(prefix) or total > MAX_UNPACKED:
+                if not 0 <= off < 2 ** 62 or length < len(prefix) or total > MAX_UNPACKED:
                     raise RpycError("bad archive entry")
                 f.seek(off)                     # like Ren'Py's SubFile: the prefix counts towards length
                 out.append(prefix + f.read(length - len(prefix)))
-    except OSError as e:
+    except (OSError, ValueError, OverflowError) as e:
+        if isinstance(e, RpycError):
+            raise
         raise RpycError(f"cannot read archive: {e}") from e
     return b"".join(out)
 

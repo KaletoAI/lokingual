@@ -503,13 +503,22 @@ def test_reader_memory_limit(tmp_path):
     root = tmp_path / "G"
     (root / "game").mkdir(parents=True)
     (root / "renpy").mkdir()
-    # a 300 MB string: tiny compressed, too big for a 200 MB reader
-    payload = b"\x80\x02(}]X" + struct.pack("<I", 300 * 1024 ** 2) + b"a" * (300 * 1024 ** 2) + b"at."
-    (root / "game" / "s.rpyc").write_bytes(_rpyc_raw(payload))
-    if os.name != "nt" and sys.platform == "darwin":
+    if sys.platform == "darwin":
         pytest.skip("macOS ignores RLIMIT_AS")
-    with pytest.raises(isolate.ScanError, match="memory|crashed"):
-        isolate.run("game", str(root), memory_limit=200 * 1024 ** 2)
+    # a 160 MB string: tiny compressed, too big for a 120 MB reader
+    size = 160 * 1024 ** 2
+    comp = zlib.compressobj()
+    raw = comp.compress(b"\x80\x02(}]X" + struct.pack("<I", size))
+    chunk = b"a" * (1024 ** 2)
+    for _ in range(160):
+        raw += comp.compress(chunk)
+    raw += comp.compress(b"at.") + comp.flush()
+    (root / "game" / "s.rpyc").write_bytes(b"RENPY RPC2" + struct.pack("<III", 1, 34, len(raw))
+                                           + struct.pack("<III", 0, 0, 0) + raw)
+    # POSIX: MemoryError inside the reader; Windows: the job object kills the reader
+    with pytest.raises(isolate.ScanError, match="memory" if os.name != "nt" else "memory|crashed"):
+        isolate.run("game", str(root), memory_limit=120 * 1024 ** 2)
+    assert isolate.run("game", str(root))["dialogue"] == []        # fine with the normal limit
 
 
 def test_huge_line_number_does_not_break_the_scan(tmp_path, R):
@@ -540,3 +549,46 @@ def test_source_languages_never_starts_the_reader(tmp_path, R, monkeypatch):
 
     monkeypatch.setattr(isolate, "run", boom)
     assert p.source_languages(inst) == ["Original", "german"]
+
+
+def test_failed_scan_is_retried_after_a_while(tmp_path, R, monkeypatch):
+    import lokingual.plugins.renpy as plugin_mod
+    from lokingual.plugins.renpy import isolate
+    root = make_game(tmp_path, R)
+    p = RenPyPlugin()
+    inst = p.probe(str(root))
+    orig = isolate.run
+    monkeypatch.setattr(isolate, "run", lambda *a, **k: (_ for _ in ()).throw(isolate.ScanError("boom")))
+    with pytest.raises(ValueError, match="boom"):
+        p.list_mods(inst, {})
+    monkeypatch.setattr(isolate, "run", orig)
+    with pytest.raises(ValueError, match="boom"):                  # remembered
+        p.list_mods(inst, {})
+    monkeypatch.setattr(plugin_mod, "_RETRY_AFTER", 0.0)
+    assert [m.mod_id for m in p.list_mods(inst, {})] == ["dialogue", "strings"]
+
+
+def test_archived_translation_offered_without_reader(tmp_path, R, monkeypatch):
+    """A translation inside an .rpa must be offered in the settings dialog even before a scan –
+    otherwise saving the dialog would reset a stored source language."""
+    from lokingual.plugins.renpy import isolate
+    root = make_game(tmp_path, R)
+    tl = rpyc_bytes([tsay(R, "start_1a2b3c4d", "e", "Hallo!", lang="german")])
+    write_rpa(root / "game" / "tl.rpa", {"tl/german/script.rpyc": tl, "tl/None/common.rpyc": tl})
+    monkeypatch.setattr(isolate, "run", lambda *a, **k: (_ for _ in ()).throw(AssertionError("reader")))
+    assert RenPyPlugin().source_languages(RenPyPlugin().probe(str(root))) == ["Original", "german"]
+    monkeypatch.undo()
+    p = RenPyPlugin()
+    inst = p.probe(str(root))
+    _mods, units = _scan(p, inst, {"source_language": "german"})
+    assert {u.key: u.source for u in units["dialogue"]}["start_1a2b3c4d"] == "Hallo!"
+
+
+def test_bad_archive_offset_fails_one_file_only(tmp_path, R):
+    from lokingual.plugins.renpy.rpyc import read_rpa_file
+    arc = tmp_path / "a.rpa"
+    arc.write_bytes(b"x" * 10)
+    with pytest.raises(RpycError):
+        read_rpa_file(str(arc), [(2 ** 64, 4, b"")])
+    with pytest.raises(RpycError):
+        read_rpa_index(str(arc))

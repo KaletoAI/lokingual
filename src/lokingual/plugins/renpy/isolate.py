@@ -61,6 +61,10 @@ def _set_limits(memory_limit: int, max_answer: int, timeout: float) -> None:
     lower(resource.RLIMIT_CPU, int(timeout) + 30)
 
 
+class _AnswerTooLarge(Exception):
+    pass
+
+
 class _CappedWriter:
     """A text sink that refuses to grow beyond ``limit`` characters (ASCII JSON: = bytes)."""
 
@@ -70,7 +74,7 @@ class _CappedWriter:
     def write(self, s: str) -> None:
         self.left -= len(s)
         if self.left < 0:
-            raise OverflowError("answer too large")
+            raise _AnswerTooLarge()
         self.f.write(s)
 
 
@@ -99,12 +103,12 @@ def child_main(argv: list[str]) -> int:
             return 0
         except MemoryError:
             answer = {"error": "The game's scripts need more memory than allowed."}
-        except OverflowError:
+        except _AnswerTooLarge:
             answer = {"error": "The game's scripts produce more text than allowed."}
         except BaseException as e:            # noqa: BLE001 – report everything, the parent decides
             msg = str(e).splitlines()[0] if str(e) else ""
-            answer = {"error": f"{type(e).__name__}: {msg}"[:500]}
-        _write_answer(answer_path, answer, 4096)
+            answer = {"error": f"{type(e).__name__}: {msg}"[:300]}
+        _write_answer(answer_path, answer, 16384)       # 300 chars, each at most 12 bytes escaped
         return 0
     except BaseException:                     # noqa: BLE001 – even the error report failed
         return 3
@@ -113,7 +117,7 @@ def child_main(argv: list[str]) -> int:
 # ------------------------------------------------------------------ Windows job object
 def _windows_start_in_job(cmd: list[str], limit: int):
     """Start ``cmd`` suspended, put it into a job object (killed as a whole when the job handle is
-    closed; with a per-process memory limit), then let it run. Returns ``(Popen, job)``."""
+    closed; with a per-process memory limit), then let it run. Returns ``(Popen, job or None)``."""
     import ctypes
     from ctypes import wintypes
 
@@ -138,37 +142,41 @@ def _windows_start_in_job(cmd: list[str], limit: int):
                     ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
                     ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
 
+    # The job is best effort: where nested jobs are refused, the reader runs with the time limit only.
+    job = None
     raw = k32.CreateJobObjectW(None, None)
-    if not raw:
-        raise OSError("could not create a job object")
-    job = wintypes.HANDLE(raw)
-    info = EXTENDED()
-    JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x100, 0x2000
-    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | (
-        JOB_OBJECT_LIMIT_PROCESS_MEMORY if limit else 0)
-    info.ProcessMemoryLimit = limit or 0
-    if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
-        k32.CloseHandle(job)
-        raise OSError("could not configure the job object")
+    if raw:
+        job = wintypes.HANDLE(raw)
+        info = EXTENDED()
+        JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x100, 0x2000
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | (
+            JOB_OBJECT_LIMIT_PROCESS_MEMORY if limit else 0)
+        info.ProcessMemoryLimit = limit or 0
+        if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            k32.CloseHandle(job)
+            job = None
     CREATE_SUSPENDED, CREATE_NO_WINDOW = 0x4, 0x08000000
     try:
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, creationflags=CREATE_SUSPENDED | CREATE_NO_WINDOW)
     except BaseException:
-        k32.CloseHandle(job)
+        if job:
+            k32.CloseHandle(job)
         raise
     try:
         handle = wintypes.HANDLE(int(proc._handle))      # the process handle Popen keeps open
-        if not k32.AssignProcessToJobObject(job, handle):
-            raise OSError("could not put the script reader into a job object")
+        if job and not k32.AssignProcessToJobObject(job, handle):
+            k32.CloseHandle(job)
+            job = None
         if ntdll.NtResumeProcess(handle) != 0:
             raise OSError("could not start the script reader")
     except BaseException:
         proc.kill()
         proc.wait()
-        k32.CloseHandle(job)
+        if job:
+            k32.CloseHandle(job)
         raise
-    return proc, (k32, job)
+    return proc, ((k32, job) if job else None)
 
 
 def _end_job(job) -> None:
@@ -244,7 +252,7 @@ def run(task: str, *args, timeout: float = TIMEOUT, memory_limit: int = MEMORY_L
                 raise ScanError(f"Reading the game's scripts crashed (exit code {code}). A script file may be "
                                 "damaged, crafted to crash readers, or need more memory than allowed.")
             raise ScanError(f"The script reader could not run (exit code {code}).")
-        if size > max_answer + 4096:
+        if size > max_answer + 16384:
             raise ScanError("The script reader sent a too large answer.")
         try:
             with open(answer, encoding="ascii") as f:
