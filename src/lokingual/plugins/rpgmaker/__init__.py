@@ -14,7 +14,17 @@ from ...core.fsutil import atomic_write_json, atomic_write_text
 from ...core.memory import TranslationMemory
 from ...core.units import ModInfo, TextUnit
 from ..base import BuildResult, GameInstall, GamePlugin, inside
-from .codes import context_line, decode, encode, is_translatable, looks_like_script, wrap_message
+from .codes import (
+    context_line,
+    decode,
+    encode,
+    find_name_window_speaker,
+    is_translatable,
+    looks_like_script,
+    render_name_window,
+    split_name_window,
+    wrap_message,
+)
 from .srd import (
     SrdConfig,
     active_plugins,
@@ -32,7 +42,9 @@ __all__ = [
     "decode",
     "encode",
     "is_translatable",
+    "render_name_window",
     "source_languages",
+    "split_name_window",
     "word_wrap_plugin",
     "wrap_message",
 ]
@@ -1010,16 +1022,61 @@ class RpgMakerPlugin(GamePlugin):
             if en_val:
                 extra["reference"] = {"English": en_val}
 
-        encoded = encode(raw_source)
+        prefix = ""
+        text_for_unit = raw_source
+        if kind in ("message", "textstore"):
+            nw = split_name_window(raw_source)
+            if nw is not None:
+                prefix, name_plain, text_for_unit = nw
+                extra["name_window"] = {"name": name_plain}
+                extra["legacy_sources"] = [encode(raw_source)]
+
+        encoded = encode(text_for_unit)
         return TextUnit(
             mod_id=mod_id,
             kind=kind,
             key=key,
             source=encoded,
+            prefix=prefix,
             context=context,
             extra=extra,
-            translatable=is_translatable(encoded) and not looks_like_script(raw_source),
+            translatable=is_translatable(encoded) and not looks_like_script(text_for_unit),
         )
+
+    @staticmethod
+    def _with_speaker_names(mod_id: str, units_iter: Iterator[TextUnit]) -> Iterator[TextUnit]:
+        speaker_legacy: dict[str, list[str]] = {}
+        speaker_lang: dict[str, str] = {}
+        for u in units_iter:
+            yield u
+            nw = u.extra.get("name_window") if isinstance(u.extra, dict) else None
+            if isinstance(nw, dict):
+                name_plain = nw.get("name")
+                if isinstance(name_plain, str) and name_plain:
+                    lst = speaker_legacy.setdefault(name_plain, [])
+                    if name_plain not in speaker_lang:
+                        sl = u.extra.get("source_lang")
+                        if isinstance(sl, str) and sl:
+                            speaker_lang[name_plain] = sl
+                    leg = u.extra.get("legacy_sources")
+                    if isinstance(leg, list):
+                        for s in leg:
+                            if isinstance(s, str) and s and len(lst) < 5 and s not in lst:
+                                lst.append(s)
+        for name_plain, legacy_sources in speaker_legacy.items():
+            src = encode(name_plain)
+            extra: dict = {"legacy_sources": legacy_sources}
+            if name_plain in speaker_lang:
+                extra["source_lang"] = speaker_lang[name_plain]
+            yield TextUnit(
+                mod_id=mod_id,
+                kind="speaker_name",
+                key=f"names/{name_plain}",
+                source=src,
+                context="Speaker name shown in the message name box",
+                extra=extra,
+                translatable=is_translatable(src),
+            )
 
     def _iter_event_list(
         self,
@@ -1076,7 +1133,9 @@ class RpgMakerPlugin(GamePlugin):
                         context_text=prev_msg_ctx,
                     )
                     if u_msg is not None:
-                        prev_msg_ctx = choice_ctx = context_line(decode(u_msg.source), speaker=mz_speaker)
+                        prev_msg_ctx = choice_ctx = context_line(
+                            u_msg.prefix + decode(u_msg.source), speaker=mz_speaker
+                        )
                         yield u_msg
                 ci = end_ci
                 continue
@@ -1123,6 +1182,11 @@ class RpgMakerPlugin(GamePlugin):
             ci += 1
 
     def _iter_dialogue(self, install: GameInstall, settings: dict | None, mod_id: str = "dialogue") -> Iterator[TextUnit]:
+        return self._with_speaker_names(mod_id, self._iter_dialogue_units(install, settings, mod_id=mod_id))
+
+    def _iter_dialogue_units(
+        self, install: GameInstall, settings: dict | None, mod_id: str = "dialogue"
+    ) -> Iterator[TextUnit]:
         root = install.path
         orig_lang, chosen_lang, has_en_ref = _resolve_source_language(install, settings)
         srd_active = bool(install.extra.get("srd"))
@@ -1428,6 +1492,11 @@ class RpgMakerPlugin(GamePlugin):
                 yield u
 
     def _iter_textstore(self, install: GameInstall, settings: dict | None, mod_id: str = "textstore") -> Iterator[TextUnit]:
+        return self._with_speaker_names(mod_id, self._iter_textstore_units(install, settings, mod_id=mod_id))
+
+    def _iter_textstore_units(
+        self, install: GameInstall, settings: dict | None, mod_id: str = "textstore"
+    ) -> Iterator[TextUnit]:
         if not install.extra.get("srd"):
             return
         root = install.path
@@ -1463,7 +1532,7 @@ class RpgMakerPlugin(GamePlugin):
                     context_text=prev_ts_ctx,
                 )
                 if u is not None:
-                    prev_ts_ctx = context_line(decode(u.source))
+                    prev_ts_ctx = context_line(u.prefix + decode(u.source))
                     yield u
 
     def _iter_quests(self, install: GameInstall, settings: dict | None, mod_id: str = "quests") -> Iterator[TextUnit]:
@@ -1568,6 +1637,65 @@ class RpgMakerPlugin(GamePlugin):
                     if u is not None:
                         yield u
 
+    def migrate_translation(self, unit: TextUnit, legacy_source: str, legacy_dst: str) -> str | None:
+        if unit is None or not isinstance(legacy_source, str) or not isinstance(legacy_dst, str):
+            return None
+        if not legacy_source or not legacy_dst:
+            return None
+        if unit.kind in ("message", "textstore") and unit.prefix:
+            src_split = split_name_window(decode(legacy_source))
+            if src_split is None or encode(src_split[2]) != unit.source:
+                return None
+            dst_split = split_name_window(decode(legacy_dst))
+            res = encode(dst_split[2]) if dst_split is not None else legacy_dst
+            return res if res and res.strip() else None
+        if unit.kind == "speaker_name":
+            if not unit.source:
+                return None
+            src_split = split_name_window(decode(legacy_source))
+            if src_split is None or src_split[1] != decode(unit.source):
+                return None
+            dst_name = find_name_window_speaker(decode(legacy_dst))
+            if not dst_name or dst_name == decode(unit.source):
+                # Missing or left untranslated by the model: let the name be translated anew.
+                return None
+            res = encode(dst_name)
+            return res if res and res.strip() else None
+        return None
+
+    @staticmethod
+    def _resolve_unit_dst(u: TextUnit, memory: TranslationMemory) -> str | None:
+        if u.kind == "speaker_name":
+            return None
+        if u.translatable:
+            line = memory.translation(u.source)
+            if line is None:
+                return None
+        elif u.prefix and not looks_like_script(decode(u.source)):
+            # Nothing to translate in the line itself (e.g. only the name window): keep the line,
+            # but still write the translated speaker name when there is one.
+            line = u.source
+        else:
+            return None
+        dst = decode(line)
+        if u.prefix:
+            nw_meta = u.extra.get("name_window") if isinstance(u.extra, dict) else None
+            if isinstance(nw_meta, dict) and isinstance(nw_meta.get("name"), str):
+                name_plain = nw_meta["name"]
+            else:
+                parsed_nw = split_name_window(u.prefix)
+                name_plain = parsed_nw[1] if parsed_nw is not None else ""
+            raw_name_dst = memory.translation(encode(name_plain)) if name_plain else None
+            if not u.translatable and raw_name_dst is None:
+                return None
+            if name_plain:
+                name_dst = decode(raw_name_dst) if raw_name_dst is not None else name_plain
+                prefix_dst = render_name_window(u.prefix, name_plain, name_dst)
+            else:
+                prefix_dst = u.prefix
+            dst = prefix_dst + dst
+        return dst
+
     # ------------------------------------------------------------------- build
     def build(
         self,
@@ -1640,10 +1768,9 @@ class RpgMakerPlugin(GamePlugin):
 
         for mod_id, mod_units in units.items():
             for u in mod_units:
-                raw_dst = memory.translation(u.source) if u.translatable else None
-                if raw_dst is None:
+                dst = self._resolve_unit_dst(u, memory)
+                if dst is None:
                     continue
-                dst = decode(raw_dst)
 
                 if u.kind in ("message", "scroll"):
                     srd_key = u.extra.get("srd")
@@ -1864,14 +1991,14 @@ class RpgMakerPlugin(GamePlugin):
 
         for mod_id, mod_units in units.items():
             for u in mod_units:
-                raw_dst = memory.translation(u.source) if u.translatable else None
-                if raw_dst is None:
+                dst = self._resolve_unit_dst(u, memory)
+                if dst is None:
                     continue
                 rel_file = u.extra.get("file")
                 if not isinstance(rel_file, str):
                     continue
                 norm, _, _ = _checked_paths(root, rel_file)
-                per_file.setdefault(norm, []).append((mod_id, u, decode(raw_dst)))
+                per_file.setdefault(norm, []).append((mod_id, u, dst))
 
         files, created = _load_manifest_state(root)
         written_rels: set[str] = set()

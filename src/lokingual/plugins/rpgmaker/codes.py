@@ -81,8 +81,15 @@ def is_translatable(source: str) -> bool:
     return _core_is_translatable(normalised)
 
 
-# Name-window codes (YEP_MessageCore): \n<Name>, \nc<Name>, \nr<Name>; the name may contain codes.
-_NAMEBOX_RE = re.compile(r"\\n[cr]?<([^<>\r\n]*)>", re.IGNORECASE)
+# Name-window codes (YEP_MessageCore): \n<Name>, \nc<Name>, \nr<Name>, \nl<Name>;
+# optional \X[n] color/control codes may surround the tag, and the name itself may contain codes.
+_BOX_CODE_PAT = r"\\(?![NnVvPpIi]\[)[A-Za-z]+\[\d+\]"
+_NAMEBOX_INNER_PAT = rf"\\n[crl]?(?:{_BOX_CODE_PAT})*<([^<>\r\n]*)>"
+_NAMEBOX_RE = re.compile(_NAMEBOX_INNER_PAT, re.IGNORECASE)
+_SPLIT_NAMEBOX_RE = re.compile(
+    rf"^(?:{_BOX_CODE_PAT})*{_NAMEBOX_INNER_PAT}(?:{_BOX_CODE_PAT})*",
+    re.IGNORECASE,
+)
 _STRIP_CODE_RE = re.compile(
     r"\\[A-Za-z]+(?:\[[^\[\]\r\n]*\])?"     # \Letters or \Letters[...]
     r"|\\[.|!><^${}\\]"                     # \. \| \! \> \< \^ \$ \{ \} \\
@@ -92,6 +99,66 @@ _WS_RE = re.compile(r"\s+")
 
 def _strip_codes(text: str) -> str:
     return _WS_RE.sub(" ", _STRIP_CODE_RE.sub("", text)).strip()
+
+
+def _plain_name(content: str) -> str:
+    return _STRIP_CODE_RE.sub("", content).strip()
+
+
+def split_name_window(raw: str) -> tuple[str, str, str] | None:
+    """Split a leading YEP name-window prefix into ``(prefix_raw, name_plain, rest_raw)``, or ``None``."""
+    if not isinstance(raw, str) or not raw:
+        return None
+    m = _SPLIT_NAMEBOX_RE.match(raw)
+    if m is None:
+        return None
+    return m.group(0), _plain_name(m.group(1)), raw[m.end() :]
+
+
+def find_name_window_speaker(raw: str) -> str | None:
+    """Return ``name_plain`` of the first name-window code in ``raw``, or ``None`` if none exists."""
+    if not isinstance(raw, str) or not raw:
+        return None
+    m = _NAMEBOX_RE.search(raw)
+    if m is None:
+        return None
+    return _plain_name(m.group(1))
+
+
+def render_name_window(prefix_raw: str, name_plain: str, new_name: str) -> str:
+    """Replace ``name_plain`` with ``new_name`` inside ``<…>`` of ``prefix_raw``, keeping codes intact.
+
+    Returns ``prefix_raw`` unchanged when ``name_plain`` is empty or split across multiple segments by codes.
+    """
+    if not isinstance(prefix_raw, str) or not prefix_raw or not name_plain or new_name == name_plain:
+        return prefix_raw
+    m = _SPLIT_NAMEBOX_RE.fullmatch(prefix_raw) or _NAMEBOX_RE.search(prefix_raw)
+    if m is None:
+        return prefix_raw
+    inner = m.group(1)
+    parts: list[tuple[bool, str]] = []
+    pos = 0
+    for cm in _STRIP_CODE_RE.finditer(inner):
+        if cm.start() > pos:
+            parts.append((False, inner[pos : cm.start()]))
+        parts.append((True, cm.group(0)))
+        pos = cm.end()
+    if pos < len(inner):
+        parts.append((False, inner[pos:]))
+
+    text_indices = [idx for idx, (is_code, seg) in enumerate(parts) if not is_code and seg.strip()]
+    if len(text_indices) != 1:
+        return prefix_raw
+    target_idx = text_indices[0]
+    seg = parts[target_idx][1]
+    if seg.strip() != name_plain:
+        return prefix_raw
+    sub_pos = seg.find(name_plain)
+    if sub_pos < 0:
+        return prefix_raw
+    parts[target_idx] = (False, seg[:sub_pos] + new_name + seg[sub_pos + len(name_plain) :])
+    new_inner = "".join(piece for _, piece in parts)
+    return prefix_raw[: m.start(1)] + new_inner + prefix_raw[m.end(1) :]
 
 
 def plain_text(raw: str, limit: int = 160, *, speaker: str = "") -> tuple[str, str]:

@@ -88,7 +88,7 @@ def main(argv: list[str]) -> int:
         print(f"  Translatable units: {trans_count}")
         print(f"  Unique sources:     {unique_sources} ({unique_trans_sources} translatable)")
         for kind, cnt in sorted(kind_total.items()):
-            print(f"    kind={kind:10s} total={cnt:6d}  translatable={kind_trans[kind]:6d}")
+            print(f"    kind={kind:12s} total={cnt:6d}  translatable={kind_trans[kind]:6d}")
         for u in units:
             bucket = by_kind_samples.setdefault(u.kind, [])
             if len(bucket) < 5:
@@ -110,6 +110,8 @@ def main(argv: list[str]) -> int:
             flag = "T" if u.translatable else "-"
             slang = u.extra.get("source_lang", "")
             print(f"  [{flag}] ({slang}) {u.key}: {_preview(u.source)}")
+            if u.prefix:
+                print(f"        prefix={_preview(u.prefix)}")
             ctx = u.extra.get("context")
             if ctx:
                 print(f"        context={_preview(ctx)}")

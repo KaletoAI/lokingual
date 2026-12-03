@@ -2166,8 +2166,8 @@ def test_word_wrap_build_inplace_mv(tmp_path):
     units_no = {mid: p.extract(inst_no, m) for mid, m in mods_no.items()}
 
     mem = TranslationMemory(str(tmp_path / "mv_wrap_mem.json"), "de")
-    src_msg = "{n}<Anna>First line\nSecond line"
-    dst_msg = "{n}<Anna>Erste Zeile\nZweite Zeile\n\nDritter Absatz"
+    src_msg = "First line\nSecond line"
+    dst_msg = "Erste Zeile\nZweite Zeile\n\nDritter Absatz"
     mem.set(src_msg, dst_msg, TRANSLATED)
     mem.set("Yes", "Ja\ndoch", TRANSLATED)
     mem.set("Old chronicle\nline two", "Alte Chronik\nZeile zwei", TRANSLATED)
@@ -2224,6 +2224,7 @@ def test_word_wrap_build_inplace_mv(tmp_path):
     # Source, keys, and translation memory remain untouched
     rescan = {u.key: u for u in p.extract(inst_yep, mods_yep["dialogue"])}
     assert rescan["Map001.json/e1/p0/i0"].source == src_msg
+    assert rescan["Map001.json/e1/p0/i0"].prefix == r"\n<Anna>"
     assert mem.translation(src_msg) == dst_msg
 
     # wordwrap with YEP -> single 401 line, no warning
@@ -2322,3 +2323,447 @@ def test_word_wrap_build_srd(tmp_path):
     trans_unk_yep = json.loads((root_yep / "data" / "Translations.json").read_text(encoding="utf-8"))
     assert trans_unk_yep["msg"]["z1\nz2"]["Deutsch"] == "Zeile 1 Zeile 2<br><br>Absatz 2<WordWrap>"
 
+
+# ----------------------------------------- 10. Name windows & speaker_name
+def test_split_and_render_name_window():
+    from lokingual.plugins.rpgmaker.codes import render_name_window, split_name_window
+
+    # All real-game shapes (with synthetic names/texts)
+    s1 = r"\n<\c[10]Кира\c[0]>Пойдём дальше."
+    assert split_name_window(s1) == (r"\n<\c[10]Кира\c[0]>", "Кира", "Пойдём дальше.")
+    assert render_name_window(r"\n<\c[10]Кира\c[0]>", "Кира", "Kira") == r"\n<\c[10]Kira\c[0]>"
+
+    s2 = r"\nr<\c[30]Ноэми>\fi«Свежий хлеб!»"
+    assert split_name_window(s2) == (r"\nr<\c[30]Ноэми>", "Ноэми", r"\fi«Свежий хлеб!»")
+    assert render_name_window(r"\nr<\c[30]Ноэми>", "Ноэми", "Noemi") == r"\nr<\c[30]Noemi>"
+
+    s3 = r"\nr\c[30]<\c[30]Ноэми\c[30]>\c[0]Готово!"
+    assert split_name_window(s3) == (r"\nr\c[30]<\c[30]Ноэми\c[30]>\c[0]", "Ноэми", "Готово!")
+    assert (
+        render_name_window(r"\nr\c[30]<\c[30]Ноэми\c[30]>\c[0]", "Ноэми", "Noemi")
+        == r"\nr\c[30]<\c[30]Noemi\c[30]>\c[0]"
+    )
+
+    s4 = r"\n<\C[21]Борис\C[0]>Здравствуй."
+    assert split_name_window(s4) == (r"\n<\C[21]Борис\C[0]>", "Борис", "Здравствуй.")
+    assert render_name_window(r"\n<\C[21]Борис\C[0]>", "Борис", "Boris") == r"\n<\C[21]Boris\C[0]>"
+
+    s5 = r"\nr<???>Кто там?"
+    assert split_name_window(s5) == (r"\nr<???>", "???", "Кто там?")
+    assert render_name_window(r"\nr<???>", "???", "???") == r"\nr<???>"
+
+    # Leading \X[n], \nc / \nl, case-insensitivity, untrimmed rest_raw
+    s6 = "\\c[14]\\NL< \\c[14]Павел\\c[0] >\\c[0]  Первая строка\nВторая строка  "
+    assert split_name_window(s6) == (
+        r"\c[14]\NL< \c[14]Павел\c[0] >\c[0]",
+        "Павел",
+        "  Первая строка\nВторая строка  ",
+    )
+    assert (
+        render_name_window(r"\c[14]\NL< \c[14]Павел\c[0] >\c[0]", "Павел", "Pavel")
+        == r"\c[14]\NL< \c[14]Pavel\c[0] >\c[0]"
+    )
+    assert split_name_window(r"\NC<Вера>\N[3], идём!") == (r"\NC<Вера>", "Вера", r"\N[3], идём!")
+
+    # \N[3] actor code at start & plain texts without name window -> None
+    assert split_name_window(r"\N[3] нашёл ключ!") is None
+    assert split_name_window(r"\N[3]") is None
+    assert split_name_window(r"\n[3] нашёл ключ!") is None
+    assert split_name_window(r"\N[3]<тест>") is None
+    assert split_name_window(r"\N[3]\n<Кира>Текст") is None
+    assert split_name_window("Обычный текст без окна имени") is None
+    assert split_name_window(r"\C[2]Просто цветной текст\C[0]") is None
+    assert split_name_window("") is None
+
+    # Codes inside the name itself (non-contiguous plain name) -> prefix unchanged
+    split_mid = r"\n<\c[10]Ки\c[20]ра\c[0]>"
+    assert render_name_window(split_mid, "Кира", "Kira") == split_mid
+    # Single-letter name matching code letter does not corrupt \c[10]
+    assert render_name_window(r"\n<\c[10]c\c[0]>", "c", "K") == r"\n<\c[10]K\c[0]>"
+
+
+def test_extract_name_windows_dialogue_and_textstore(tmp_path, capsys):
+    import smoke_rpgmaker
+
+    exe_dir, root = make_mv_srd_game(tmp_path, with_extras=False)
+    # 7 messages for Кира (including a duplicate) + ??? + Борис + empty-body name window + choice/scroll
+    _write_json(root / "data" / "Map001.json", {
+        "events": [
+            None,
+            {
+                "id": 1,
+                "name": "Scene",
+                "pages": [
+                    {
+                        "list": [
+                            _cmd(101, "", 0, 0, 2),
+                            _cmd(401, r"\n<\c[10]Кира\c[0]>Реплика 1"),
+                            _cmd(101, "", 0, 0, 2),
+                            _cmd(401, r"\n<\c[10]Кира\c[0]>Реплика 1"),  # duplicate legacy source
+                            _cmd(101, "", 0, 0, 2),
+                            _cmd(401, r"\nr<???>Шорох в тени."),
+                            _cmd(101, "", 0, 0, 2),
+                            _cmd(401, r"\nr<\c[30]Кира>\fi«Реплика 2»"),
+                            _cmd(102, [r"\n<Кира>Выбор А", "Выбор Б"], -1, -1, 2, 0),
+                            _cmd(402, 0, r"\n<Кира>Выбор А"),
+                            _cmd(404),
+                            _cmd(105, 2, False),
+                            _cmd(405, r"\n<Кира>Строка свитка"),
+                            _cmd(101, "", 0, 0, 2),
+                            _cmd(401, r"\n<\C[21]Борис\C[0]>Здравствуй!"),
+                            _cmd(101, "", 0, 0, 2),
+                            _cmd(401, r"\n<Кира>Реплика 3"),
+                            _cmd(101, "", 0, 0, 2),
+                            _cmd(401, r"\n<Кира>Реплика 4"),
+                            _cmd(101, "", 0, 0, 2),
+                            _cmd(401, r"\n<Кира>Реплика 5"),
+                            _cmd(101, "", 0, 0, 2),
+                            _cmd(401, r"\n<Кира>Реплика 6"),
+                            _cmd(101, "", 0, 0, 2),
+                            _cmd(401, r"\n<Борис>\C[0]"),  # no remaining text -> not translatable
+                        ]
+                    }
+                ],
+            },
+        ]
+    })
+    _write_json(root / "data" / "CommonEvents.json", [None])
+
+    ts_js = r"""
+    (function() {
+        function changeLanguage(){
+            if (ConfigManager.language === 0){
+                text = {
+                    t1 :'\x1bnr<\x1bc[30]Вера>Первая запись',
+                    t2 :'\x1bn<???>Тайный голос',
+                    t3 :'\x1bnr<\x1bc[30]Вера>Вторая запись',
+                }
+                choice = {
+                    c1 :'Обычный вариант',
+                }
+            }else{
+                text = {}
+                choice = {}
+            }
+        }
+    })();
+    """
+    (root / "js" / "plugins" / "TextStore.js").write_text(ts_js, encoding="utf-8")
+
+    p = RpgMakerPlugin()
+    inst = p.detect({"game_path": str(exe_dir)})[0]
+    mods = {m.mod_id: m for m in p.list_mods(inst, {})}
+
+    dlg_list = p.extract(inst, mods["dialogue"])
+    dlg = {u.key: u for u in dlg_list}
+
+    # Message unit: source without prefix, raw prefix, name_window, legacy_sources, context preserved
+    m0 = dlg["Map001.json/e1/p0/i0"]
+    assert m0.source == "Реплика 1"
+    assert m0.prefix == r"\n<\c[10]Кира\c[0]>"
+    assert m0.extra["name_window"] == {"name": "Кира"}
+    assert m0.extra["legacy_sources"] == ["{n}<{c[10]}Кира{c[0]}>Реплика 1"]
+    assert m0.translatable is True
+
+    m_quote = dlg["Map001.json/e1/p0/i6"]
+    assert m_quote.source == "{fi}«Реплика 2»"
+    assert m_quote.prefix == r"\nr<\c[30]Кира>"
+    assert m_quote.extra["context"] == "???: Шорох в тени."
+
+    # Choice and scroll remain untouched even when starting with \n<...>
+    ch_a = dlg["Map001.json/e1/p0/i8/c0"]
+    assert ch_a.kind == "choice"
+    assert ch_a.prefix == ""
+    assert ch_a.source == "{n}<Кира>Выбор А"
+    assert ch_a.extra["context"] == "Кира: «Реплика 2»"
+    assert "name_window" not in ch_a.extra
+
+    scr = dlg["Map001.json/e1/p0/i11"]
+    assert scr.kind == "scroll"
+    assert scr.prefix == ""
+    assert scr.source == "{n}<Кира>Строка свитка"
+    assert "name_window" not in scr.extra
+
+    # Empty remaining text after name window -> not translatable
+    m_empty = dlg["Map001.json/e1/p0/i23"]
+    assert m_empty.source == ""
+    assert m_empty.prefix == r"\n<Борис>\C[0]"
+    assert m_empty.translatable is False
+
+    # speaker_name units: at the end of the package list, in order of first appearance, unique, max 5 legacy_sources
+    spk_units = [u for u in dlg_list if u.kind == "speaker_name"]
+    assert dlg_list[-3:] == spk_units
+    assert [u.key for u in spk_units] == ["names/Кира", "names/???", "names/Борис"]
+
+    u_kira, u_unk, u_boris = spk_units
+    assert u_kira.source == "Кира"
+    assert u_kira.context == "Speaker name shown in the message name box"
+    assert u_kira.translatable is True
+    assert u_kira.extra["legacy_sources"] == [
+        "{n}<{c[10]}Кира{c[0]}>Реплика 1",
+        "{nr}<{c[30]}Кира>{fi}«Реплика 2»",
+        "{n}<Кира>Реплика 3",
+        "{n}<Кира>Реплика 4",
+        "{n}<Кира>Реплика 5",
+    ]
+    assert u_unk.source == "???"
+    assert u_unk.translatable is False
+    assert u_unk.extra["legacy_sources"] == ["{nr}<???>Шорох в тени."]
+    assert u_boris.source == "Борис"
+    assert u_boris.translatable is True
+
+    # TextStore extraction: same splitting & speaker_name behavior
+    ts_list = p.extract(inst, mods["textstore"])
+    ts = {u.key: u for u in ts_list}
+    assert ts["TextStore/text/t1"].source == "Первая запись"
+    assert ts["TextStore/text/t1"].prefix == r"\nr<\c[30]Вера>"
+    assert ts["TextStore/text/t1"].extra["name_window"] == {"name": "Вера"}
+    assert ts["TextStore/text/t1"].extra["name"] == "t1"
+    assert ts["TextStore/text/t1"].extra["legacy_sources"] == ["{nr}<{c[30]}Вера>Первая запись"]
+    assert ts["TextStore/text/t2"].extra["context"] == "Вера: Первая запись"
+    assert ts["TextStore/choice/c1"].prefix == ""
+
+    ts_spk = [u for u in ts_list if u.kind == "speaker_name"]
+    assert ts_list[-2:] == ts_spk
+    assert [u.key for u in ts_spk] == ["names/Вера", "names/???"]
+    assert ts_spk[0].translatable is True
+    assert ts_spk[0].extra["legacy_sources"] == [
+        "{nr}<{c[30]}Вера>Первая запись",
+        "{nr}<{c[30]}Вера>Вторая запись",
+    ]
+    assert ts_spk[1].translatable is False
+
+    # Smoke script output lists kind=speaker_name and prints prefix=...
+    assert smoke_rpgmaker.main(["smoke_rpgmaker.py", str(exe_dir)]) == 0
+    smoke_out = capsys.readouterr().out
+    assert "kind=speaker_name" in smoke_out
+    assert r"prefix=\n<\c[10]Кира\c[0]>" in smoke_out
+
+
+def test_build_name_windows_inplace_and_srd(tmp_path):
+    events = [
+        _cmd(101, "", 0, 0, 2),
+        _cmd(401, r"\nr\c[30]<\c[30]Ноэми\c[30]>\c[0]Первая строка"),
+        _cmd(401, "вторая строка"),
+        _cmd(101, "", 0, 0, 2),
+        _cmd(401, r"\n<\c[10]Кира\c[0]>Жду ответа."),
+        _cmd(101, "", 0, 0, 2),
+        _cmd(401, r"\n<\C[21]Борис\C[0]>Без перевода строки."),
+    ]
+
+    # 1. In-place build (without and with YEP word wrap)
+    root_ip = _make_plain_mv_game(tmp_path, events, name="IpNameWin")
+    p = RpgMakerPlugin()
+    inst_ip = p.detect({"game_path": str(root_ip)})[0]
+    mods_ip = {m.mod_id: m for m in p.list_mods(inst_ip, {})}
+    units_ip = {mid: p.extract(inst_ip, m) for mid, m in mods_ip.items()}
+
+    mem = TranslationMemory(str(tmp_path / "nw_mem.json"), "de")
+    # Ноэми: line + name translated; Кира: line translated, name NOT translated; Борис: ONLY name translated
+    mem.set("Первая строка\nвторая строка", "Erste Zeile\nzweite Zeile", TRANSLATED)
+    mem.set("Ноэми", "Noemi", TRANSLATED)
+    mem.set("Жду ответа.", "Ich warte auf Antwort.", TRANSLATED)
+    mem.set("Борис", "Boris", TRANSLATED)
+
+    res_ip = p.build(inst_ip, units_ip, mods_ip, mem, "de", {})
+    assert res_ip.entries == 2  # speaker_name units do not count; untranslated line is untouched
+    cmd_ip = json.loads((root_ip / "data" / "Map001.json").read_text(encoding="utf-8"))["events"][1]["pages"][0]["list"]
+    assert cmd_ip == [
+        _cmd(101, "", 0, 0, 2),
+        _cmd(401, r"\nr\c[30]<\c[30]Noemi\c[30]>\c[0]Erste Zeile"),
+        _cmd(401, "zweite Zeile"),
+        _cmd(101, "", 0, 0, 2),
+        _cmd(401, r"\n<\c[10]Кира\c[0]>Ich warte auf Antwort."),
+        _cmd(101, "", 0, 0, 2),
+        _cmd(401, r"\n<\C[21]Борис\C[0]>Без перевода строки."),
+    ]
+
+    # With YEP_MessageCore active -> <WordWrap> at the end, rendered name window at the beginning
+    _write_plugins_js(root_ip, [("YEP_MessageCore", True)])
+    res_ip_ww = p.build(inst_ip, units_ip, mods_ip, mem, "de", {})
+    assert res_ip_ww.entries == 2
+    cmd_ip_ww = json.loads((root_ip / "data" / "Map001.json").read_text(encoding="utf-8"))["events"][1]["pages"][0]["list"]
+    assert cmd_ip_ww[1] == _cmd(
+        401, r"\nr\c[30]<\c[30]Noemi\c[30]>\c[0]Erste Zeile zweite Zeile<WordWrap>"
+    )
+    assert cmd_ip_ww[3] == _cmd(401, r"\n<\c[10]Кира\c[0]>Ich warte auf Antwort.<WordWrap>")
+    assert cmd_ip_ww[5] == _cmd(401, r"\n<\C[21]Борис\C[0]>Без перевода строки.")
+
+    # 2. SRD build (Dialogue + TextStore, with and without WordWrap)
+    exe_srd, root_srd = make_mv_srd_game(tmp_path / "srd_nw", with_extras=False)
+    yep_line = b'{"name":"YEP_MessageCore","status":true,"description":"","parameters":{}},\r\n'
+    (root_srd / "js" / "plugins.js").write_bytes(
+        b"".join([*PLUGINS_JS_LINES[:5], yep_line, *PLUGINS_JS_LINES[5:]])
+    )
+    _write_json(root_srd / "data" / "Map001.json", {
+        "events": [None, {"id": 1, "pages": [{"list": events}]}]
+    })
+    _write_json(root_srd / "data" / "CommonEvents.json", [None])
+    (root_srd / "js" / "plugins" / "TextStore.js").write_text(
+        r"""
+        (function() {
+            function changeLanguage(){
+                if (ConfigManager.language === 0){
+                    text = {
+                        ts_1 :'\x1bnr<\x1bc[30]Ноэми>Привет из стора!',
+                        ts_untranslated :'\x1bn<Борис>Останется как есть',
+                    }
+                }else{
+                    text = {}
+                }
+            }
+        })();
+        """,
+        encoding="utf-8",
+    )
+
+    inst_srd = p.detect({"game_path": str(exe_srd)})[0]
+    mods_srd = {m.mod_id: m for m in p.list_mods(inst_srd, {})}
+    units_srd = {mid: p.extract(inst_srd, m) for mid, m in mods_srd.items()}
+    mem.set("Привет из стора!", "Hallo aus dem Store!", TRANSLATED)
+
+    # WordWrap off first
+    res_srd_off = p.build(inst_srd, units_srd, mods_srd, mem, "de", {"word_wrap": "off"})
+    assert res_srd_off.entries == 3  # 2 dialogue messages + 1 textstore entry (speaker_name excluded)
+    trans_off = json.loads((root_srd / "data" / "Translations.json").read_text(encoding="utf-8"))
+    k_noemi = "\\nr\\c[30]<\\c[30]Ноэми\\c[30]>\\c[0]Первая строка\nвторая строка"
+    k_kira = r"\n<\c[10]Кира\c[0]>Жду ответа."
+    k_boris = r"\n<\C[21]Борис\C[0]>Без перевода строки."
+    assert trans_off["msg"][k_noemi]["Deutsch"] == (
+        "\\nr\\c[30]<\\c[30]Noemi\\c[30]>\\c[0]Erste Zeile\nzweite Zeile"
+    )
+    assert trans_off["msg"][k_kira]["Deutsch"] == r"\n<\c[10]Кира\c[0]>Ich warte auf Antwort."
+    assert k_boris not in trans_off["msg"]
+
+    _, _, ov_data = _extract_overlay_data((root_srd / "js" / "plugins" / "Lokingual_de.js").read_text(encoding="utf-8"))
+    assert ov_data["textstore"] == {
+        "text": {"ts_1": "\x1bnr<\x1bc[30]Noemi>Hallo aus dem Store!"}
+    }
+
+    # WordWrap auto (YEP active) -> name window at start, <WordWrap> at end
+    res_srd_ww = p.build(inst_srd, units_srd, mods_srd, mem, "de", {})
+    assert res_srd_ww.entries == 3
+    trans_ww = json.loads((root_srd / "data" / "Translations.json").read_text(encoding="utf-8"))
+    assert trans_ww["msg"][k_noemi]["Deutsch"] == (
+        r"\nr\c[30]<\c[30]Noemi\c[30]>\c[0]Erste Zeile zweite Zeile<WordWrap>"
+    )
+    assert trans_ww["msg"][k_kira]["Deutsch"] == r"\n<\c[10]Кира\c[0]>Ich warte auf Antwort.<WordWrap>"
+
+
+def test_migrate_translation():
+    p = RpgMakerPlugin()
+    u_msg = TextUnit(
+        "dialogue",
+        "message",
+        "Map001.json/e1/p0/i0",
+        "{fi}«Свежие овощи!»",
+        prefix=r"\nr<\c[30]Ноэми>",
+        context="dialogue",
+        extra={
+            "name_window": {"name": "Ноэми"},
+            "legacy_sources": ["{nr}<{c[30]}Ноэми>{fi}«Свежие овощи!»"],
+        },
+    )
+    u_ts = TextUnit(
+        "textstore",
+        "textstore",
+        "TextStore/text/t1",
+        "Доброе утро!",
+        prefix=r"\n<Ноэми>",
+        context="dialogue",
+        extra={
+            "name_window": {"name": "Ноэми"},
+            "legacy_sources": ["{n}<Ноэми>Доброе утро!"],
+        },
+    )
+    u_spk = TextUnit(
+        "dialogue",
+        "speaker_name",
+        "names/Ноэми",
+        "Ноэми",
+        context="Speaker name shown in the message name box",
+        extra={"legacy_sources": ["{nr}<{c[30]}Ноэми>{fi}«Свежие овощи!»"]},
+    )
+
+    legacy_src = "{nr}<{c[30]}Ноэми>{fi}«Свежие овощи!»"
+
+    # 1. Message/TextStore: old translation with prefix -> stripped encoded line
+    assert (
+        p.migrate_translation(u_msg, legacy_src, "{nr}<{c[30]}Noemi>{fi}«Frisches Gemüse!»")
+        == "{fi}«Frisches Gemüse!»"
+    )
+    assert p.migrate_translation(u_ts, "{n}<Ноэми>Доброе утро!", "{n}<Noemi>Guten Morgen!") == "Guten Morgen!"
+
+    # 2. Message/TextStore: old translation without prefix (model dropped it) -> unchanged
+    assert (
+        p.migrate_translation(u_msg, legacy_src, "{fi}«Frisches Gemüse!»")
+        == "{fi}«Frisches Gemüse!»"
+    )
+
+    # 3. Empty remainder or empty legacy_dst -> None
+    assert p.migrate_translation(u_msg, legacy_src, "{nr}<{c[30]}Noemi>") is None
+    assert p.migrate_translation(u_msg, legacy_src, "{nr}<Noemi>   ") is None
+    assert p.migrate_translation(u_msg, legacy_src, "") is None
+
+    # 4. Speaker name migration ("Noemi")
+    assert (
+        p.migrate_translation(u_spk, legacy_src, "{nr}<{c[30]}Noemi>{fi}«Frisches Gemüse!»")
+        == "Noemi"
+    )
+    # Name without name window in legacy_dst -> None; empty name window -> None
+    assert p.migrate_translation(u_spk, legacy_src, "{fi}«Frisches Gemüse!»") is None
+    assert p.migrate_translation(u_spk, legacy_src, "{nr}<>{fi}«Frisches Gemüse!»") is None
+
+    # 5. Wrong legacy_source -> None
+    assert p.migrate_translation(u_msg, "{nr}<{c[30]}Ноэми>Другой текст", "Andere Zeile") is None
+    assert p.migrate_translation(u_msg, "{fi}«Свежие овощи!»", "{fi}«Frisches Gemüse!»") is None
+    assert p.migrate_translation(u_spk, "{n}<Кира>Привет", "{n}<Kira>Hallo") is None
+    assert p.migrate_translation(u_spk, "Ноэми", "Noemi") is None
+
+    # 6. Other kinds or message without prefix -> None
+    u_plain_msg = TextUnit("dialogue", "message", "Map001.json/e1/p0/i1", "Привет!", context="dialogue")
+    u_choice = TextUnit("dialogue", "choice", "Map001.json/e1/p0/i2/c0", "Да", context="choice")
+    u_scroll = TextUnit("dialogue", "scroll", "Map001.json/e1/p0/i3", "Текст", context="dialogue")
+    assert p.migrate_translation(u_plain_msg, "Привет!", "Hallo!") is None
+    assert p.migrate_translation(u_choice, "{n}<Ноэми>Да", "{n}<Noemi>Ja") is None
+    assert p.migrate_translation(u_scroll, "{n}<Ноэми>Текст", "{n}<Noemi>Text") is None
+
+
+
+
+class _DictMemory:
+    def __init__(self, table):
+        self.table = table
+
+    def translation(self, source):
+        return self.table.get(source)
+
+
+def test_name_only_message_gets_translated_speaker_name():
+    from lokingual.plugins.rpgmaker import RpgMakerPlugin, encode, split_name_window
+
+    raw = "\\nr<\\c[30]Лира\\c[0]>"
+    prefix, name, rest = split_name_window(raw)
+    u = TextUnit("dialogue", "message", "Map001.json/e1/p0/i0", encode(rest), prefix=prefix,
+                 extra={"name_window": {"name": name}}, translatable=False)
+    assert RpgMakerPlugin._resolve_unit_dst(u, _DictMemory({})) is None
+    got = RpgMakerPlugin._resolve_unit_dst(u, _DictMemory({encode("Лира"): "Lira"}))
+    assert got == "\\nr<\\c[30]Lira\\c[0]>"
+
+
+def test_name_only_script_line_is_not_written():
+    from lokingual.plugins.rpgmaker import RpgMakerPlugin, encode
+
+    u = TextUnit("dialogue", "message", "k", encode("$gameVariables.value(3)"), prefix="\\n<Лира>",
+                 extra={"name_window": {"name": "Лира"}}, translatable=False)
+    assert RpgMakerPlugin._resolve_unit_dst(u, _DictMemory({encode("Лира"): "Lira"})) is None
+
+
+def test_migrate_speaker_name_left_untranslated_returns_none():
+    from lokingual.plugins.rpgmaker import RpgMakerPlugin, encode
+
+    plugin = RpgMakerPlugin()
+    u = TextUnit("dialogue", "speaker_name", "names/Лира", encode("Лира"))
+    legacy = encode("\\n<Лира>Привет!")
+    assert plugin.migrate_translation(u, legacy, encode("\\n<Лира>Hallo!")) is None
+    assert plugin.migrate_translation(u, legacy, encode("\\n<Lira>Hallo!")) == "Lira"
