@@ -18,7 +18,8 @@ from .core.config import (_UNSET, Config, add_single_game, clean_context, find_g
                           is_multi_instance, remove_game)
 from .core.errors import LokingualError
 from .core.exchange import FORMAT as EXCHANGE_FORMAT
-from .core.games import add_installs, find_game_installs, migrate_single_instance_games, probe_game
+from .core.games import (WORD_WRAP_MODES, add_installs, find_game_installs, migrate_single_instance_games,
+                         probe_game, supports_word_wrap)
 from .core.llm import AuthError, ProviderError
 from .core.memory import REVIEWED, STATUSES, TODO, TRANSLATED, Selection, TranslationMemory
 from .core.workspace import _CFG, LANG_NAMES, Workspace, WorkspaceError
@@ -172,15 +173,27 @@ def cmd_set_path(cfg, a):
 
 def cmd_set_option(cfg, a):
     _check_game(cfg, a.game)
-    if a.option != "use_reference":
-        raise WorkspaceError(f"Unknown option '{a.option}'. Available: use_reference")
     val = (a.value or "").strip().lower()
-    if val not in ("on", "off"):
-        raise WorkspaceError("Invalid value for use_reference: use 'on' or 'off'.")
-    enabled = val == "on"
-    cfg.game(a.game)["use_reference"] = enabled
-    cfg.save()
-    print(f"{a.game}: use_reference = {'on' if enabled else 'off'}")
+    if a.option == "use_reference":
+        if val not in ("on", "off"):
+            raise WorkspaceError("Invalid value for use_reference: use 'on' or 'off'.")
+        enabled = val == "on"
+        cfg.game(a.game)["use_reference"] = enabled
+        cfg.save()
+        print(f"{a.game}: use_reference = {'on' if enabled else 'off'}")
+        return
+    if a.option == "word_wrap":
+        plugins = load_plugins()
+        plugin = plugins[game_plugin_id(a.game)]
+        if not supports_word_wrap(plugin):
+            raise WorkspaceError(f"{game_display_name(cfg, plugins, a.game)} does not support word_wrap.")
+        if val not in WORD_WRAP_MODES:
+            raise WorkspaceError("Invalid value for word_wrap: use 'auto', 'wordwrap' or 'off'.")
+        cfg.game(a.game)["word_wrap"] = val
+        cfg.save()
+        print(f"{a.game}: word_wrap = {val}")
+        return
+    raise WorkspaceError(f"Unknown option '{a.option}'. Available: use_reference, word_wrap")
 
 
 def _open_workspace(cfg, game: str) -> Workspace:
@@ -609,8 +622,9 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("game"); x.add_argument("path")
     x = s.add_parser("set-option", help="set a per-game option")
     x.add_argument("game")
-    x.add_argument("option", choices=["use_reference"], help="option name (use_reference)")
-    x.add_argument("value", type=str.lower, choices=["on", "off"], help="on or off")
+    x.add_argument("option", choices=["use_reference", "word_wrap"],
+                   help="option name (use_reference, word_wrap)")
+    x.add_argument("value", help="use_reference: on|off; word_wrap: auto|wordwrap|off")
     x = s.add_parser("scan", help="read all texts of a game")
     x.add_argument("game"); x.add_argument("--only-active", action="store_true")
     x = s.add_parser("status", help="progress per package")

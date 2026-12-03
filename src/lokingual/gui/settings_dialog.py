@@ -37,7 +37,7 @@ from ..core.config import _UNSET, Config, clean_context, clean_price, duplicate_
     make_provider, short_model, split_legacy_provider
 from ..core.config import (game_data_dir, game_display_name, game_ids, game_plugin_id, is_instance_id,
                            is_multi_instance, remove_game)
-from ..core.games import source_language_choices
+from ..core.games import game_word_wrap_info, source_language_choices, supports_word_wrap
 from ..core.length import (
     DEFAULT_TIERS, MIN_EXTRA_MAX, MIN_EXTRA_MIN, PERCENT_MAX, PERCENT_MIN, UP_TO_MAX, UP_TO_MIN,
     Tier, clean_tiers, tiers_to_config,
@@ -76,6 +76,8 @@ REFERENCE_LABEL = "Send the game's own translation as a hint"
 REFERENCE_TOOLTIP = ("The model gets the existing translation (e.g. English) of each text as context. "
                      "It can help with ambiguous texts, but such translations are sometimes poor – "
                      "the model is told to translate from the original.")
+WORD_WRAP_TOOLTIP = ("Lets the game wrap translated messages to the window width (needs a word-wrap "
+                     "plugin in the game, e.g. YEP_MessageCore). Applied when you deploy.")
 OBSOLETE_KEYS = ("models", "prices", "price_per_1k")      # old multi-model settings, dropped when saved
 NO_PROVIDERS_HINT = (
     "No provider yet. Press New to add one – for example Claude (https://api.anthropic.com), "
@@ -1631,6 +1633,7 @@ class GamesTab(QWidget):
         self.plugins = plugins
         self.path_edits: dict[str, QLineEdit] = {}
         self.source_combos: dict[str, QComboBox] = {}
+        self.wrap_combos: dict[str, QComboBox] = {}
         self.reference_checks: dict[str, QCheckBox] = {}
         self.remove_buttons: dict[str, QPushButton] = {}
         self.boxes: dict[str, QGroupBox] = {}
@@ -1673,6 +1676,7 @@ class GamesTab(QWidget):
                 w.deleteLater()
         self.path_edits.clear()
         self.source_combos.clear()
+        self.wrap_combos.clear()
         self.reference_checks.clear()
         self.remove_buttons.clear()
         self.boxes.clear()
@@ -1718,6 +1722,24 @@ class GamesTab(QWidget):
             combo.setToolTip("Language the game's texts are translated from")
             form.addRow("Source language:", combo)
             self.source_combos[gid] = combo
+        if supports_word_wrap(plugin):
+            wrap_combo = QComboBox()
+            wrap_info = game_word_wrap_info(plugin, install)
+            if wrap_info is None:
+                auto_text = "Auto"
+            elif wrap_info:
+                auto_text = f"Auto – {wrap_info}"
+            else:
+                auto_text = "Auto – no wrap plugin found (off)"
+            wrap_combo.addItem(auto_text, "auto")
+            wrap_combo.addItem("Word wrap (game plugin)", "wordwrap")
+            wrap_combo.addItem("Off – keep the original line breaks", "off")
+            stored_wrap = self._entry(gid).get("word_wrap")
+            idx = wrap_combo.findData(stored_wrap) if isinstance(stored_wrap, str) else -1
+            wrap_combo.setCurrentIndex(idx if idx >= 0 else 0)
+            wrap_combo.setToolTip(WORD_WRAP_TOOLTIP)
+            form.addRow("Word wrap:", wrap_combo)
+            self.wrap_combos[gid] = wrap_combo
         if is_multi_instance(plugin):            # games with their own translations (RPG Maker SRD)
             ref_check = QCheckBox(REFERENCE_LABEL)
             ref_check.setChecked(self._entry(gid).get("use_reference") is True)
@@ -1816,6 +1838,11 @@ class GamesTab(QWidget):
                 settings.pop("game_path", None)
         for gid, combo in self.source_combos.items():
             games.setdefault(gid, {})["source_language"] = combo.currentData()
+        for gid, combo in self.wrap_combos.items():
+            settings = games.setdefault(gid, {})
+            val = combo.currentData()
+            if val != "auto" or "word_wrap" in settings:
+                settings["word_wrap"] = val
         for gid, check in self.reference_checks.items():
             settings = games.setdefault(gid, {})
             if check.isChecked():

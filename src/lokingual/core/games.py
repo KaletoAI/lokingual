@@ -2,8 +2,8 @@
 
 Optional plugin hooks, used with ``getattr`` so plugins without them keep working:
 ``multi_instance`` (bool), ``probe(path) -> GameInstall | None``,
-``find_installs(folder, max_depth=3) -> list[GameInstall]``, ``source_languages(install)``
-and ``source_language(install, settings) -> str``.
+``find_installs(folder, max_depth=3) -> list[GameInstall]``, ``source_languages(install)``,
+``source_language(install, settings) -> str`` and ``word_wrap_info(install) -> str``.
 """
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from .config import (add_game_instance, data_dir, find_game_by_path, game_data_d
 from .memory import TranslationMemory
 
 FIND_DEPTH = 3
+WORD_WRAP_MODES = ("auto", "wordwrap", "off")
 
 
 def probe_game(plugin, path: str):
@@ -59,6 +60,23 @@ def game_source_language(plugin, install, settings: dict | None = None) -> str:
         return "English"
     val = fn(install, settings if settings is not None else {})
     return val.strip() if isinstance(val, str) else ""
+
+
+def supports_word_wrap(plugin) -> bool:
+    """True when ``plugin`` has a callable ``word_wrap_info`` hook."""
+    return callable(getattr(plugin, "word_wrap_info", None))
+
+
+def game_word_wrap_info(plugin, install) -> str | None:
+    """Detected wrap plugin name ("" when none), or None when ``install`` is missing or the hook fails."""
+    fn = getattr(plugin, "word_wrap_info", None)
+    if not callable(fn) or install is None:
+        return None
+    try:
+        info = fn(install)
+    except Exception:                                   # a broken game must not break the caller
+        return None
+    return info.strip() if isinstance(info, str) else ""
 
 
 def add_installs(cfg: dict, plugin, installs) -> tuple[list[str], list[str]]:
