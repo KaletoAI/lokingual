@@ -47,10 +47,20 @@ NEGATION = re.compile("|".join(_NEGATION), re.IGNORECASE)
 REFUSAL = re.compile("|".join(_STRONG + _HELP + _APOLOGY + _NEGATION), re.IGNORECASE)   # any refusal wording
 
 # words in a source that make the matching output wording expected
-SOURCE_APOLOGY = re.compile(r"\b(?:sorry|\w*apolog\w*|regret\w*|afraid|\w*forgiv\w*|pardon|excus\w*)\b",
-                            re.IGNORECASE)       # also "unapologetic", "unforgiving", "inexcusable"
-SOURCE_NEGATION = re.compile(r"n't\b|\b(?:can ?not|cannot|unable|not|never|no|refuse\w*|decline\w*)\b",
-                             re.IGNORECASE)
+# Sources are not always English (RPG Maker games in Russian, Japanese, …): a correct "ich muss mich
+# entschuldigen" for "нужно извиниться" must not count as a refusal. CJK has no word boundaries.
+SOURCE_APOLOGY = re.compile(
+    r"\b(?:sorry|\w*apolog\w*|regret\w*|afraid|\w*forgiv\w*|pardon|excus\w*"   # also "unapologetic", "inexcusable"
+    r"|\w*извин\w*|прост(?:и|ите)(?:те)?|\w*сожале\w*|жаль|виноват\w*"            # ru
+    r"|\w*entschuldig\w*|leid|verzeih\w*|bedauer\w*)\b"                          # de
+    r"|すみません|すまない|ごめん|申し訳|謝|对不起|抱歉|不好意思|道歉",                # ja, zh
+    re.IGNORECASE)
+SOURCE_NEGATION = re.compile(
+    r"n't\b|\b(?:can ?not|cannot|unable|not|never|no|refuse\w*|decline\w*"
+    r"|не|нет|нельзя|никогда|ни|отказ\w*"                                         # ru
+    r"|nicht|nie|niemals|kein\w*|nein)\b"                                         # de
+    r"|ない|ません|できな|だめ|ダメ|不|没|别|無理",                                    # ja, zh
+    re.IGNORECASE)
 SOURCE_HELP = re.compile(r"\b(?:help\w*|assist\w*|support\w*)\b", re.IGNORECASE)
 SOURCE_REFUSES_HELP = re.compile(
     r"(?:n't|\b(?:not|cannot|can ?not|unable|no|never|refuse\w*|decline\w*))\b[^.!?\n]{0,25}\b(?:help\w*|assist\w*|support\w*)\b",
