@@ -11,6 +11,9 @@ Two complete plugins serve as reference:
 - **RPG Maker MV/MZ** (`src/lokingual/plugins/rpgmaker/`): one engine, many games (each added by
   the user), JSON data files, control codes, a selectable source language, word wrap. Start here
   for another engine.
+- **Ren'Py** (`src/lokingual/plugins/renpy/`): reads pickled compiled scripts safely (restricted
+  unpickler in `rpyc.py`), uses the engine's own dialogue identifiers and writes the translation to
+  the engine's translation folder (`game/tl/<language>/`).
 
 ## What a plugin does
 
@@ -153,7 +156,9 @@ this for its control codes in `rpgmaker/codes.py`.
   reads translations from (a language folder, a separate translation mod, a `tl/` folder …).
 - **Back up before overwriting** an earlier translation (`backup_dir`), and write to a temporary
   folder first, swapping it in at the end, so a failed build leaves the old translation working.
-- **Parse untrusted files safely** (no XML entity expansion, no `pickle`, no `eval`).
+- **Parse untrusted files safely** (no XML entity expansion, no `eval`, no plain `pickle.load`). When
+  a format is a pickle (Ren'Py), use an unpickler whose `find_class` returns only plain containers and
+  inert stand-in classes, never a function – see `renpy/rpyc.py`.
 - **Do not commit game or mod texts** – also not as test data. Write tiny made-up test files instead.
 
 ## Tests

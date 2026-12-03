@@ -19,10 +19,16 @@ keeps a translation memory.
 - **API keys live in the system keyring:** Secret Service/KWallet on Linux, Credential Manager on Windows.
   They are never stored in config files.
 - **Game plugins** find the game, extract its texts and deploy the translation.
-  - Included: **RimWorld** and **RPG Maker MV/MZ**.
+  - Included: **RimWorld**, **RPG Maker MV/MZ** and **Ren'Py**.
   - RPG Maker: set the game folder with `lokingual set-path rpgmaker /path/to/game`. Games that use
     SRD_TranslationEngine get the translation as a new language in the game's options menu; other games
     get their data files replaced. Every changed file is kept in `lokingual_original/` inside the game.
+  - Ren'Py: add a game with `lokingual game add renpy /path/to/game` (or "New …" in the GUI). The texts are
+    read from the compiled scripts (`.rpyc`, also inside `.rpa` archives) without running any game code. The
+    build writes one file, `game/tl/<language>/lokingual.rpy`. The game switches to the translation on its next
+    start, and **Shift+L** in the game switches between the translation and the original. Translations the game
+    ships itself (`game/tl/…`) can be chosen as the source language. A game that has only `.rpy` files must be
+    started once, so that Ren'Py compiles them.
   - Want another game? See [docs/PLUGINS.md](docs/PLUGINS.md).
 
 ## Install (from source)

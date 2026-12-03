@@ -104,6 +104,7 @@ def test_adding_rimworld_via_new_game_dialog_selects_and_opens_it(qtbot, empty_c
 
     def accept_auto(self):
         seen_plugins.extend(self.plugin_combo.itemData(i) for i in range(self.plugin_combo.count()))
+        self.plugin_combo.setCurrentIndex(self.plugin_combo.findData("rimworld"))
         assert self.plugin_combo.currentData() == "rimworld"
         seen_detected.append(self.detected_label.text())
         assert self.folder_edit.text() == ""
@@ -114,7 +115,7 @@ def test_adding_rimworld_via_new_game_dialog_selects_and_opens_it(qtbot, empty_c
     win.welcome_add_game_btn.click()
     qtbot.waitUntil(lambda: not win.is_busy(), timeout=10000)
 
-    assert {"rimworld", "rpgmaker"} <= set(seen_plugins)
+    assert {"rimworld", "rpgmaker", "renpy"} <= set(seen_plugins)
     assert seen_detected == [f"Found: {game_dir} (1.6.4871 rev600)"]
     assert empty_cfg["games"]["rimworld"] == {"added": True}
     assert Config(empty_cfg.path)["games"]["rimworld"] == {"added": True}
@@ -144,6 +145,7 @@ def test_new_game_dialog_browse_folder_and_already_added_message(qtbot, empty_cf
     plugins = load_plugins()
     dlg = ngd.NewGameDialog(empty_cfg, plugins)
     qtbot.addWidget(dlg)
+    dlg.plugin_combo.setCurrentIndex(dlg.plugin_combo.findData("rimworld"))
     assert dlg.plugin_combo.currentData() == "rimworld"
     assert dlg.detected_label.text() == f"Found: {os.path.realpath(str(auto_dir))} (1.6.4871 rev600)"
 

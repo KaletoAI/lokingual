@@ -632,7 +632,7 @@ def build_parser() -> argparse.ArgumentParser:
     x = s.add_parser("game", help="add, list or remove games")
     x.add_argument("action", choices=["add", "list", "remove"],
                    help="add PLUGIN [PATH]: add a game (auto-detected or in PATH); list; remove GAME_ID")
-    x.add_argument("target", nargs="?", help="add: plugin id (e.g. rimworld, rpgmaker), remove: game id")
+    x.add_argument("target", nargs="?", help="add: plugin id (e.g. rimworld, rpgmaker, renpy), remove: game id")
     x.add_argument("path", nargs="?", help="add: game folder (optional when auto-detected, or a folder with several games)")
     x = s.add_parser("set-path", help="set the game folder manually")
     x.add_argument("game"); x.add_argument("path")

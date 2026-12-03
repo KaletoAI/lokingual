@@ -34,4 +34,7 @@ def load_plugins() -> dict[str, GamePlugin]:
     if "rpgmaker" not in found:
         from .rpgmaker import RpgMakerPlugin
         found["rpgmaker"] = RpgMakerPlugin()
+    if "renpy" not in found:
+        from .renpy import RenPyPlugin
+        found["renpy"] = RenPyPlugin()
     return found
