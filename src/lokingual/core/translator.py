@@ -45,6 +45,11 @@ PROMPT_LIMITS = (
     "Keep everything inside [] and {{}}, every \\n and every <br> exactly. "
     "Keep lowercase starts lowercase. " + _HASH_NOTE
 )
+# batch note for texts of mods that replace their {PAWN_x} tokens with plain string replacement
+LITERAL_NOTE = ("# {ids}: the game puts plain words into their {{}} placeholders – keep them, "
+                "never write {{X_gender ? a : b}}; a pronoun placeholder always gives the same word, "
+                "so where the grammar needs another form use the name placeholder of that person "
+                "(e.g. {{X_nameShort}}, {{X_nameShortPossessive}}) or rephrase.")
 CONTEXT_HEAD = "# Terms already translated (context only, do not output this line): "
 SIMILAR_HEAD = "# Similar translated (context only, do not output this line): "
 CONTEXT_CHARS = 600            # budget of all context lines of a batch (terms first, then similar texts)
@@ -72,7 +77,8 @@ def estimate_tokens(text: str) -> int:
     return int(len(text) / 3.5) + 1
 
 
-def similar_line(sources: list[str], similar, used: int = 0, target: str = "") -> str:
+def similar_line(sources: list[str], similar, used: int = 0, target: str = "",
+                 no_switch: bool = False) -> str:
     """'# Similar translated …: EN: x => DE: y; …' with up to MAX_SIMILAR of the best similar
     translated texts of ``sources`` (``similar(source) -> Match | None``), within what is left of
     CONTEXT_CHARS after ``used`` characters of other context ("" when nothing fits)."""
@@ -86,6 +92,8 @@ def similar_line(sources: list[str], similar, used: int = 0, target: str = "") -
     budget = CONTEXT_CHARS - used - len(SIMILAR_HEAD)
     parts = []
     for m in sorted(found.values(), key=lambda m: -m.score):
+        if no_switch and masking.has_gender_switch(m.translation):
+            continue                       # would contradict the note of a literal batch
         part = f"EN: {masking.to_line(m.source)} => {target or 'translation'}: {masking.to_line(m.translation)}"
         if len(part) + 2 > budget:
             continue
@@ -100,7 +108,7 @@ def batch_payload(batch: "Batch", rules, memory, similar=None, target: str = "")
     """The user message of a batch with its context lines (terms, similar translated texts)."""
     ctx = rules.context(batch.sources, memory) if rules is not None else ""
     used = len(CONTEXT_HEAD) + len(ctx) if ctx else 0
-    return batch.payload(ctx, similar_line(batch.sources, similar, used, target))
+    return batch.payload(ctx, similar_line(batch.sources, similar, used, target, no_switch=bool(batch.literal)))
 
 
 def _split_blocked(batch: "Batch", error: Exception, provider, model: str, system: str, rules, memory,
@@ -134,7 +142,8 @@ def _split_blocked(batch: "Batch", error: Exception, provider, model: str, syste
             sub_limits = {i: batch.limits[i] for i, *_ in part if i in batch.limits} if batch.limits else None
             sub_ctxs = {i: batch.contexts[i] for i, *_ in part if i in batch.contexts} if batch.contexts else None
             sub_refs = {i: batch.references[i] for i, *_ in part if i in batch.references} if batch.references else None
-            sub = Batch(part, sub_limits or None, sub_ctxs or None, sub_refs or None)
+            sub_lit = {i: batch.literal[i] for i, *_ in part if i in batch.literal} if batch.literal else None
+            sub = Batch(part, sub_limits or None, sub_ctxs or None, sub_refs or None, literal=sub_lit or None)
             try:
                 answer, usage = provider.chat(model, system, batch_payload(sub, rules, memory, similar, target))
             except ContentBlocked as e:
@@ -165,6 +174,7 @@ class Batch:
     contexts: dict[str, list[str]] | None = None                 # id -> context lines
     references: dict[str, list[tuple[str, str]]] | None = None   # id -> [(lang, text), ...]
     level: int = 0
+    literal: dict[str, str] | None = None                        # id -> allowed extra tokens (literal mods)
 
     def payload(self, context: str = "", similar: str = "") -> str:
         """The user message: optional context lines (terms, then similar translated texts; not
@@ -172,6 +182,10 @@ class Batch:
         lines = [f"{CONTEXT_HEAD}{masking.to_line(context)}"] if context else []
         if similar:
             lines.append(masking.to_line(similar))
+        if self.literal:
+            ids = [i for i, *_ in self.items if i in self.literal]
+            lines.append(LITERAL_NOTE.format(ids="All IDs" if len(ids) == len(self.items)
+                                             else "IDs " + ", ".join(ids)))
         limits = self.limits
         ctxs = self.contexts
         refs = self.references
@@ -223,13 +237,19 @@ class RunStats:
         return [f"  failed: {reason} – {_source_preview(src)}" for src, reason in self.failures[:limit]]
 
 
-def check_line_reason(source: str, translation: str) -> tuple[str | None, str]:
+def check_line_reason(source: str, translation: str,
+                      literal: str | None = None) -> tuple[str | None, str]:
     """``(None, "")`` if ``translation`` is acceptable for ``source``, else
-    ``("refused" | "failed", reason)``."""
+    ``("refused" | "failed", reason)``. ``literal``: the source belongs to a mod that replaces its
+    pawn tokens literally (see :func:`masking.literal_spec`)."""
     problem, reason = refusal.line_problem_reason(source, translation)
     if problem is None and not masking.placeholders_ok(source, translation):
         # placeholders_ok decides (as before); placeholder_problem only words the reason
         return FAILED, masking.placeholder_problem(source, translation) or "placeholders do not match the source"
+    if problem is None and literal is not None:
+        why = masking.literal_problem(source, translation, literal)
+        if why:
+            return FAILED, why
     return problem, reason
 
 
@@ -237,7 +257,7 @@ REASON_CONTEXT = "much longer than the text – probably its context line was tr
 REASON_SHIFTED = "answer lines shifted – translations stood under the wrong IDs"
 
 
-def _answers_shifted(ids: list[str], results: dict) -> bool:
+def _answers_shifted(ids: list[str], results: dict, literal: dict | None = None) -> bool:
     """The model put translations under the neighbouring IDs (e.g. after translating a context
     line as if it were a text): several lines fail their own source but fit the neighbour's."""
     for step in (1, -1):
@@ -246,11 +266,11 @@ def _answers_shifted(ids: list[str], results: dict) -> bool:
             j = n + step
             if i not in results or not 0 <= j < len(ids) or ids[j] not in results:
                 continue
-            src, _, problem, _ = results[i]
-            if not problem or problem == "refused":
+            src, _, problem, reason = results[i]
+            if not problem or problem == "refused" or reason.startswith(masking.LITERAL_REASONS):
                 continue
             other = results[ids[j]][1]
-            if other.strip() and check_line_reason(src, other)[0] is None \
+            if other.strip() and check_line_reason(src, other, (literal or {}).get(i))[0] is None \
                     and not _context_translated(src, other, []) and _plausible_pair(src, other):
                 fixed += 1
         if fixed >= 2:                  # one line alone can fit a neighbour by chance ({fi} lines)
@@ -395,19 +415,36 @@ def unit_references(units) -> dict[str, list[tuple[str, str]]]:
     return out
 
 
+def unit_literals(units) -> dict[str, str]:
+    """source -> allowed extra tokens for texts of mods that replace their pawn tokens literally
+    (``unit.extra["literal"]``, set by the plugin)."""
+    out: dict[str, str] = {}
+    for u in units:
+        extra = u.extra if isinstance(u.extra, dict) else None
+        spec = extra.get("literal") if extra else None
+        if isinstance(spec, str) and getattr(u, "translatable", True):
+            # one source in several mods: only tokens every literal mod knows
+            out[u.source] = spec if u.source not in out else \
+                " ".join(sorted(set(out[u.source].split()) & set(spec.split())))
+    return out
+
+
 def plan_batches(texts: list[str], token_budget: int, rules: RuleIndex | None = None,
                  memory: TranslationMemory | None = None,
                  max_chars: Callable[[str], int | None] | None = None,
                  contexts: dict[str, list[str]] | None = None,
-                 references: dict | None = None) -> list[Batch]:
+                 references: dict | None = None,
+                 literal: dict[str, str] | None = None) -> list[Batch]:
     """Batches of a run. With ``rules`` the texts are ordered so that grammar building blocks
     come first and texts using still untranslated building blocks of the same run come in later
     batches (never in the same batch as those blocks)."""
     if not rules or memory is None:
-        return make_batches(texts, token_budget, max_chars, contexts=contexts, references=references)
+        return make_batches(texts, token_budget, max_chars, contexts=contexts, references=references,
+                            literal=literal)
     out: list[Batch] = []
     for lv, level in enumerate(rules.plan(texts, memory)):
-        for b in make_batches(level, token_budget, max_chars, contexts=contexts, references=references):
+        for b in make_batches(level, token_budget, max_chars, contexts=contexts, references=references,
+                              literal=literal):
             b.level = lv
             out.append(b)
     return out
@@ -473,8 +510,10 @@ def _item_id(text: str, used: set) -> str:
 def make_batches(texts: list[str], token_budget: int,
                  max_chars: Callable[[str], int | None] | None = None,
                  contexts: dict[str, list[str]] | None = None,
-                 references: dict | None = None) -> list[Batch]:
+                 references: dict | None = None,
+                 literal: dict[str, str] | None = None) -> list[Batch]:
     out, cur, used, limits, batch_ctxs, batch_refs, n = [], [], set(), {}, {}, {}, 0
+    batch_lit: dict[str, str] = {}
     for text in texts:
         masked, inv = masking.mask(text)
         masked = masking.to_line(masked)
@@ -483,8 +522,10 @@ def make_batches(texts: list[str], token_budget: int,
         refs = _clean_reference_lines(references.get(text)) if references else []
         t = estimate_tokens(masked) + (5 if lim is not None else 3) + _hint_cost(ctxs, refs)
         if cur and n + t > token_budget:
-            out.append(Batch(cur, limits or None, batch_ctxs or None, batch_refs or None))
+            out.append(Batch(cur, limits or None, batch_ctxs or None, batch_refs or None,
+                             literal=batch_lit or None))
             cur, used, limits, batch_ctxs, batch_refs, n = [], set(), {}, {}, {}, 0
+            batch_lit = {}
         item_id = _item_id(text, used)
         cur.append((item_id, text, masked, inv))
         if lim is not None:
@@ -493,9 +534,12 @@ def make_batches(texts: list[str], token_budget: int,
             batch_ctxs[item_id] = ctxs
         if refs:
             batch_refs[item_id] = refs
+        if literal and text in literal:
+            batch_lit[item_id] = literal[text]
         n += t
     if cur:
-        out.append(Batch(cur, limits or None, batch_ctxs or None, batch_refs or None))
+        out.append(Batch(cur, limits or None, batch_ctxs or None, batch_refs or None,
+                         literal=batch_lit or None))
     return out
 
 
@@ -514,6 +558,7 @@ def apply_response(batch: Batch, response: str, memory: TranslationMemory, model
     expected = {i.lower(): (src, inv) for i, src, _, inv in batch.items}
     limits = {k.lower(): v for k, v in batch.limits.items()} if batch.limits else {}
     contexts = {k.lower(): v for k, v in batch.contexts.items()} if batch.contexts else {}
+    literal = {k.lower(): v for k, v in batch.literal.items()} if batch.literal else {}
     parsed: dict[str, str] = {}
     lines = [line.strip("` ") for line in response.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
     for pat in (_STRICT_LINE, _LINE):
@@ -542,19 +587,19 @@ def apply_response(batch: Batch, response: str, memory: TranslationMemory, model
         if lim is not None:
             raw = _strip_echoed_max(raw, lim)
         raw_dst = masking.from_line(masking.unmask(raw, inv), src)
-        raw_prob, raw_reason = check_line_reason(src, raw_dst)
+        raw_prob, raw_reason = check_line_reason(src, raw_dst, literal.get(i))
         if raw_prob is None and contexts.get(i) and _context_translated(src, raw_dst, contexts[i]):
             raw_prob, raw_reason = FAILED, REASON_CONTEXT
         raw_results[i] = (src, raw_dst, raw_prob, raw_reason)
         dst = masking.restore_edge_codes(src, raw_dst)
         if dst != raw_dst:
-            problem, reason = check_line_reason(src, dst)
+            problem, reason = check_line_reason(src, dst, literal.get(i))
             if problem is None and contexts.get(i) and _context_translated(src, dst, contexts[i]):
                 problem, reason = FAILED, REASON_CONTEXT
         else:
             problem, reason = raw_prob, raw_reason
         results[i] = (src, dst, problem, reason)
-    shifted = any(p for _, _, p, _ in results.values()) and _answers_shifted([i for i in expected], raw_results)
+    shifted = any(p for _, _, p, _ in results.values()) and _answers_shifted([i for i in expected], raw_results, literal)
     if shifted:
         results = raw_results
     ok = ref = bad = 0
@@ -595,7 +640,8 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
               source_language: str = "English",
               contexts: dict[str, list[str]] | None = None,
               references: dict | None = None,
-              parallel: int = 1) -> RunStats:
+              parallel: int = 1,
+              literal: dict[str, str] | None = None) -> RunStats:
     """Translate the texts ``selection`` picks (default: open/failed/stale/refused). With several
     ``models`` each one gets what the previous ones refused (fallback chain; GUI/CLI pass one).
     Results are recorded with ``model`` and ``provider_name``.
@@ -618,6 +664,7 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
     units = list(units)
     if rules is None:
         rules = RuleIndex(units)
+    literal = unit_literals(units) if literal is None else literal
     outcomes: dict[str, str] = {}
     too_long_set: set[str] = set()
     submitted_total = 0
@@ -677,7 +724,7 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
         if not texts:
             continue
         plan = plan_batches(texts, token_budget, rules, memory, max_chars,
-                            contexts=contexts, references=references)
+                            contexts=contexts, references=references, literal=literal)
         batches = plan
         if max_batches is not None:
             batches = plan[:max(0, max_batches - submitted_total)]

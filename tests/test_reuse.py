@@ -237,3 +237,18 @@ def test_revalidate_clears_all_refused_by(tmp_path):
     e2.update(status=TRANSLATED, dst=e2["last_output"], model="large", revalidated=True, refused_by=["flash"])
     assert mem.revalidate(_line_ok, _refusal_ok) == 1 and "refused_by" not in mem.get(src2)
     assert mem.revalidate(_line_ok, _refusal_ok) == 0
+
+
+def test_reuse_skips_switch_for_literal_mod(ws, monkeypatch):
+    """A text of a mod that replaces its tokens literally never takes over a gender switch."""
+    src = "{PAWN_nameShort} smiled at me."
+    ws.memory.set("{OBSERVED_nameShort} smiled at me.", "{OBSERVED_nameShort} lächelte {OBSERVED_gender ? mich : mich} an.",
+                  TRANSLATED, "m", "p")
+    monkeypatch.setattr(ws, "strings_for", lambda *a, **k: [src])
+    monkeypatch.setattr(ws, "_literals", lambda: {src: "{PAWN_nameShort}"})
+    assert ws.reuse_report().exact == 0
+    assert ws.apply_reuse() == 0
+    monkeypatch.setattr(ws, "_literals", lambda: {})
+    assert ws.reuse_report().exact == 1
+    assert ws.apply_reuse() == 1
+    assert ws.memory.translation(src) == "{PAWN_nameShort} lächelte {PAWN_gender ? mich : mich} an."

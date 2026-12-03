@@ -943,6 +943,8 @@ class TranslationMemory:
             "much longer than the text – probably its context line was translated",
             "answer lines shifted – translations stood under the wrong IDs",
         }
+        # failed only in a mod that replaces its tokens literally: the generic check cannot see that
+        from .masking import LITERAL_REASONS as literal_reasons
         with self._lock:
             n = 0
             for h, e in self.entries.items():
@@ -964,7 +966,8 @@ class TranslationMemory:
                     continue
                 if not out or not src or e.get("last_output_cut") \
                         or len(out) in (LEGACY_LAST_OUTPUT_CUT, LAST_OUTPUT_MAX) \
-                        or e.get("fail_reason") in non_translation:
+                        or e.get("fail_reason") in non_translation \
+                        or (e.get("fail_reason") or "").startswith(literal_reasons):
                     continue
                 fixed = fix(src, out) if fix is not None else out
                 if not check(src, fixed):

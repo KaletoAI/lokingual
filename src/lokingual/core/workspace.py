@@ -27,7 +27,7 @@ from .memory import BLOCKED_PREFIX, DONE, REFUSED, REVIEWED, STALE, Selection, T
 from .reuse import Match, ReuseIndex
 from .rules import RuleIndex
 from .translator import (RunStats, check_line, count_batches, estimate_tokens,
-                         text_cost, translate, unit_contexts, unit_references)
+                         text_cost, translate, unit_contexts, unit_literals, unit_references)
 from .units import ModInfo, TextUnit, text_hash
 from ..plugins import load_plugins
 from ..plugins.base import BuildResult
@@ -349,6 +349,11 @@ class Workspace:
             return selection
         return Selection(packages=selection if selection is not None else wanted)
 
+    def _literals(self) -> dict[str, str]:
+        """source -> allowed extra tokens for texts of mods that replace their pawn tokens
+        literally, over ALL scanned packages (a text shared with an unselected literal mod counts)."""
+        return unit_literals(u for v in self.load_scan()[1].values() for u in v)
+
     def _units(self, selection: Selection) -> list[TextUnit]:
         return [u for v in self.select(selection.packages).values() for u in v]
 
@@ -645,12 +650,15 @@ class Workspace:
         index = self.reuse_index()
         todo = self.strings_for(selection, provider) if texts is None else texts
         rep = ReuseReport()
+        literal = self._literals()
         breather = _Breather(should_stop)
         for n, t in enumerate(todo):
             if not n % 500 and should_stop():
                 raise WorkspaceError("Reuse check cancelled.")
             breather.tick()
             m = self._exact_in(index, t) if self.memory.status(t) not in DONE else None
+            if m is not None and t in literal and masking.literal_problem(t, m.translation, literal[t]):
+                m = None                     # apply_reuse skips it too
             if m is not None:
                 rep.exact += 1
                 rep.saved_tokens += estimate_tokens(t)
@@ -666,9 +674,12 @@ class Workspace:
         normalising) that translation (model "reuse", "reused_from"); saves. Confirm first
         (show reuse_report). Returns the number of reused strings."""
         index = self.reuse_index()
+        literal = self._literals()
         n = 0
         for t in self._reuse_candidates(self._selection(selection)):
             m = self._exact_in(index, t)
+            if m is not None and t in literal and masking.literal_problem(t, m.translation, literal[t]):
+                continue                     # e.g. a gender switch the mod of this text cannot resolve
             if m is not None and self.memory.reuse(t, m.translation, m.source):
                 n += 1
         if n:
@@ -736,7 +747,7 @@ class Workspace:
         references = (unit_references(units) or None) if use_ref else None
         prov = self._client(info.name, info.url, reasoning_mode)
         eff_parallel = info.parallel if parallel is None else clean_parallel(parallel, info.parallel)
-        return translate(units, self.memory, prov, [info.model],
+        return translate(units, self.memory, prov, [info.model], literal=self._literals(),
                          language=LANG_NAMES.get(self.lang, self.lang),
                          token_budget=self.batch_tokens_for(info.name, batch_tokens), max_batches=max_batches,
                          log=log, should_stop=should_stop, max_tokens=max_tokens, on_batch=on_batch,

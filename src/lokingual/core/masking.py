@@ -137,6 +137,58 @@ def _switch_tokens_for(text: str, wanted_pawns: set[str]) -> list[str]:
     return out
 
 
+# Some mods replace their {PAWN_x} tokens themselves with plain string replacement instead of
+# RimWorld's grammar resolver: there a gender switch or a pawn symbol the mod does not know
+# stays in the game as written.
+LITERAL_SWITCH_REASON = "gender switch the game cannot resolve here"
+LITERAL_UNKNOWN_REASON = "placeholder the game does not replace here"
+LITERAL_REASONS = (LITERAL_SWITCH_REASON, LITERAL_UNKNOWN_REASON)
+_LITERAL_TOKEN = re.compile(r"\{[A-Z][A-Z0-9]*_[A-Za-z]+\}")
+
+
+def literal_tokens(data: bytes) -> set[str]:
+    """``{PAWN_symbol}`` tokens written as string constants in a .NET assembly (UTF-16 user
+    strings): a mod that has them replaces these tokens itself."""
+    found: set[str] = set()
+    for off in (0, 1):
+        found |= set(_LITERAL_TOKEN.findall(data[off:].decode("utf-16-le", errors="ignore")))
+    return found
+
+
+def literal_spec(tokens: set[str], source: str) -> str | None:
+    """For a ``source`` whose pawn tokens a mod replaces literally (``tokens``, see
+    :func:`literal_tokens`): the extra tokens a translation may use (name and pronoun symbols of
+    the same pawns that the mod knows, space separated, maybe ""). None when the source has no
+    pawn token of a pawn the mod handles."""
+    pawns = {s[1] for s in map(_pawn_symbol, placeholders(source)) if s and s[0] == "{"}
+    known = {s[1] for s in map(_pawn_symbol, tokens) if s}
+    if not pawns & known:
+        return None
+    allowed = sorted(t for t in tokens if (s := _pawn_symbol(t)) and s[1] in pawns
+                     and s[2] in NAME_SYMBOLS | PRONOUN_SYMBOLS)
+    return " ".join(allowed)
+
+
+def has_gender_switch(text: str) -> bool:
+    return bool(_GENDER_SWITCH.search(text))
+
+
+def literal_problem(source: str, translation: str, allowed: str) -> str:
+    """Reason why ``translation`` will not work in a mod that replaces tokens literally, or "":
+    no gender switches; pawn tokens only those of the source or in ``allowed``."""
+    for m in _GENDER_SWITCH_TOKEN.finditer(translation):
+        if m.group(0) not in source:                   # a switch the source has itself is the mod's own
+            return f"{LITERAL_SWITCH_REASON}: {m.group(0)[:40]}"
+    ok = placeholders(source) | set(allowed.split())
+    # judged: tokens of the pawns the mod handles (those in ``allowed``) – others are not its business
+    pawns = {s[1] for s in map(_pawn_symbol, allowed.split()) if s}
+    extra = [p for p in _ordered_placeholders(translation)
+             if p not in ok and (s := _pawn_symbol(p)) and (s[1] in pawns or not pawns)]
+    if extra:
+        return f"{LITERAL_UNKNOWN_REASON}: " + ", ".join(extra[:PLACEHOLDER_REASON_MAX])
+    return ""
+
+
 def placeholder_problem(source: str, translation: str) -> str:
     """Short user-facing reason when placeholders in ``translation`` do not match ``source``,
     or ``""`` when acceptable (same rules as :func:`placeholders_ok`)."""

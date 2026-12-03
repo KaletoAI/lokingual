@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from xml.parsers import expat
 from xml.sax.saxutils import escape
 
+from ...core import masking
 from ...core.config import backup_path
 from ...core.fsutil import long_path
 from ...core.memory import TranslationMemory
@@ -100,6 +101,9 @@ class _SafeXMLParser:
             except expat.ExpatError as e:
                 raise ET.ParseError(str(e)) from None
         return self._inner.close()
+
+
+LITERAL_DLL_MAX = 32 * 1024 * 1024     # larger assemblies are not searched for literal tokens
 
 
 def _safe_parse(path: str) -> ET.ElementTree:
@@ -516,6 +520,30 @@ class RimWorldPlugin(GamePlugin):
                     key=_ver_key)
         return ["", "Common"] + ([vs[-1]] if vs else [])
 
+    def _literal_tokens(self, mod_path: str, ver: str, active: set[str]) -> set[str]:
+        """``{PAWN_x}`` tokens the mod's own assemblies replace with plain string replacement
+        (e.g. Nudity Matters More - Opinions): gender switches do not work in its texts."""
+        found: set[str] = set()
+        for folder in self._load_folders(mod_path, ver, active):
+            base = os.path.join(mod_path, folder) if folder else mod_path
+            try:
+                asm = next((os.path.join(base, d) for d in os.listdir(base) if d.lower() == "assemblies"), "")
+                names = sorted(os.listdir(asm)) if asm and os.path.isdir(asm) else []
+            except OSError:
+                continue
+            for name in names:
+                path = os.path.join(asm, name)
+                if not name.lower().endswith(".dll") or not inside(path, mod_path):
+                    continue
+                try:
+                    if not os.path.isfile(path) or os.path.getsize(path) > LITERAL_DLL_MAX:
+                        continue                 # FIFOs/devices would block, huge files are skipped
+                    with open(long_path(path), "rb") as f:
+                        found |= masking.literal_tokens(f.read(LITERAL_DLL_MAX))
+                except OSError:
+                    continue
+        return found
+
     @staticmethod
     def _sentence_list(el) -> bool:
         """``el`` is a known list of plain text items (see TEXT_LISTS) with only leaf ``<li>``
@@ -686,6 +714,12 @@ class RimWorldPlugin(GamePlugin):
                                           translatable=is_translatable(text)))
                 elif is_translatable(text):
                     units.append(TextUnit(mod.mod_id, "def", f"{dn}.{key}", text, "", ctx, u_extra))
+        tokens = self._literal_tokens(mod.path, ver, active)
+        if tokens:
+            for u in units:
+                spec = masking.literal_spec(tokens, u.source)
+                if spec is not None:
+                    u.extra["literal"] = spec
         return units
 
     # ----------------------------------------------------------------- build
