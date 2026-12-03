@@ -71,7 +71,7 @@ def fake_llm(monkeypatch):
         calls.append(model)
         if model == "refuser":
             return "I'm sorry, I can't help with that.", Usage(5, 5)
-        lines = [l.split("\t") for l in user.splitlines()]
+        lines = [l.split("\t") for l in user.splitlines() if not l.startswith("#")]
         return "\n".join(f"{i}\tDE {t}" for i, *_, t in lines), Usage(10, 12)
 
     monkeypatch.setattr(OpenAICompatible, "chat", chat)

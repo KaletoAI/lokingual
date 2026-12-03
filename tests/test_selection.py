@@ -361,7 +361,9 @@ def env(tmp_path, monkeypatch):
         calls.append((model, self.api_key))
         if model == "refuser":
             return "I'm sorry, I can't help with that.", Usage(5, 5)
-        return "\n".join(f"{i}\tDE {t}" for i, *_, t in (l.split("\t") for l in user.splitlines())), Usage(10, 12)
+        return "\n".join(
+            f"{i}\tDE {t}" for i, *_, t in (l.split("\t") for l in user.splitlines() if not l.startswith("#"))
+        ), Usage(10, 12)
     monkeypatch.setattr(OpenAICompatible, "chat", chat)
     return c, calls, store
 

@@ -2,7 +2,8 @@
 
 Optional plugin hooks, used with ``getattr`` so plugins without them keep working:
 ``multi_instance`` (bool), ``probe(path) -> GameInstall | None``,
-``find_installs(folder, max_depth=3) -> list[GameInstall]`` and ``source_languages(install)``.
+``find_installs(folder, max_depth=3) -> list[GameInstall]``, ``source_languages(install)``
+and ``source_language(install, settings) -> str``.
 """
 from __future__ import annotations
 
@@ -47,6 +48,16 @@ def source_language_choices(plugin, install) -> list[str]:
     except Exception:                                   # a broken game must not break the caller
         return []
     return [str(x) for x in langs or [] if str(x)]
+
+
+def game_source_language(plugin, install, settings: dict | None = None) -> str:
+    """English name of the game's source language ("" if unknown; "English" when the plugin has no
+    ``source_language`` hook). Lets ``ValueError`` (invalid setting) propagate to the caller."""
+    fn = getattr(plugin, "source_language", None)
+    if not callable(fn):
+        return "English"
+    val = fn(install, settings if settings is not None else {})
+    return val.strip() if isinstance(val, str) else ""
 
 
 def add_installs(cfg: dict, plugin, installs) -> tuple[list[str], list[str]]:

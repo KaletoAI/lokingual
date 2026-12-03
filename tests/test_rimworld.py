@@ -92,3 +92,49 @@ def test_def_with_class_attribute_uses_the_class_as_def_type(tmp_path):
     assert op.find("Op_Inherited.label").text == "INHERITED CLASS"
     assert os.path.isfile(os.path.join(lang, "ThingDef", "TestMod_ThingDef.xml"))
     assert any("without a Class attribute" in w for w in res.warnings)
+
+
+def test_rimworld_source_language_and_unit_extra_context(tmp_path):
+    game = make_game(tmp_path)
+    long_label = "L" * 80
+    extra_defs = f'''<Defs>
+      <ThingDef><defName>Steel</defName><label>steel</label><description>Strong metal.</description></ThingDef>
+      <ThingDef><defName>LongThing</defName><label>{long_label}</label><description>Desc.</description></ThingDef>
+      <ThoughtDef><defName>T_NoTop</defName><stages><li><label>stage mood</label></li></stages></ThoughtDef>
+      <Def Class="Ns.CustomDef"><defName>C_One</defName><label>custom</label><description>Custom desc.</description></Def>
+    </Defs>'''
+    (game / "Mods" / "testmod" / "1.6" / "Defs" / "extra.xml").write_text(extra_defs)
+    p = RimWorldPlugin()
+    inst = p.detect({"game_path": str(game), "config_path": str(tmp_path)})[0]
+    assert p.source_language(inst, {}) == "English"
+
+    units = {u.key: u for u in p.extract(inst, p.list_mods(inst, {})[0])}
+    # Keyed unit keeps category context="ui" and sets extra["context"]
+    assert units["TM_Hello"].context == "ui"
+    assert units["TM_Hello"].extra["context"] == "UI text, key TM_Hello"
+
+    # Def with label: label unit itself omits ": <label>", other fields include it
+    assert units["Steel.label"].context == "label"
+    assert units["Steel.label"].extra["context"] == "ThingDef Steel, field label"
+    assert units["Steel.description"].context == "description"
+    assert units["Steel.description"].extra["context"] == "ThingDef Steel: steel, field description"
+
+    # Inherited label from BaseT on T_Child
+    assert units["T_Child.label"].extra["context"] == "ThoughtDef T_Child, field label"
+    assert units["T_Child.stages.0.label"].extra["context"] == "ThoughtDef T_Child: inherited label, field stages.0.label"
+    assert (units["T_Child.stages.0.description"].extra["context"]
+            == "ThoughtDef T_Child: inherited label, field stages.0.description")
+
+    # Long label cut to 60 chars
+    assert (units["LongThing.description"].extra["context"]
+            == f"ThingDef LongThing: {'L' * 60}, field description")
+
+    # Defs without a top-level label omit ": <label>" (nested stage label is not the def label)
+    assert units["T_NoTop.stages.0.label"].extra["context"] == "ThoughtDef T_NoTop, field stages.0.label"
+    assert units["R_Test.rulePack.rulesStrings.0"].context == "rule"
+    assert (units["R_Test.rulePack.rulesStrings.0"].extra["context"]
+            == "RulePackDef R_Test, field rulePack.rulesStrings.0")
+
+    # <Def Class="..."> uses resolved class name as DefType
+    assert units["C_One.label"].extra["context"] == "Ns.CustomDef C_One, field label"
+    assert units["C_One.description"].extra["context"] == "Ns.CustomDef C_One: custom, field description"

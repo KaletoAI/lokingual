@@ -72,6 +72,10 @@ ANTHROPIC_TEMP_HINT = "Claude 4.7+ models reject a temperature below 1"
 CLAUDE_TEMP_NOTE = "Not used by the Claude API"
 TEST_REASONING_TIP = ("Send a few tiny requests to find out which reasoning switch this "
                       "provider's model honours (asks first, shows the estimated cost)")
+REFERENCE_LABEL = "Send the game's own translation as a hint"
+REFERENCE_TOOLTIP = ("The model gets the existing translation (e.g. English) of each text as context. "
+                     "It can help with ambiguous texts, but such translations are sometimes poor – "
+                     "the model is told to translate from the original.")
 OBSOLETE_KEYS = ("models", "prices", "price_per_1k")      # old multi-model settings, dropped when saved
 
 
@@ -1591,6 +1595,7 @@ class GamesTab(QWidget):
         self.plugins = plugins
         self.path_edits: dict[str, QLineEdit] = {}
         self.source_combos: dict[str, QComboBox] = {}
+        self.reference_checks: dict[str, QCheckBox] = {}
         self.remove_buttons: dict[str, QPushButton] = {}
         self.boxes: dict[str, QGroupBox] = {}
         self.removed: list[str] = []
@@ -1626,6 +1631,7 @@ class GamesTab(QWidget):
                 w.deleteLater()
         self.path_edits.clear()
         self.source_combos.clear()
+        self.reference_checks.clear()
         self.remove_buttons.clear()
         self.boxes.clear()
         for gid in game_ids(self.draft, self.plugins):
@@ -1664,6 +1670,12 @@ class GamesTab(QWidget):
             combo.setToolTip("Language the game's texts are translated from")
             form.addRow("Source language:", combo)
             self.source_combos[gid] = combo
+        if is_multi_instance(plugin):            # games with their own translations (RPG Maker SRD)
+            ref_check = QCheckBox(REFERENCE_LABEL)
+            ref_check.setChecked(self._entry(gid).get("use_reference") is True)
+            ref_check.setToolTip(REFERENCE_TOOLTIP)
+            form.addRow("", ref_check)
+            self.reference_checks[gid] = ref_check
         if instance:
             remove = QPushButton("Remove")
             remove.setToolTip("Remove this game from Lokingual (its translation memory and scan stay on disk)")
@@ -1757,6 +1769,12 @@ class GamesTab(QWidget):
                 settings.pop("game_path", None)
         for gid, combo in self.source_combos.items():
             games.setdefault(gid, {})["source_language"] = combo.currentData()
+        for gid, check in self.reference_checks.items():
+            settings = games.setdefault(gid, {})
+            if check.isChecked():
+                settings["use_reference"] = True
+            elif "use_reference" in settings:
+                settings["use_reference"] = False
 
     def write_back(self) -> bool:
         empty = [gid for gid, edit in self.path_edits.items() if is_instance_id(gid) and not edit.text().strip()]

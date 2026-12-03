@@ -9,30 +9,41 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from . import masking, refusal
-from .length import is_too_long
+from .length import count_chars, is_too_long
 from .llm import AuthError, BadRequest, ContentBlocked, OpenAICompatible, ProviderError, Usage
 from .memory import BLOCKED_PREFIX, FAILED, REFUSED, TRANSLATED, Selection, TranslationMemory
 from .rules import RuleIndex
 
-PROMPT = ("Translate texts from game mods ({audience}) into {language}. "
-          "Input: one line per text, ID<TAB>text. Reply ONLY with the same lines as ID<TAB>translation, "
-          "no other words. Keep everything inside [] and {{}}, every \\n and every <br> exactly. "
-          "Keep lowercase starts lowercase. Lines starting with # are context only "
-          "(translations of [terms] used in the texts, similar texts translated before): use them for "
-          "consistent wording, never output them.")
-PROMPT_LIMITS = ("Translate texts from game mods ({audience}) into {language}. "
-                 "Input: one line per text, ID<TAB>MAX<TAB>text. MAX is the maximum number of characters "
-                 "the translation may have: keep it within MAX (use shorter wording or common abbreviations "
-                 "if needed, but never drop placeholders, [] or {{}} parts, \\n or <br>). "
-                 "Reply ONLY with lines ID<TAB>translation (do not repeat MAX), no other words. "
-                 "Keep everything inside [] and {{}}, every \\n and every <br> exactly. "
-                 "Keep lowercase starts lowercase. Lines starting with # are context only "
-                 "(translations of [terms] used in the texts, similar texts translated before): use them for "
-                 "consistent wording, never output them.")
+
+_HASH_NOTE = (
+    "Lines starting with # are context only "
+    "(translations of [terms] used in the texts, similar texts translated before, "
+    "reference translations, the situation a text appears in): use them for "
+    "consistent wording and meaning (translate from the original), never output them."
+)
+PROMPT = (
+    "Translate texts from games and game mods ({audience}) from {source} into {language}. "
+    "Input: one line per text, ID<TAB>text. Reply ONLY with the same lines as ID<TAB>translation, "
+    "no other words. Keep everything inside [] and {{}}, every \\n and every <br> exactly. "
+    "Keep lowercase starts lowercase. " + _HASH_NOTE
+)
+PROMPT_LIMITS = (
+    "Translate texts from games and game mods ({audience}) from {source} into {language}. "
+    "Input: one line per text, ID<TAB>MAX<TAB>text. MAX is the maximum number of characters "
+    "the translation may have: keep it within MAX (use shorter wording or common abbreviations "
+    "if needed, but never drop placeholders, [] or {{}} parts, \\n or <br>). "
+    "Reply ONLY with lines ID<TAB>translation (do not repeat MAX), no other words. "
+    "Keep everything inside [] and {{}}, every \\n and every <br> exactly. "
+    "Keep lowercase starts lowercase. " + _HASH_NOTE
+)
 CONTEXT_HEAD = "# Terms already translated (context only, do not output this line): "
 SIMILAR_HEAD = "# Similar translated (context only, do not output this line): "
 CONTEXT_CHARS = 600            # budget of all context lines of a batch (terms first, then similar texts)
 MAX_SIMILAR = 2                # similar translated texts per batch
+CONTEXT_MAX_SOURCE = 40        # max source length (chars) that receives per-text context lines
+CONTEXT_LINE_MAX = 160         # max chars per context line
+MAX_TEXT_CONTEXTS = 2          # max distinct context / reference lines per source text
+REFERENCE_LINE_MAX = 200       # max chars per reference line
 _STRICT_LINE = re.compile(r"^\s*([0-9a-fA-F]+)\s*\t(.*)$")
 _LINE = re.compile(r"^\s*([0-9a-fA-F]+)\s*(?:\t|\s\|\s|:\s|\s{2,})(.*)$")
 
@@ -101,7 +112,9 @@ def _split_blocked(batch: "Batch", error: Exception, provider, model: str, syste
                 stopped = True
                 break
             sub_limits = {i: batch.limits[i] for i, *_ in part if i in batch.limits} if batch.limits else None
-            sub = Batch(part, sub_limits or None)
+            sub_ctxs = {i: batch.contexts[i] for i, *_ in part if i in batch.contexts} if batch.contexts else None
+            sub_refs = {i: batch.references[i] for i, *_ in part if i in batch.references} if batch.references else None
+            sub = Batch(part, sub_limits or None, sub_ctxs or None, sub_refs or None)
             try:
                 answer, usage = provider.chat(model, system, batch_payload(sub, rules, memory, similar, target))
             except ContentBlocked as e:
@@ -127,8 +140,10 @@ def _split_blocked(batch: "Batch", error: Exception, provider, model: str, syste
 
 @dataclass
 class Batch:
-    items: list[tuple[str, str, str, dict]]          # (id, source, masked, inverse)
-    limits: dict[str, int] | None = None             # id -> max chars
+    items: list[tuple[str, str, str, dict]]                      # (id, source, masked, inverse)
+    limits: dict[str, int] | None = None                         # id -> max chars
+    contexts: dict[str, list[str]] | None = None                 # id -> context lines
+    references: dict[str, list[tuple[str, str]]] | None = None   # id -> [(lang, text), ...]
 
     def payload(self, context: str = "", similar: str = "") -> str:
         """The user message: optional context lines (terms, then similar translated texts; not
@@ -137,10 +152,24 @@ class Batch:
         if similar:
             lines.append(masking.to_line(similar))
         limits = self.limits
-        if limits:
-            lines += [f"{i}\t{limits[i]}\t{m}" if i in limits else f"{i}\t{m}" for i, _, m, _ in self.items]
-        else:
-            lines += [f"{i}\t{m}" for i, _, m, _ in self.items]
+        ctxs = self.contexts
+        refs = self.references
+        if not ctxs and not refs:
+            if limits:
+                lines += [f"{i}\t{limits[i]}\t{m}" if i in limits else f"{i}\t{m}" for i, _, m, _ in self.items]
+            else:
+                lines += [f"{i}\t{m}" for i, _, m, _ in self.items]
+            return "\n".join(lines)
+        for i, _, m, _ in self.items:
+            if ctxs and i in ctxs:
+                for c in ctxs[i]:
+                    lines.append(f"# Context for ID {i}: {masking.to_line(c)}")
+            if refs and i in refs:
+                for lang, r in refs[i]:
+                    lines.append(
+                        f"# Reference ({masking.to_line(lang)}, may be inaccurate) for ID {i}: {masking.to_line(r)}"
+                    )
+            lines.append(f"{i}\t{limits[i]}\t{m}" if limits and i in limits else f"{i}\t{m}")
         return "\n".join(lines)
 
     @property
@@ -176,28 +205,144 @@ def _valid_limit(value: int | None) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
 
+def _clean_context_lines(lines) -> list[str]:
+    if not lines:
+        return []
+    if isinstance(lines, str):
+        lines = [lines]
+    out: list[str] = []
+    for raw in lines:
+        if not isinstance(raw, str):
+            continue
+        s = raw.strip()[:CONTEXT_LINE_MAX]
+        if s and s not in out:
+            out.append(s)
+            if len(out) >= MAX_TEXT_CONTEXTS:
+                break
+    return out
+
+
+def _clean_reference_lines(refs) -> list[tuple[str, str]]:
+    if not refs:
+        return []
+    if isinstance(refs, dict):
+        items = refs.items()
+    elif isinstance(refs, tuple) and len(refs) == 2 and isinstance(refs[0], str):
+        items = [refs]
+    else:
+        items = refs
+    out: list[tuple[str, str]] = []
+    for item in items:
+        if not (isinstance(item, (tuple, list)) and len(item) == 2):
+            continue
+        lang, raw = item
+        if not (isinstance(lang, str) and isinstance(raw, str)):
+            continue
+        lang_s = lang.strip()
+        txt_s = raw.strip()[:REFERENCE_LINE_MAX]
+        if lang_s and txt_s and (lang_s, txt_s) not in out:
+            out.append((lang_s, txt_s))
+            if len(out) >= MAX_TEXT_CONTEXTS:
+                break
+    return out
+
+
+def _hint_cost(ctx_lines: list[str], ref_lines: list[tuple[str, str]]) -> int:
+    extra = 0
+    for c in ctx_lines:
+        extra += estimate_tokens(f"# Context for ID 0: {masking.to_line(c)}")
+    for lang, r in ref_lines:
+        extra += estimate_tokens(
+            f"# Reference ({masking.to_line(lang)}, may be inaccurate) for ID 0: {masking.to_line(r)}"
+        )
+    return extra
+
+
+def unit_contexts(units, max_source: int = CONTEXT_MAX_SOURCE) -> dict[str, list[str]]:
+    """source -> up to MAX_TEXT_CONTEXTS distinct stripped context lines (<= CONTEXT_LINE_MAX chars)
+    from ``unit.extra["context"]`` for translatable units with ``count_chars(source) <= max_source``."""
+    out: dict[str, list[str]] = {}
+    for u in units:
+        if not getattr(u, "translatable", True):
+            continue
+        src = u.source
+        if count_chars(src) > max_source:
+            continue
+        extra = u.extra if isinstance(u.extra, dict) else None
+        raw = extra.get("context") if extra else None
+        if not isinstance(raw, str):
+            continue
+        line = raw.strip()[:CONTEXT_LINE_MAX]
+        if not any(ch.isalpha() for ch in line):     # "...", "?!" – costs tokens, tells nothing
+            continue
+        lst = out.get(src)
+        if lst is None:
+            out[src] = [line]
+        elif len(lst) < MAX_TEXT_CONTEXTS and line not in lst:
+            lst.append(line)
+    return out
+
+
+def unit_references(units) -> dict[str, list[tuple[str, str]]]:
+    """source -> up to MAX_TEXT_CONTEXTS distinct ``(lang, text)`` pairs (text <= REFERENCE_LINE_MAX
+    chars) from ``unit.extra["reference"]`` (no source length restriction)."""
+    out: dict[str, list[tuple[str, str]]] = {}
+    for u in units:
+        if not getattr(u, "translatable", True):
+            continue
+        extra = u.extra if isinstance(u.extra, dict) else None
+        ref = extra.get("reference") if extra else None
+        if not isinstance(ref, dict):
+            continue
+        for lang, raw in ref.items():
+            if not (isinstance(lang, str) and isinstance(raw, str)):
+                continue
+            lang_s = lang.strip()
+            txt_s = raw.strip()[:REFERENCE_LINE_MAX]
+            if not lang_s or not txt_s:
+                continue
+            pair = (lang_s, txt_s)
+            lst = out.get(u.source)
+            if lst is None:
+                out[u.source] = [pair]
+            elif len(lst) < MAX_TEXT_CONTEXTS and pair not in lst:
+                lst.append(pair)
+    return out
+
+
 def plan_batches(texts: list[str], token_budget: int, rules: RuleIndex | None = None,
                  memory: TranslationMemory | None = None,
-                 max_chars: Callable[[str], int | None] | None = None) -> list[Batch]:
+                 max_chars: Callable[[str], int | None] | None = None,
+                 contexts: dict[str, list[str]] | None = None,
+                 references: dict | None = None) -> list[Batch]:
     """Batches of a run. With ``rules`` the texts are ordered so that grammar building blocks
     come first and texts using still untranslated building blocks of the same run come in later
     batches (never in the same batch as those blocks)."""
     if not rules or memory is None:
-        return make_batches(texts, token_budget, max_chars)
+        return make_batches(texts, token_budget, max_chars, contexts=contexts, references=references)
     out: list[Batch] = []
     for level in rules.plan(texts, memory):
-        out += make_batches(level, token_budget, max_chars)
+        out += make_batches(level, token_budget, max_chars, contexts=contexts, references=references)
     return out
 
 
-def text_cost(text: str) -> int:
-    """Tokens a text takes in a batch (its masked line + ID); what make_batches packs by."""
-    return estimate_tokens(masking.to_line(masking.mask(text)[0])) + 3
+def text_cost(text: str, contexts: dict[str, list[str]] | None = None,
+              references: dict | None = None) -> int:
+    """Tokens a text takes in a batch (its masked line + ID, plus any context/reference lines);
+    what make_batches packs by."""
+    base = estimate_tokens(masking.to_line(masking.mask(text)[0])) + 3
+    if not contexts and not references:
+        return base
+    ctxs = _clean_context_lines(contexts.get(text)) if contexts else []
+    refs = _clean_reference_lines(references.get(text)) if references else []
+    return base + _hint_cost(ctxs, refs)
 
 
 def count_batches(texts: list[str], token_budget: int, rules: RuleIndex | None = None,
                   memory: TranslationMemory | None = None, cost=text_cost,
-                  max_chars: Callable[[str], int | None] | None = None) -> int:
+                  max_chars: Callable[[str], int | None] | None = None,
+                  contexts: dict[str, list[str]] | None = None,
+                  references: dict | None = None) -> int:
     """len(plan_batches(texts, token_budget, rules, memory, max_chars)) without building the batches;
     ``cost(text)`` may be a cached text_cost."""
     levels = rules.plan(texts, memory) if rules and memory is not None else [texts]
@@ -206,6 +351,10 @@ def count_batches(texts: list[str], token_budget: int, rules: RuleIndex | None =
         n, cur = 0, False
         for text in level:
             t = cost(text)
+            if contexts or references:
+                ctxs = _clean_context_lines(contexts.get(text)) if contexts else []
+                refs = _clean_reference_lines(references.get(text)) if references else []
+                t += _hint_cost(ctxs, refs)
             if max_chars is not None and _valid_limit(max_chars(text)) is not None:
                 t += 2
             if cur and n + t > token_budget:
@@ -218,23 +367,31 @@ def count_batches(texts: list[str], token_budget: int, rules: RuleIndex | None =
 
 
 def make_batches(texts: list[str], token_budget: int,
-                 max_chars: Callable[[str], int | None] | None = None) -> list[Batch]:
-    out, cur, limits, n = [], [], {}, 0
+                 max_chars: Callable[[str], int | None] | None = None,
+                 contexts: dict[str, list[str]] | None = None,
+                 references: dict | None = None) -> list[Batch]:
+    out, cur, limits, batch_ctxs, batch_refs, n = [], [], {}, {}, {}, 0
     for text in texts:
         masked, inv = masking.mask(text)
         masked = masking.to_line(masked)
         lim = _valid_limit(max_chars(text)) if max_chars is not None else None
-        t = estimate_tokens(masked) + (5 if lim is not None else 3)
+        ctxs = _clean_context_lines(contexts.get(text)) if contexts else []
+        refs = _clean_reference_lines(references.get(text)) if references else []
+        t = estimate_tokens(masked) + (5 if lim is not None else 3) + _hint_cost(ctxs, refs)
         if cur and n + t > token_budget:
-            out.append(Batch(cur, limits or None))
-            cur, limits, n = [], {}, 0
+            out.append(Batch(cur, limits or None, batch_ctxs or None, batch_refs or None))
+            cur, limits, batch_ctxs, batch_refs, n = [], {}, {}, {}, 0
         item_id = format(len(cur), "x")
         cur.append((item_id, text, masked, inv))
         if lim is not None:
             limits[item_id] = lim
+        if ctxs:
+            batch_ctxs[item_id] = ctxs
+        if refs:
+            batch_refs[item_id] = refs
         n += t
     if cur:
-        out.append(Batch(cur, limits or None))
+        out.append(Batch(cur, limits or None, batch_ctxs or None, batch_refs or None))
     return out
 
 
@@ -258,6 +415,8 @@ def apply_response(batch: Batch, response: str, memory: TranslationMemory, model
         if len(parsed) == len(expected):
             break
         for line in lines:
+            if line.startswith("#"):
+                continue
             m = pat.match(line)
             if m:
                 k = m.group(1).lower()
@@ -305,7 +464,10 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
               on_batch: Callable[[RunStats, int, int, str], None] | None = None,
               selection: Selection | None = None, provider_name: str = "",
               rules: RuleIndex | None = None, similar: Callable | None = None, target: str = "",
-              max_chars: Callable[[str], int | None] | None = None) -> RunStats:
+              max_chars: Callable[[str], int | None] | None = None,
+              source_language: str = "English",
+              contexts: dict[str, list[str]] | None = None,
+              references: dict | None = None) -> RunStats:
     """Translate the texts ``selection`` picks (default: open/failed/stale/refused). With several
     ``models`` each one gets what the previous ones refused (fallback chain; GUI/CLI pass one).
     Results are recorded with ``model`` and ``provider_name``.
@@ -318,8 +480,10 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
     sentences that use them and adds their current translations as a context line.
     ``similar(source) -> reuse.Match | None`` adds up to MAX_SIMILAR similar translated texts per
     batch as a second context line ("EN: … => ``target``: …")."""
+    src_name = (source_language or "").strip() or "the original language"
+    src_log = (source_language or "").strip() or "original language"
     prompt = PROMPT_LIMITS if max_chars is not None else PROMPT
-    system = prompt.format(language=language, audience=audience)
+    system = prompt.format(language=language, audience=audience, source=src_name)
     stats = RunStats(provider=provider_name)
     selection = selection or Selection()
     units = list(units)
@@ -341,11 +505,12 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
             texts = [t for t in texts if outcomes.get(t) == REFUSED]
         if not texts:
             continue
-        plan = plan_batches(texts, token_budget, rules, memory, max_chars)
+        plan = plan_batches(texts, token_budget, rules, memory, max_chars,
+                            contexts=contexts, references=references)
         batches = plan
         if max_batches is not None:
             batches = plan[:max(0, max_batches - stats.batches)]
-        log(f"[{model}] {len(texts)} texts in {len(plan)} batches"
+        log(f"[{model}] {len(texts)} texts ({src_log} -> {language}) in {len(plan)} batches"
             + (f", running {len(batches)} of {len(plan)} batches (limit)" if len(batches) < len(plan) else ""))
         for n, b in enumerate(batches, 1):
             if should_stop():

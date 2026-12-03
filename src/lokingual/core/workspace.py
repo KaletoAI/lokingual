@@ -17,15 +17,17 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Callable, Iterable
 
-from . import length, llm as _llm, masking, reasoning, refusal, secrets
+from . import length, llm as _llm, masking, reasoning, refusal, secrets, translator as _translator
 from .config import (Config, clean_context, game_data_dir, game_display_name, game_ids, game_plugin_id,
                      is_multi_instance)
 from .errors import LokingualError
+from .games import game_source_language
 from .llm import DEFAULT_TEMPERATURE, OpenAICompatible
 from .memory import DONE, REFUSED, REVIEWED, STALE, Selection, TranslationMemory
 from .reuse import Match, ReuseIndex
 from .rules import RuleIndex
-from .translator import RunStats, check_line, count_batches, estimate_tokens, text_cost, translate
+from .translator import (RunStats, check_line, count_batches, estimate_tokens,
+                         text_cost, translate, unit_contexts, unit_references)
 from .units import ModInfo, TextUnit, text_hash
 from ..plugins import load_plugins
 from ..plugins.base import BuildResult
@@ -218,6 +220,13 @@ class Workspace:
 
     def close(self) -> None:
         self.memory.close()
+
+    def source_language(self) -> str:
+        """English name of the game's source language ('' if unknown)."""
+        try:
+            return game_source_language(self.plugin, self.install, self.settings)
+        except ValueError as e:
+            raise WorkspaceError(str(e)) from None
 
     # ------------------------------------------------------------------ scan
     @property
@@ -678,6 +687,7 @@ class Workspace:
             info = self.provider_info(provider)
         if not info.model:
             raise WorkspaceError(f"Provider '{info.name}' has no model set. Choose one in the settings.")
+        src_lang = self.source_language()
         _, _, note, mode = self.request_options(info.name, reasoning_mode)
         if note:
             log(note)
@@ -698,13 +708,17 @@ class Workspace:
         if manual_count:
             limit_msg += f" (+ {manual_count} manual limits)"
         log(limit_msg)
+        contexts = unit_contexts(units, max_source=_translator.CONTEXT_MAX_SOURCE) or None
+        use_ref = self.settings.get("use_reference") is True
+        references = (unit_references(units) or None) if use_ref else None
         prov = self._client(info.name, info.url, reasoning_mode)
         return translate(units, self.memory, prov, [info.model],
                          language=LANG_NAMES.get(self.lang, self.lang),
                          token_budget=self.batch_tokens_for(info.name, batch_tokens), max_batches=max_batches,
                          log=log, should_stop=should_stop, max_tokens=max_tokens, on_batch=on_batch,
                          selection=sel, provider_name=info.name, rules=self.rule_index(),
-                         similar=self._run_similar(), target=self.lang.upper(), max_chars=limit_fn)
+                         similar=self._run_similar(), target=self.lang.upper(), max_chars=limit_fn,
+                         source_language=src_lang, contexts=contexts, references=references)
 
     def _run_similar(self):
         return self.similar_snapshot()

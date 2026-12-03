@@ -298,6 +298,9 @@ class RimWorldPlugin(GamePlugin):
         self._about_cache: dict[str, tuple[int, int, tuple[str, str, str, str] | None]] = {}
         self._active_cache: dict[str, tuple[int, int, list[str] | None]] = {}
 
+    def source_language(self, install: GameInstall, settings: dict | None = None) -> str:
+        return "English"
+
     # ---------------------------------------------------------------- detect
     def detect(self, settings: dict) -> list[GameInstall]:
         found, seen = [], set()
@@ -641,7 +644,8 @@ class RimWorldPlugin(GamePlugin):
                         continue
                     t = (e.text or "").strip()
                     if is_translatable(t):
-                        units.append(TextUnit(mod.mod_id, "keyed", e.tag, t, context="ui"))
+                        units.append(TextUnit(mod.mod_id, "keyed", e.tag, t, context="ui",
+                                              extra={"context": f"UI text, key {e.tag}"}))
                 continue
             for d in r:
                 if not isinstance(d.tag, str) or not _DEF_TYPE_RE.fullmatch(d.tag):
@@ -664,17 +668,24 @@ class RimWorldPlugin(GamePlugin):
             found: list = []
             self._walk(resolve_inheritance(d, find, memo), [], found, None)
             extra = {"type": typ, "defName": dn}
+            def_label = next((t[:60] for k, t, _ in found if k == "label" and t), "")
+            base_head = f"{typ} {dn}"
+            labeled_head = f"{base_head}: {def_label}" if def_label else base_head
             sizes = collections.Counter(k.rpartition(".")[0] for k, _, c in found if c == "list")
             for key, text, ctx in found:
+                head = base_head if key == "label" else labeled_head
+                u_extra = dict(extra, context=f"{head}, field {key}")
                 if ctx == "rule":
                     prefix, src = split_rule(text)
-                    units.append(TextUnit(mod.mod_id, "def", f"{dn}.{key}", src, prefix, ctx, dict(extra),
+                    units.append(TextUnit(mod.mod_id, "def", f"{dn}.{key}", src, prefix, ctx, u_extra,
                                           translatable=bool(prefix) and is_translatable(src, rule=True)))
                 elif ctx == "list":
-                    units.append(TextUnit(mod.mod_id, "def", f"{dn}.{key}", text, "", ctx, dict(extra, list=True, list_len=sizes[key.rpartition(".")[0]]),
+                    u_extra["list"] = True
+                    u_extra["list_len"] = sizes[key.rpartition(".")[0]]
+                    units.append(TextUnit(mod.mod_id, "def", f"{dn}.{key}", text, "", ctx, u_extra,
                                           translatable=is_translatable(text)))
                 elif is_translatable(text):
-                    units.append(TextUnit(mod.mod_id, "def", f"{dn}.{key}", text, "", ctx, dict(extra)))
+                    units.append(TextUnit(mod.mod_id, "def", f"{dn}.{key}", text, "", ctx, u_extra))
         return units
 
     # ----------------------------------------------------------------- build

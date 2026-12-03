@@ -253,7 +253,7 @@ def test_prompts_echoed_max_tab_only_too_long_and_split_blocked(tmp_path):
     # Without max_chars: PROMPT used, no MAX column
     p_no = FakeProvider(lambda u: "\n".join(f"{l.split(chr(9))[0]}\tOK {l.split(chr(9))[1]}" for l in u.splitlines()))
     translate(_units("Good morning"), mem, p_no, ["m"], language="German", log=lambda *_: None)
-    assert p_no.calls[0][1] == PROMPT.format(language="German", audience="adult game")
+    assert p_no.calls[0][1] == PROMPT.format(language="German", audience="adult game", source="English")
     assert p_no.calls[0][2] == "0\tGood morning"
     assert "max_chars" not in mem.get("Good morning")
 
@@ -284,7 +284,7 @@ def test_prompts_echoed_max_tab_only_too_long_and_split_blocked(tmp_path):
     logs: list[str] = []
     p_lim = FakeProvider(answer_with_echo)
     st = translate(units, mem2, p_lim, ["m"], language="German", log=logs.append, max_chars=limits.get)
-    assert p_lim.calls[0][1] == PROMPT_LIMITS.format(language="German", audience="adult game")
+    assert p_lim.calls[0][1] == PROMPT_LIMITS.format(language="German", audience="adult game", source="English")
     assert st.ok == 4 and st.refused == 0 and st.failed == 0
     assert st.too_long == 1 and st.too_long_texts == ["Short"]
     assert any(", 1 too long" in line for line in logs)
@@ -516,7 +516,7 @@ def test_workspace_manual_persisted_reused_and_tiers_never_stored(ws_env):
     )
     assert any("length limit: +50 % (+ 1 manual limits)" in m for m in logs)
     sys_prompt, payload = sent[0]
-    assert sys_prompt == PROMPT_LIMITS.format(language="German", audience="adult game")
+    assert sys_prompt == PROMPT_LIMITS.format(language="German", audience="adult game", source="English")
     by_text = {}
     for line in payload.splitlines():
         if not line.startswith("#"):
@@ -572,7 +572,7 @@ def test_workspace_manual_persisted_reused_and_tiers_never_stored(ws_env):
         "hub", Selection({TRANSLATED}, packages=["Alpha Mod"]), log=logs.append, length_rule=None
     )
     assert "length limit: off (+ 1 manual limits)" in logs
-    assert sent[0][0] == PROMPT_LIMITS.format(language="German", audience="adult game")
+    assert sent[0][0] == PROMPT_LIMITS.format(language="German", audience="adult game", source="English")
     item_lines = [l for l in sent[0][1].splitlines() if not l.startswith("#")]
     alpha_line = next(l for l in item_lines if l.endswith("\thappy alpha"))
     plain_line = next(l for l in item_lines if l.endswith("\tI feel good about alpha."))
@@ -587,7 +587,7 @@ def test_workspace_manual_persisted_reused_and_tiers_never_stored(ws_env):
     assert "length limit: off" in logs
     assert all("manual limits" not in m for m in logs)
     sys2, payload2 = sent[0]
-    assert sys2 == PROMPT.format(language="German", audience="adult game")
+    assert sys2 == PROMPT.format(language="German", audience="adult game", source="English")
     assert all(line.count("\t") == 1 for line in payload2.splitlines() if not line.startswith("#"))
     assert st_beta.too_long == 0 and st_beta.too_long_texts == []
     assert "max_chars" not in ws.memory.get("happy beta")
@@ -620,7 +620,7 @@ def test_cli_length_flags_and_done_output(ws_env, capsys):
     assert "length limit: off" in out2
     done_line2 = next(line for line in out2.splitlines() if line.startswith("Done:"))
     assert "too long" not in done_line2
-    assert sent[0][0] == PROMPT.format(language="German", audience="adult game")
+    assert sent[0][0] == PROMPT.format(language="German", audience="adult game", source="English")
 
 
 def test_selection_src_min_src_max_and_cli_flags(ws_env, capsys, tmp_path):

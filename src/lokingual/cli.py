@@ -117,6 +117,19 @@ def cmd_set_path(cfg, a):
     print("saved")
 
 
+def cmd_set_option(cfg, a):
+    _check_game(cfg, a.game)
+    if a.option != "use_reference":
+        raise WorkspaceError(f"Unknown option '{a.option}'. Available: use_reference")
+    val = (a.value or "").strip().lower()
+    if val not in ("on", "off"):
+        raise WorkspaceError("Invalid value for use_reference: use 'on' or 'off'.")
+    enabled = val == "on"
+    cfg.game(a.game)["use_reference"] = enabled
+    cfg.save()
+    print(f"{a.game}: use_reference = {'on' if enabled else 'off'}")
+
+
 def _open_workspace(cfg, game: str) -> Workspace:
     ws = Workspace(cfg, game)
     if ws.memory_note:
@@ -541,6 +554,10 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("path", nargs="?", help="add: game folder (or a folder with several games)")
     x = s.add_parser("set-path", help="set the game folder manually")
     x.add_argument("game"); x.add_argument("path")
+    x = s.add_parser("set-option", help="set a per-game option")
+    x.add_argument("game")
+    x.add_argument("option", choices=["use_reference"], help="option name (use_reference)")
+    x.add_argument("value", type=str.lower, choices=["on", "off"], help="on or off")
     x = s.add_parser("scan", help="read all texts of a game")
     x.add_argument("game"); x.add_argument("--only-active", action="store_true")
     x = s.add_parser("status", help="progress per package")
@@ -621,7 +638,8 @@ def main(argv=None):
             p.error("provider add NAME URL --model MODEL")
         if a.cmd == "provider" and a.action == "duplicate" and not (a.name and (a.url or a.model)):
             p.error("provider duplicate SOURCE [NEW] --model MODEL")
-        {"games": cmd_games, "game": cmd_game, "set-path": cmd_set_path, "scan": cmd_scan, "status": cmd_status,
+        {"games": cmd_games, "game": cmd_game, "set-path": cmd_set_path, "set-option": cmd_set_option,
+         "scan": cmd_scan, "status": cmd_status,
          "translate": cmd_translate, "build": cmd_build, "deploy": cmd_build, "provider": cmd_provider,
          "key": cmd_key, "import-legacy": cmd_import_legacy, "backfill-model": cmd_backfill_model,
          "memory": cmd_memory}[a.cmd](cfg, a)
