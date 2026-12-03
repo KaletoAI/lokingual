@@ -15,6 +15,7 @@ from .length import count_chars, is_too_long
 from .llm import AuthError, BadRequest, ContentBlocked, OpenAICompatible, ProviderError, Usage
 from .memory import BLOCKED_PREFIX, FAILED, REFUSED, TRANSLATED, Selection, TranslationMemory
 from .rules import RuleIndex
+from .units import text_hash
 
 
 _HASH_NOTE = (
@@ -22,15 +23,16 @@ _HASH_NOTE = (
     "(translations of [terms] used in the texts, similar texts translated before, "
     "reference translations, the situation a text appears in): use them for "
     "consistent wording and meaning (translate from the original), never output them. "
-    "A line '# Before ID n' quotes what is said just before text n in the game: translate only the "
-    "text on the line starting with n, never the quoted context."
+    "A line '# Before ID <ID>' quotes what is said in the game just before the text with that ID: "
+    "translate only the text on the line starting with that ID, never the quoted context."
 )
 # per-text context line; worded so that models do not take the quote for the text itself
 CONTEXT_LINE = "# Before ID {i} (context only, do not translate): «{c}»"
 PROMPT = (
     "Translate texts from games and game mods ({audience}) from {source} into {language}. "
     "Input: one line per text, ID<TAB>text. Reply ONLY with the same lines as ID<TAB>translation, "
-    "no other words. Keep everything inside [] and {{}}, every \\n and every <br> exactly. "
+    "no other words. Copy each ID exactly from the line it belongs to. "
+    "Keep everything inside [] and {{}}, every \\n and every <br> exactly. "
     "Keep lowercase starts lowercase. " + _HASH_NOTE
 )
 PROMPT_LIMITS = (
@@ -39,6 +41,7 @@ PROMPT_LIMITS = (
     "the translation may have: keep it within MAX (use shorter wording or common abbreviations "
     "if needed, but never drop placeholders, [] or {{}} parts, \\n or <br>). "
     "Reply ONLY with lines ID<TAB>translation (do not repeat MAX), no other words. "
+    "Copy each ID exactly from the line it belongs to. "
     "Keep everything inside [] and {{}}, every \\n and every <br> exactly. "
     "Keep lowercase starts lowercase. " + _HASH_NOTE
 )
@@ -55,8 +58,12 @@ FAIL_SOURCE_PREVIEW = 60       # max chars of source preview in a failure log li
 REASON_NO_LINE = "no translation line in the answer"
 REASON_BATCH_REFUSED = "the whole answer was a refusal"
 REASON_BLOCKED = "blocked by the provider's content policy"
-_STRICT_LINE = re.compile(r"^\s*([0-9a-fA-F]+)\s*\t(.*)$")
-_LINE = re.compile(r"^\s*([0-9a-fA-F]+)\s*(?:\t|\s\|\s|:\s|\s{2,})(.*)$")
+_ID_LETTERS = "abcdefghijkmnpqrstuvwxyz"
+_ID_DIGITS = "23456789"
+_ID_SPACE = len(_ID_LETTERS) * len(_ID_DIGITS) * len(_ID_LETTERS)
+_ID_PAT = r"[a-km-np-zA-KM-NP-Z][2-9][a-km-np-zA-KM-NP-Z]"
+_STRICT_LINE = re.compile(r"^\s*(" + _ID_PAT + r")\s*\t(.*)$")
+_LINE = re.compile(r"^\s*(" + _ID_PAT + r")\s*(?:\t|\s\|\s|:\s|\s{2,})(.*)$")
 _RATE_LIMIT_RE = re.compile(r"(?i)\b429\b|rate[\s_-]?limit|too many requests")
 RATE_LIMIT_HINT = "Too many parallel requests? Lower 'Parallel requests' for this provider."
 
@@ -328,10 +335,10 @@ def _clean_reference_lines(refs) -> list[tuple[str, str]]:
 def _hint_cost(ctx_lines: list[str], ref_lines: list[tuple[str, str]]) -> int:
     extra = 0
     for c in ctx_lines:
-        extra += estimate_tokens(CONTEXT_LINE.format(i=0, c=masking.to_line(c)))
+        extra += estimate_tokens(CONTEXT_LINE.format(i="k7q", c=masking.to_line(c)))
     for lang, r in ref_lines:
         extra += estimate_tokens(
-            f"# Reference ({masking.to_line(lang)}, may be inaccurate) for ID 0: {masking.to_line(r)}"
+            f"# Reference ({masking.to_line(lang)}, may be inaccurate) for ID k7q: {masking.to_line(r)}"
         )
     return extra
 
@@ -446,11 +453,28 @@ def count_batches(texts: list[str], token_budget: int, rules: RuleIndex | None =
     return total
 
 
+def _id_at(index: int) -> str:
+    q, c2 = divmod(index % _ID_SPACE, len(_ID_LETTERS))
+    c1, d = divmod(q, len(_ID_DIGITS))
+    return _ID_LETTERS[c1] + _ID_DIGITS[d] + _ID_LETTERS[c2]
+
+
+def _item_id(text: str, used: set) -> str:
+    """Deterministic 3-char ID (letter-digit-letter, without l/o/0/1) for ``text``, unique in ``used``."""
+    start = int(text_hash(text), 16) % _ID_SPACE
+    for step in range(_ID_SPACE):
+        cand = _id_at(start + step)
+        if cand not in used and cand.upper() not in used:
+            used.add(cand)
+            return cand
+    raise ValueError("batch exceeds available item IDs")
+
+
 def make_batches(texts: list[str], token_budget: int,
                  max_chars: Callable[[str], int | None] | None = None,
                  contexts: dict[str, list[str]] | None = None,
                  references: dict | None = None) -> list[Batch]:
-    out, cur, limits, batch_ctxs, batch_refs, n = [], [], {}, {}, {}, 0
+    out, cur, used, limits, batch_ctxs, batch_refs, n = [], [], set(), {}, {}, {}, 0
     for text in texts:
         masked, inv = masking.mask(text)
         masked = masking.to_line(masked)
@@ -460,8 +484,8 @@ def make_batches(texts: list[str], token_budget: int,
         t = estimate_tokens(masked) + (5 if lim is not None else 3) + _hint_cost(ctxs, refs)
         if cur and n + t > token_budget:
             out.append(Batch(cur, limits or None, batch_ctxs or None, batch_refs or None))
-            cur, limits, batch_ctxs, batch_refs, n = [], {}, {}, {}, 0
-        item_id = format(len(cur), "x")
+            cur, used, limits, batch_ctxs, batch_refs, n = [], set(), {}, {}, {}, 0
+        item_id = _item_id(text, used)
         cur.append((item_id, text, masked, inv))
         if lim is not None:
             limits[item_id] = lim

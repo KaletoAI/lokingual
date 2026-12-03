@@ -192,20 +192,22 @@ def test_split_blocked_passes_overwrite_reviewed_for_single_item(tmp_path):
 def test_second_batch_starts_at_id_zero():
     batches = make_batches(["x" * 350] * 4, token_budget=300)
     assert len(batches) == 2
-    assert [i for i, *_ in batches[0].items] == ["0", "1"]
-    assert [i for i, *_ in batches[1].items] == ["0", "1"]
+    ids0 = [i for i, *_ in batches[0].items]
+    ids1 = [i for i, *_ in batches[1].items]
+    assert len(ids0) == 2 and len(set(ids0)) == 2
+    assert ids1 == ids0
 
 
 def test_apply_response_strict_pass_beats_preamble_and_accepts_uppercase_hex(tmp_path):
     texts = [f"item {i}" for i in range(12)]
     batch = make_batches(texts, token_budget=10000)[0]
-    assert batch.items[10][0] == "a" and batch.items[11][0] == "b"
+    ids = [i for i, *_ in batch.items]
 
-    lines = ["a: Here is the translation:"]
+    lines = [f"{ids[10]}: Here is the translation:"]
     for i in range(10):
-        lines.append(f"{i:x}\tArtikel {i}")
-    lines.append("A\tHallo")          # uppercase hex + strict tab
-    lines.append("B: Tschüss")        # lenient fallback still works for missing id b
+        lines.append(f"{ids[i]}\tArtikel {i}")
+    lines.append(f"{ids[10].upper()}\tHallo")          # uppercase ID + strict tab
+    lines.append(f"{ids[11].upper()}: Tschüss")        # lenient fallback still works for missing id
     mem = TranslationMemory(str(tmp_path / "m.json"), "de")
     ok, ref, bad = apply_response(batch, "\n".join(lines), mem, "m")
     assert (ok, ref, bad) == (12, 0, 0)
@@ -225,14 +227,14 @@ def test_unicode_line_separators_roundtrip(tmp_path):
     mem = TranslationMemory(str(tmp_path / "m.json"), "de")
     batch = make_batches([src], token_budget=1000)[0]
     assert batch.items[0][2] == "Hello there<br>general."
-    ok, ref, bad = apply_response(batch, "0\tHallo da<br>General.", mem, "m")
+    ok, ref, bad = apply_response(batch, f"{batch.items[0][0]}\tHallo da<br>General.", mem, "m")
     assert (ok, ref, bad) == (1, 0, 0)
     assert mem.translation(src) == "Hallo da\nGeneral."
 
     # U+2028 inside a response line does not split the line in apply_response
     src2 = "Plain sentence."
     b2 = make_batches([src2], token_budget=1000)[0]
-    ok2, _, _ = apply_response(b2, "0\tEinfacher\u2028Satz.", mem, "m")
+    ok2, _, _ = apply_response(b2, f"{b2.items[0][0]}\tEinfacher\u2028Satz.", mem, "m")
     assert ok2 == 1 and mem.translation(src2) == "Einfacher\u2028Satz."
 
 

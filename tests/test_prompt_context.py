@@ -344,25 +344,27 @@ def test_context_and_reference_counted_in_batch_budget_and_preserve_system_promp
                    source_language="Russian", contexts=ctxs, log=lambda *_: None)
     assert st.batches == 3 and st.ok == 3
     assert len({sys_p for _, sys_p, _ in prov.calls}) == 1
-    # Each single-item batch starts at ID 0 and puts # Before ID 0 directly before 0\t<text>
+    # Each single-item batch puts # Before ID <id> directly before <id>\t<text>
     for (_, _, user), src in zip(prov.calls, texts):
+        item_id = make_batches([src], token_budget=120, contexts=ctxs)[0].items[0][0]
         u_lines = user.splitlines()
-        assert u_lines[0] == f"# Before ID 0 (context only, do not translate): «{ctxs[src][0]}»"
-        assert u_lines[1] == f"# Before ID 0 (context only, do not translate): «{ctxs[src][1]}»"
-        assert u_lines[2] == f"0\t{src}"
+        assert u_lines[0] == f"# Before ID {item_id} (context only, do not translate): «{ctxs[src][0]}»"
+        assert u_lines[1] == f"# Before ID {item_id} (context only, do not translate): «{ctxs[src][1]}»"
+        assert u_lines[2] == f"{item_id}\t{src}"
 
 
 def test_hash_lines_in_model_reply_never_parsed_as_translations(tmp_path):
     batch = make_batches(["Go!", "Wait!"], token_budget=200, contexts={"Go!": ["At the crossroads"]})[0]
+    i0, i1 = batch.items[0][0], batch.items[1][0]
     mem = TranslationMemory(str(tmp_path / "m.sqlite"), "de")
 
-    # Model echoes # Context and even emits "# 0\tWrong" before the real lines -> ignored
+    # Model echoes # Context and even emits "# <id>\tWrong" before the real lines -> ignored
     reply = (
-        "# Before ID 0 (context only, do not translate): «At the crossroads»\n"
-        "# 0\tWrong echoed hash translation\n"
-        "0\tGeh!\n"
+        f"# Before ID {i0} (context only, do not translate): «At the crossroads»\n"
+        f"# {i0}\tWrong echoed hash translation\n"
+        f"{i0}\tGeh!\n"
         "# Another comment\n"
-        "1\tWarte!"
+        f"{i1}\tWarte!"
     )
     ok, ref, bad = apply_response(batch, reply, mem, "m1")
     assert (ok, ref, bad) == (2, 0, 0)
@@ -372,7 +374,7 @@ def test_hash_lines_in_model_reply_never_parsed_as_translations(tmp_path):
     # Reply containing ONLY a '#' line is never accepted as a translation
     single = make_batches(["Go!"], token_budget=200, contexts={"Go!": ["At the crossroads"]})[0]
     mem_only_hash = TranslationMemory(str(tmp_path / "m2.sqlite"), "de")
-    ok2, ref2, bad2 = apply_response(single, "# 0\tGeh!", mem_only_hash, "m1")
+    ok2, ref2, bad2 = apply_response(single, f"# {single.items[0][0]}\tGeh!", mem_only_hash, "m1")
     assert (ok2, ref2, bad2) == (0, 0, 1)
     assert mem_only_hash.status("Go!") == FAILED
     assert mem_only_hash.translation("Go!") is None
@@ -402,11 +404,18 @@ def test_split_blocked_preserves_context_and_reference_lines(tmp_path):
         log=lambda *_: None,
     )
     assert st.ok == 1 and st.refused == 1
+    full_batch = make_batches(
+        ["BLOCKME", "Safe choice"],
+        token_budget=2000,
+        contexts={"Safe choice": ["Guard: Halt!"]},
+        references={"Safe choice": {"English": "Safe option"}},
+    )[0]
+    safe_id = full_batch.items[1][0]
     safe_sub = next(p for p in seen_payloads[1:] if "Safe choice" in p)
     assert safe_sub.splitlines() == [
-        "# Before ID 1 (context only, do not translate): «Guard: Halt!»",
-        "# Reference (English, may be inaccurate) for ID 1: Safe option",
-        "1\tSafe choice",
+        f"# Before ID {safe_id} (context only, do not translate): «Guard: Halt!»",
+        f"# Reference (English, may be inaccurate) for ID {safe_id}: Safe option",
+        f"{safe_id}\tSafe choice",
     ]
 
 
@@ -458,11 +467,14 @@ def test_reference_hint_opt_in_no_length_limit_and_cut_to_200(isolated_env, monk
 
     monkeypatch.setattr(OpenAICompatible, "chat", fake_chat)
 
+    exp_batch = make_batches(["Прямо!", long_src], token_budget=2000)[0]
+    i0, i1 = exp_batch.items[0][0], exp_batch.items[1][0]
+
     # Default (use_reference off): context sent for short text, NO # Reference sent at all
     ws = Workspace(cfg, gid)
     ws.scan()
     ws.translate("hub", log=lambda *_: None, length_rule=None)
-    assert "# Before ID 0 (context only, do not translate): «Куда идём?»" in sent[-1]
+    assert f"# Before ID {i0} (context only, do not translate): «Куда идём?»" in sent[-1]
     assert "# Reference" not in sent[-1]
     ws.close()
 
@@ -476,11 +488,11 @@ def test_reference_hint_opt_in_no_length_limit_and_cut_to_200(isolated_env, monk
     ws_on.translate("hub", Selection({TRANSLATED}), log=lambda *_: None, length_rule=None)
     lines = sent[-1].splitlines()
     assert lines == [
-        "# Before ID 0 (context only, do not translate): «Куда идём?»",
-        "# Reference (English, may be inaccurate) for ID 0: Straight ahead!",
-        "0\tПрямо!",
-        f"# Reference (English, may be inaccurate) for ID 1: {'R' * 200}",
-        f"1\t{long_src}",
+        f"# Before ID {i0} (context only, do not translate): «Куда идём?»",
+        f"# Reference (English, may be inaccurate) for ID {i0}: Straight ahead!",
+        f"{i0}\tПрямо!",
+        f"# Reference (English, may be inaccurate) for ID {i1}: {'R' * 200}",
+        f"{i1}\t{long_src}",
     ]
     ws_on.close()
 
@@ -597,9 +609,15 @@ def test_short_text_answered_with_its_context_is_failed(tmp_path):
     m = TranslationMemory(str(tmp_path / "m.sqlite"), "de")
     ctx = {"Никаких.": ["Фал: Поддельные ID — редкая вещь, ведь требуют меток из реестра."]}
     (b,) = make_batches(["Никаких.", "Да."], 2000, contexts=ctx)
+    i0, i1 = b.items[0][0], b.items[1][0]
     payload = b.payload()
-    assert "# Before ID 0 (context only, do not translate): «Фал:" in payload
-    ok, ref, bad = apply_response(b, "0\tGefälschte IDs sind selten, denn sie brauchen Marker aus dem Register.\n1\tJa.", m, "m")
+    assert f"# Before ID {i0} (context only, do not translate): «Фал:" in payload
+    ok, ref, bad = apply_response(
+        b,
+        f"{i0}\tGefälschte IDs sind selten, denn sie brauchen Marker aus dem Register.\n{i1}\tJa.",
+        m,
+        "m",
+    )
     assert (ok, bad) == (1, 1) and m.get("Никаких.")["status"] == FAILED
     assert "context line was translated" in m.get("Никаких.")["fail_reason"]
 

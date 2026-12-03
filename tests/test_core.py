@@ -135,7 +135,7 @@ def test_batch_size():
 def test_missing_line_and_broken_placeholder(tmp_path):
     mem = TranslationMemory(str(tmp_path / "m.json"), "de")
     b = make_batches(["Hi {0}", "Bye"], 1000)[0]
-    ok, ref, bad = apply_response(b, "0\tHallo", mem, "m")       # placeholder lost, 2nd missing
+    ok, ref, bad = apply_response(b, f"{b.items[0][0]}\tHallo", mem, "m")       # placeholder lost, 2nd missing
     assert (ok, ref, bad) == (0, 0, 2)
 
 

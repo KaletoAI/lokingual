@@ -39,10 +39,10 @@ def test_placeholder_rule_still_strict():
 def test_real_case_passes_apply_response(tmp_path):
     mem = TranslationMemory(str(tmp_path / "m.json"), "de")
     b = make_batches([SRC], 1000)[0]
-    _, _, masked, _ = b.items[0]
+    item_id, _, masked, _ = b.items[0]
     assert "[A_nameDef]" in masked
     wire = OUT.replace("RECIPIENT_", "A_")
-    assert apply_response(b, f"0\t{wire}", mem, "m", "hub") == (1, 0, 0)
+    assert apply_response(b, f"{item_id}\t{wire}", mem, "m", "hub") == (1, 0, 0)
     assert mem.translation(SRC) == OUT
 
 

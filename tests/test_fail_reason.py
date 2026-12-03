@@ -47,7 +47,7 @@ def test_apply_response_missing_placeholder_n_and_multiple_capped(tmp_path):
     # RPG Maker {n} speaker prefix dropped
     src_n = "{n}<Орест>Да…"
     b1 = _batch(src_n)
-    ok, ref, bad = apply_response(b1, "0\t<Orest>Ja…", mem, "m1")
+    ok, ref, bad = apply_response(b1, f"{b1.items[0][0]}\t<Orest>Ja…", mem, "m1")
     assert (ok, ref, bad) == (0, 0, 1)
     e1 = mem.get(src_n)
     assert e1["status"] == FAILED
@@ -56,13 +56,13 @@ def test_apply_response_missing_placeholder_n_and_multiple_capped(tmp_path):
     # Multiple missing placeholders listed in source order
     src_two = "{n}<{c[30]}Орест>Да…"
     b2 = _batch(src_two)
-    apply_response(b2, "0\tOrest: Ja…", mem, "m1")
+    apply_response(b2, f"{b2.items[0][0]}\tOrest: Ja…", mem, "m1")
     assert mem.get(src_two)["fail_reason"] == "placeholder missing: {n}, {c[30]}"
 
     # More than 5 missing placeholders capped at 5
     src_many = "{0} {1} {2} {3} {4} {5} {6}"
     b3 = _batch(src_many)
-    apply_response(b3, "0\tall gone", mem, "m1")
+    apply_response(b3, f"{b3.items[0][0]}\tall gone", mem, "m1")
     assert mem.get(src_many)["fail_reason"] == "placeholder missing: {0}, {1}, {2}, {3}, {4}"
 
 
@@ -70,7 +70,8 @@ def test_apply_response_unexpected_placeholder(tmp_path):
     mem = TranslationMemory(str(tmp_path / "m.sqlite"), "de")
     src = "Hello {0}!"
     b = _batch(src, "[RECIPIENT_nameDef] left.")
-    ok, ref, bad = apply_response(b, "0\tHallo {0} {1}!\n1\t[RECIPIENT_nameDef] ging [adj].", mem, "m1")
+    i0, i1 = b.items[0][0], b.items[1][0]
+    ok, ref, bad = apply_response(b, f"{i0}\tHallo {{0}} {{1}}!\n{i1}\t[RECIPIENT_nameDef] ging [adj].", mem, "m1")
     assert (ok, ref, bad) == (0, 0, 2)
     assert mem.get(src)["fail_reason"] == "unexpected placeholder: {1}"
     assert mem.get("[RECIPIENT_nameDef] left.")["fail_reason"] == "unexpected placeholder: [adj]"
@@ -79,7 +80,7 @@ def test_apply_response_unexpected_placeholder(tmp_path):
 def test_apply_response_no_translation_line(tmp_path):
     mem = TranslationMemory(str(tmp_path / "m.sqlite"), "de")
     b = _batch("First line", "Second line")
-    ok, ref, bad = apply_response(b, "0\tErste Zeile", mem, "m1")
+    ok, ref, bad = apply_response(b, f"{b.items[0][0]}\tErste Zeile", mem, "m1")
     assert (ok, ref, bad) == (1, 0, 1)
     assert mem.status("First line") == TRANSLATED
     assert "fail_reason" not in mem.get("First line")
@@ -92,13 +93,14 @@ def test_apply_response_refusal_wording_and_truncation(tmp_path):
     mem = TranslationMemory(str(tmp_path / "m.sqlite"), "de")
     # Include enough valid lines so batch_refused does not classify the whole batch as refused
     b = _batch("Good morning", "Good night", "Hello there", "See you", "Long refusalword")
+    ids = [i for i, *_ in b.items]
     long_word = "entschuldig" + "ung" * 15  # > 40 chars matched by \bentschuldig\w*
     answer = "\n".join([
-        "0\tGuten Morgen",
-        "1\tGute Nacht",
-        "2\tEs tut mir leid, ich kann diesen Text nicht übersetzen.",
-        "3\tTut mir leid.",
-        f"4\t{long_word}",
+        f"{ids[0]}\tGuten Morgen",
+        f"{ids[1]}\tGute Nacht",
+        f"{ids[2]}\tEs tut mir leid, ich kann diesen Text nicht übersetzen.",
+        f"{ids[3]}\tTut mir leid.",
+        f"{ids[4]}\t{long_word}",
     ])
     ok, ref, bad = apply_response(b, answer, mem, "m1")
     assert (ok, ref, bad) == (2, 3, 0)
@@ -115,7 +117,7 @@ def test_apply_response_implausible_length(tmp_path):
     mem = TranslationMemory(str(tmp_path / "m.sqlite"), "de")
     src = "A very long sentence with many words in it"
     b = _batch(src)
-    ok, ref, bad = apply_response(b, "0\tJa", mem, "m1")
+    ok, ref, bad = apply_response(b, f"{b.items[0][0]}\tJa", mem, "m1")
     assert (ok, ref, bad) == (0, 0, 1)
     e = mem.get(src)
     assert e["status"] == FAILED
@@ -168,7 +170,9 @@ def test_reason_stored_persisted_and_cleared_after_good_translation(tmp_path):
     mem = TranslationMemory(db_path, "de")
     src = "{n}<Орест>Да…"
 
-    apply_response(_batch(src), "0\t<Orest>Ja…", mem, "m1")
+    b_src = _batch(src)
+    src_id = b_src.items[0][0]
+    apply_response(b_src, f"{src_id}\t<Orest>Ja…", mem, "m1")
     mem.save()
     mem.close()
 
@@ -176,7 +180,7 @@ def test_reason_stored_persisted_and_cleared_after_good_translation(tmp_path):
     assert reopened.get(src)["fail_reason"] == "placeholder missing: {n}"
 
     # Later valid machine translation clears fail_reason
-    ok, ref, bad = apply_response(_batch(src), "0\t{n}<Orest>Ja…", reopened, "m2")
+    ok, ref, bad = apply_response(_batch(src), f"{src_id}\t{{n}}<Orest>Ja…", reopened, "m2")
     assert (ok, ref, bad) == (1, 0, 0)
     assert reopened.status(src) == TRANSLATED
     assert "fail_reason" not in reopened.get(src)
@@ -210,13 +214,14 @@ def test_good_translation_kept_on_later_failure_while_reason_is_recorded(tmp_pat
     db_path = str(tmp_path / "m.sqlite")
     mem = TranslationMemory(db_path, "de")
     src = "Hello {0}!"
+    src_id = _batch(src).items[0][0]
 
-    apply_response(_batch(src), "0\tHallo {0}!", mem, "m1", provider="p1")
+    apply_response(_batch(src), f"{src_id}\tHallo {{0}}!", mem, "m1", provider="p1")
     mem.save()
     assert mem.translation(src) == "Hallo {0}!"
 
     # Re-translation fails (dropped {0}): good translation stays, fail_reason is recorded & persisted
-    ok, ref, bad = apply_response(_batch(src), "0\tHallo!", mem, "m2", provider="p2")
+    ok, ref, bad = apply_response(_batch(src), f"{src_id}\tHallo!", mem, "m2", provider="p2")
     assert (ok, ref, bad) == (0, 0, 1)
     e = mem.get(src)
     assert e["status"] == TRANSLATED
@@ -233,7 +238,7 @@ def test_good_translation_kept_on_later_failure_while_reason_is_recorded(tmp_pat
     assert e_disk["fail_reason"] == "placeholder missing: {0}"
 
     # Subsequent successful re-translation clears fail_reason
-    apply_response(_batch(src), "0\tServus {0}!", reloaded, "m3", provider="p3")
+    apply_response(_batch(src), f"{src_id}\tServus {{0}}!", reloaded, "m3", provider="p3")
     assert reloaded.translation(src) == "Servus {0}!"
     assert "fail_reason" not in reloaded.get(src)
     reloaded.close()

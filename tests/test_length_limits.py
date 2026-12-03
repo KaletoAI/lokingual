@@ -242,7 +242,7 @@ def test_payload_format_and_batch_costs():
     assert count_batches(texts, token_budget=10) == 1
     lim_batches = make_batches(texts, token_budget=10, max_chars=lambda _s: 6)
     assert len(lim_batches) == 2
-    assert lim_batches[0].limits == {"0": 6}
+    assert lim_batches[0].limits == {lim_batches[0].items[0][0]: 6}
     assert count_batches(texts, token_budget=10, max_chars=lambda _s: 6) == 2
     assert len(plan_batches(texts, token_budget=10, max_chars=lambda _s: 6)) == 2
 
@@ -252,10 +252,11 @@ def test_prompts_echoed_max_tab_only_too_long_and_split_blocked(tmp_path):
     units = _units("Good morning", "Short", "15 shots", "Numbers 99")
 
     # Without max_chars: PROMPT used, no MAX column
+    gm_id = make_batches(["Good morning"], token_budget=2000)[0].items[0][0]
     p_no = FakeProvider(lambda u: "\n".join(f"{l.split(chr(9))[0]}\tOK {l.split(chr(9))[1]}" for l in u.splitlines()))
     translate(_units("Good morning"), mem, p_no, ["m"], language="German", log=lambda *_: None)
     assert p_no.calls[0][1] == PROMPT.format(language="German", audience="adult game", source="English")
-    assert p_no.calls[0][2] == "0\tGood morning"
+    assert p_no.calls[0][2] == f"{gm_id}\tGood morning"
     assert "max_chars" not in mem.get("Good morning")
 
     # With max_chars:
@@ -266,20 +267,22 @@ def test_prompts_echoed_max_tab_only_too_long_and_split_blocked(tmp_path):
     # - translator never writes max_chars into memory (tier rule is not stored)
     mem2 = TranslationMemory(str(tmp_path / "m2.json"), "de")
     limits = {"Good morning": 16, "Short": 5, "15 shots": 15, "Numbers 99": 14}
+    exp_batch = make_batches([u.source for u in units], token_budget=2000, max_chars=limits.get)[0]
+    ids = [i for i, *_ in exp_batch.items]
 
     def answer_with_echo(user: str) -> str:
         lines = user.splitlines()
         assert lines == [
-            "0\t16\tGood morning",
-            "1\t5\tShort",
-            "2\t15\t15 shots",
-            "3\t14\tNumbers 99",
+            f"{ids[0]}\t16\tGood morning",
+            f"{ids[1]}\t5\tShort",
+            f"{ids[2]}\t15\t15 shots",
+            f"{ids[3]}\t14\tNumbers 99",
         ]
         return (
-            "0\t16\tGuten Morgen\n"
-            "1\t5\tViel zu lang\n"
-            "2\t15 Schuss\n"
-            "3\t99 Luftballons"
+            f"{ids[0]}\t16\tGuten Morgen\n"
+            f"{ids[1]}\t5\tViel zu lang\n"
+            f"{ids[2]}\t15 Schuss\n"
+            f"{ids[3]}\t99 Luftballons"
         )
 
     logs: list[str] = []
@@ -301,7 +304,7 @@ def test_prompts_echoed_max_tab_only_too_long_and_split_blocked(tmp_path):
     # Batch with 0 too long does NOT log "too long"
     logs_fit: list[str] = []
     mem_fit = TranslationMemory(str(tmp_path / "fit.json"), "de")
-    translate(_units("Good morning"), mem_fit, FakeProvider(lambda _u: "0\tMoin"), ["m"],
+    translate(_units("Good morning"), mem_fit, FakeProvider(lambda u: f"{u.split(chr(9))[0]}\tMoin"), ["m"],
               language="German", log=logs_fit.append, max_chars=lambda _s: 20)
     assert all("too long" not in line for line in logs_fit)
 
