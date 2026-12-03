@@ -541,6 +541,7 @@ def test_workspace_cli_and_gui_migration_note_and_damaged_db(tmp_path, qtbot, mo
     monkeypatch.setattr(mw, "qsettings", lambda: QSettings(qpath, QSettings.Format.IniFormat))
 
     cfg = Config(str(tmp_path / "cfg" / "lokingual" / "config.json"))
+    cfg.game("rimworld")["added"] = True
     cfg.game("rimworld")["game_path"] = str(_make_game(tmp_path))
     cfg.game("rimworld")["config_path"] = str(tmp_path / "rwcfg")
     cfg.set_provider("hub", "http://fake.invalid/v1", "fake-model")
@@ -604,6 +605,7 @@ def test_export_json_backup_and_cli_memory_backup(tmp_path, monkeypatch, capsys)
     monkeypatch.setattr(secrets, "delete_key", lambda _p: None)
 
     cfg = Config(str(tmp_path / "cfg" / "lokingual" / "config.json"))
+    cfg.game("rimworld")["added"] = True
     cfg.game("rimworld")["game_path"] = str(_make_game(tmp_path))
     cfg.game("rimworld")["config_path"] = str(tmp_path / "rwcfg")
     cfg.save()

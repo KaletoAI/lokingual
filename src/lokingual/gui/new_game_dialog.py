@@ -1,4 +1,5 @@
-"""Dialog to add game instances of a plugin that serves several games (e.g. RPG Maker MV/MZ).
+"""Dialog to add a game (auto-detected single-instance plugins such as RimWorld, or folder-based
+multi-instance plugins such as RPG Maker MV/MZ).
 
 Works on a config dict (the real config or the settings draft); the caller saves it.
 """
@@ -10,14 +11,15 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
                                QLineEdit, QListWidget, QListWidgetItem, QPushButton, QVBoxLayout)
 
-from ..core.config import find_game_by_path, install_title, is_multi_instance, norm_path
+from ..core.config import (add_single_game, find_game_by_path, install_title, is_game_added, is_multi_instance,
+                           norm_path)
 from ..core.games import FIND_DEPTH, add_installs, find_game_installs, probe_game
 
 INSTALL_ROLE = Qt.ItemDataRole.UserRole
 
 
 class NewGameDialog(QDialog):
-    """Choose a plugin and a folder; OK adds the game in that folder or – when the folder holds
+    """Choose a plugin (and a folder when needed); OK adds the game or – when the folder holds
     several games – the checked ones of the list shown. ``added`` lists the new game ids."""
 
     def __init__(self, cfg: dict, plugins: dict, parent=None):
@@ -25,19 +27,32 @@ class NewGameDialog(QDialog):
         self.setWindowTitle("New game")
         self.resize(640, 360)
         self.cfg = cfg
-        self.plugins = {pid: p for pid, p in sorted(plugins.items(), key=lambda kv: kv[1].name)
-                        if is_multi_instance(p)}
+        self.plugins = dict(sorted(plugins.items(), key=lambda kv: (kv[1].name or kv[0]).casefold()))
         self.added: list[str] = []
+        self._auto_install = None
         self._found_for: tuple[str, str] | None = None      # (plugin id, normalised folder) of the list
         lay = QVBoxLayout(self)
-        intro = QLabel("Add a game folder. If the folder holds several games, you can pick which ones to add.")
+        intro = QLabel("Choose a game plugin. Auto-detected games can be added right away; "
+                       "if a folder holds several games, you can pick which ones to add.")
         intro.setWordWrap(True)
         lay.addWidget(intro)
         form = QFormLayout()
+        self._form = form
         self.plugin_combo = QComboBox()
         for pid, p in self.plugins.items():
             self.plugin_combo.addItem(p.name or pid, pid)
+        first_open = next((pid for pid, p in self.plugins.items()
+                           if is_multi_instance(p) or not is_game_added(cfg, pid)), None)
+        if first_open is not None:
+            idx = self.plugin_combo.findData(first_open)
+            if idx >= 0:
+                self.plugin_combo.setCurrentIndex(idx)
         form.addRow("Plugin:", self.plugin_combo)
+        self.detected_label = QLabel()
+        self.detected_label.setWordWrap(True)
+        self.detected_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.detected_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        form.addRow("", self.detected_label)
         self.folder_edit = QLineEdit()
         self.folder_edit.setPlaceholderText("Folder of the game (or a folder with several games)")
         self.browse_button = QPushButton("Browse…")
@@ -63,14 +78,8 @@ class NewGameDialog(QDialog):
         self.buttons.rejected.connect(self.reject)
         lay.addWidget(self.buttons)
         self.folder_edit.textChanged.connect(self._input_changed)
-        self.plugin_combo.currentIndexChanged.connect(self._input_changed)
-        if not self.plugins:
-            for w in (self.plugin_combo, self.folder_edit, self.browse_button, self.ok_button):
-                w.setEnabled(False)
-            self.show_message("No installed plugin handles several games, so there is nothing to add here. "
-                              "Games such as RimWorld are always listed; set their folder in Settings → Games.")
-        else:
-            self.show_message("")
+        self.plugin_combo.currentIndexChanged.connect(self._on_plugin_changed)
+        self._on_plugin_changed()
 
     # ------------------------------------------------------------------ helpers
     def plugin(self):
@@ -80,15 +89,71 @@ class NewGameDialog(QDialog):
         self.message_label.setText(text)
         self.message_label.setVisible(bool(text))
 
-    def _input_changed(self, *_args) -> None:
+    def _clear_found(self) -> None:
         if self._found_for is not None:
             self._found_for = None
             self.found_list.clear()
             self.found_list.hide()
+
+    def _input_changed(self, *_args) -> None:
+        self._clear_found()
+        plugin = self.plugin()
+        if plugin is not None and not is_multi_instance(plugin) and is_game_added(self.cfg, plugin.id):
+            return
         self.show_message("")
 
+    def _on_plugin_changed(self, *_args) -> None:
+        self._clear_found()
+        self._auto_install = None
+        plugin = self.plugin()
+        if plugin is None:
+            for w in (self.plugin_combo, self.folder_edit, self.browse_button, self.ok_button):
+                w.setEnabled(False)
+            self._form.setRowVisible(self.detected_label, False)
+            self.show_message("No game plugins are installed.")
+            return
+        if is_multi_instance(plugin):
+            self._form.setRowVisible(self.detected_label, False)
+            self.folder_edit.setEnabled(True)
+            self.browse_button.setEnabled(True)
+            self.folder_edit.setPlaceholderText("Folder of the game (or a folder with several games)")
+            self.ok_button.setEnabled(True)
+            self.show_message("")
+            return
+        already = is_game_added(self.cfg, plugin.id)
+        try:
+            installs = plugin.detect({})
+        except Exception as e:
+            installs = []
+            det_err = str(e)
+        else:
+            det_err = ""
+        self._auto_install = installs[0] if installs else None
+        if self._auto_install is not None:
+            ver = f" ({self._auto_install.version})" if self._auto_install.version else ""
+            self.detected_label.setText(f"Found: {self._auto_install.path}{ver}")
+            self.folder_edit.setPlaceholderText("Leave empty to use the detected folder, or choose another folder")
+        elif det_err:
+            self.detected_label.setText(f"Automatic detection failed: {det_err}")
+            self.folder_edit.setPlaceholderText("Folder of the game")
+        else:
+            self.detected_label.setText("Not found automatically – choose the game folder below.")
+            self.folder_edit.setPlaceholderText("Folder of the game")
+        self._form.setRowVisible(self.detected_label, True)
+        self.folder_edit.blockSignals(True)
+        self.folder_edit.clear()
+        self.folder_edit.blockSignals(False)
+        self.folder_edit.setEnabled(not already)
+        self.browse_button.setEnabled(not already)
+        self.ok_button.setEnabled(not already)
+        if already:
+            self.show_message(f"{plugin.name} is already added. You can change its folder in Settings → Games.")
+        else:
+            self.show_message("")
+
     def browse(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "Select game folder", self.folder_edit.text())
+        start = self.folder_edit.text() or (self._auto_install.path if self._auto_install is not None else "")
+        folder = QFileDialog.getExistingDirectory(self, "Select game folder", start)
         if folder:
             self.folder_edit.setText(folder)
 
@@ -129,6 +194,8 @@ class NewGameDialog(QDialog):
         plugin = self.plugin()
         if plugin is None:
             return False
+        if not is_multi_instance(plugin):
+            return self._add_single(plugin)
         raw = self.folder_edit.text().strip()
         if not raw:
             self.show_message("Choose a folder first.")
@@ -161,6 +228,34 @@ class NewGameDialog(QDialog):
             self.show_message(f"{installs[0].path} is already added as '{known}'. Choose another folder.")
             return False
         return self._add(plugin, installs)
+
+    def _add_single(self, plugin) -> bool:
+        if is_game_added(self.cfg, plugin.id):
+            self.show_message(f"{plugin.name} is already added. You can change its folder in Settings → Games.")
+            return False
+        raw = self.folder_edit.text().strip()
+        if raw:
+            folder = os.path.abspath(os.path.expanduser(raw))
+            if not os.path.isdir(folder):
+                self.show_message(f"{folder} is not a folder.")
+                return False
+            try:
+                inst = probe_game(plugin, folder)
+            except Exception as e:
+                self.show_message(f"Could not read {folder}: {e}")
+                return False
+            if inst is None:
+                self.show_message(f"No {plugin.name} game found in {folder}. Choose another folder.")
+                return False
+            add_single_game(self.cfg, plugin.id, inst.path)
+        else:
+            if self._auto_install is None:
+                self.show_message(f"{plugin.name} was not found automatically. Choose the game folder.")
+                return False
+            add_single_game(self.cfg, plugin.id)
+        self.added = [plugin.id]
+        self.accept()
+        return True
 
     def _add(self, plugin, installs) -> bool:
         added, notes = add_installs(self.cfg, plugin, installs)

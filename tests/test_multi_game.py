@@ -127,7 +127,8 @@ def test_config_shape_ids_and_display_names(env, tmp_path):
     plugins = fake_plugins()
     assert game_display_name(cfg, plugins, gid) == "Fake Multi – Zeta Quest"
     assert game_display_name(cfg, plugins, "rimworld") == "RimWorld"
-    # single-instance plugins + instances, sorted by display name; the multi plugin itself is no game
+    cfg.game("rimworld")["added"] = True
+    # added single-instance plugins + instances, sorted by display name; the multi plugin itself is no game
     assert cfg.game_ids(plugins) == ["fakemulti:alpha-saga", "fakemulti:zeta-quest", "rimworld"]
     # instances of plugins that are not loaded are not offered
     assert game_ids(cfg, {"rimworld": RimWorldPlugin()}) == ["rimworld"]
@@ -144,7 +145,7 @@ def test_remove_keeps_data(env, tmp_path):
     assert os.path.isfile(os.path.join(folder, "scan.json"))
     with pytest.raises(KeyError):
         cfg.remove_game(gid)
-    with pytest.raises(ValueError):
+    with pytest.raises(KeyError):
         cfg.remove_game("rimworld")
 
 
@@ -201,6 +202,7 @@ def test_instances_never_share_a_memory(env, tmp_path):
 
 def test_unknown_game_lists_ids(env, tmp_path):
     cfg = Config()
+    cfg.game("rimworld")["added"] = True
     gid = add(cfg, make_game(tmp_path / "g", "Dilmur"))
     with pytest.raises(WorkspaceError) as e:
         Workspace(cfg, "nope")
@@ -414,6 +416,7 @@ def test_real_rpgmaker_instances(tmp_path, monkeypatch):
     assert added == ["rpgmaker:crystal-vale", "rpgmaker:dilmur"] and notes == []
     assert cfg["games"]["rpgmaker:dilmur"]["game_path"] == os.path.realpath(str(mz))
     plugins = load_plugins()
+    cfg.game("rimworld")["added"] = True
     assert "rpgmaker" not in cfg.game_ids(plugins)
     assert {"rpgmaker:crystal-vale", "rpgmaker:dilmur", "rimworld"} <= set(cfg.game_ids(plugins))
     assert game_display_name(cfg, plugins, "rpgmaker:dilmur") == "RPG Maker MV/MZ – Dilmur"

@@ -158,6 +158,7 @@ def test_make_client_used_by_workspace_and_reasoning_probe(tmp_path, monkeypatch
     monkeypatch.setattr(secrets, "_keyring_key", lambda p: keys.get(p, ""))
 
     cfg = Config(str(tmp_path / "config" / "lokingual" / "config.json"))
+    cfg.game("rimworld")["added"] = True
     cfg.game("rimworld")["game_path"] = str(_make_game(tmp_path))
     cfg.game("rimworld")["config_path"] = str(tmp_path / "rwconfig")
     cfg.set_provider("claude", "https://api.anthropic.com/v1", "claude-sonnet-4-7")

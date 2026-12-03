@@ -349,6 +349,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(sec, "delete_key", lambda p: store.pop(p, None))
     from lokingual.core.config import Config
     c = Config(str(tmp_path / "config" / "lokingual" / "config.json"))
+    c.game("rimworld")["added"] = True
     c.game("rimworld")["game_path"] = str(_make_game(tmp_path))
     c.game("rimworld")["config_path"] = str(tmp_path / "rwconfig")
     c.set_provider("hub", "http://fake.invalid/v1", "fake-model", {"in": 1, "out": 2})

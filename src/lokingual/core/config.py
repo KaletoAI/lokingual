@@ -60,8 +60,8 @@ DEFAULTS = {
     #          under the provider name.
     "providers": {},
     "default_provider": "",
-    # game id -> settings. Single-instance plugins: game id = plugin id. Game instances of a
-    # multi-instance plugin: "<plugin id>:<slug>" -> {"plugin", "title", "game_path", ...}
+    # game id -> settings. Single-instance plugins: game id = plugin id ({"added": True, ...}).
+    # Game instances of a multi-instance plugin: "<plugin id>:<slug>" -> {"plugin", "title", "game_path", ...}
     "games": {},
 }
 
@@ -137,10 +137,18 @@ def game_display_name(cfg: dict, plugins: dict, game_id: str) -> str:
     return f"{pname} – {title.strip()}"
 
 
+def is_game_added(cfg: dict, plugin_id: str) -> bool:
+    """True when the single-instance plugin ``plugin_id`` was added (``games[pid]["added"] is True``)."""
+    games = cfg.get("games") if isinstance(cfg.get("games"), dict) else {}
+    entry = games.get(plugin_id)
+    return isinstance(entry, dict) and entry.get("added") is True
+
+
 def game_ids(cfg: dict, plugins: dict) -> list[str]:
-    """Selectable games: the ids of the single-instance plugins and of the game instances whose
-    plugin is loaded, sorted by display name."""
-    ids = [pid for pid, p in plugins.items() if not is_multi_instance(p)] + instance_ids(cfg, plugins)
+    """Selectable games: the ids of the added single-instance plugins and of the game instances
+    whose plugin is loaded, sorted by display name."""
+    single = [pid for pid, p in plugins.items() if not is_multi_instance(p) and is_game_added(cfg, pid)]
+    ids = single + instance_ids(cfg, plugins)
     return sorted(ids, key=lambda g: (game_display_name(cfg, plugins, g).casefold(), g))
 
 
@@ -188,15 +196,35 @@ def add_game_instance(cfg: dict, plugin, install, settings: dict | None = None) 
     return gid
 
 
-def remove_game(cfg: dict, game_id: str) -> dict:
-    """Remove the config entry of a game instance (its data folder is not touched). Returns the
-    removed entry. KeyError if there is no such instance, ValueError for a plugin id."""
-    if not is_instance_id(game_id):
-        raise ValueError(f"'{game_id}' is not a game instance; only added games can be removed")
+def add_single_game(cfg: dict, plugin_id: str, game_path: str | None = None) -> str:
+    """Mark the single-instance plugin ``plugin_id`` as added (keeps its other settings).
+    Stores ``game_path`` only when given (otherwise clears any manual ``game_path``)."""
     games = _games_of(cfg)
-    if game_id not in games:
+    old = games.get(plugin_id)
+    entry = dict(old) if isinstance(old, dict) else {}
+    entry["added"] = True
+    if game_path:
+        entry["game_path"] = game_path
+    else:
+        entry.pop("game_path", None)
+    games[plugin_id] = entry
+    return plugin_id
+
+
+def remove_game(cfg: dict, game_id: str) -> dict:
+    """Remove an added game (its data folder is not touched). Game instances are dropped from
+    ``games``; single-instance games get ``added: False`` (their other settings stay).
+    Raises KeyError if the game is not added."""
+    games = _games_of(cfg)
+    if is_instance_id(game_id):
+        if game_id not in games:
+            raise KeyError(game_id)
+        return games.pop(game_id)
+    entry = games.get(game_id)
+    if not isinstance(entry, dict) or entry.get("added") is not True:
         raise KeyError(game_id)
-    return games.pop(game_id)
+    entry["added"] = False
+    return entry
 
 
 _UNSET = object()

@@ -12,7 +12,7 @@ import shutil
 import sqlite3
 
 from .config import (add_game_instance, data_dir, find_game_by_path, game_data_dir, game_display_name,
-                     install_title, is_multi_instance, new_instance_id)
+                     install_title, is_multi_instance, new_instance_id, norm_path)
 from .memory import TranslationMemory
 
 FIND_DEPTH = 3
@@ -26,7 +26,8 @@ def probe_game(plugin, path: str):
     if callable(probe):
         return probe(path)
     installs = plugin.detect({"game_path": path})
-    return installs[0] if installs else None
+    want = norm_path(path)
+    return next((inst for inst in installs if norm_path(inst.path) == want), None)
 
 
 def find_game_installs(plugin, folder: str, max_depth: int = FIND_DEPTH) -> list:
@@ -100,16 +101,26 @@ def rename_memory_games(folder: str, names, old: str, new: str) -> list[str]:
     return notes
 
 
+def _has_data_files(folder: str) -> bool:
+    if not os.path.isdir(folder):
+        return False
+    for _root, _dirs, files in os.walk(folder):
+        if files:
+            return True
+    return False
+
+
 def migrate_single_instance_games(cfg, plugins: dict) -> list[str]:
-    """One-time move of the old single game of every multi-instance plugin (``games[<plugin id>]``
-    with a ``game_path``) to a game instance: config entry, files in ``data_dir()/<plugin id>/``
-    (memories, scan, backups) moved to the instance folder, units key renamed. Idempotent; never
-    overwrites an existing file (then nothing is moved and a note says why). Saves the config
-    when it changed. Returns notes for the user."""
+    """One-time game migrations on startup (idempotent; saves the config when it changed):
+    1) Old single game of a multi-instance plugin (``games[<plugin id>]`` with ``game_path``) ->
+       game instance (files in ``data_dir()/<plugin id>/`` moved to the instance folder, units
+       key renamed; never overwrites existing files).
+    2) Existing single-instance game (settings in ``games[<plugin id>]`` besides ``added``, or
+       files in ``game_data_dir(<plugin id>)``) without an explicit ``added`` flag -> ``added: True``.
+    Returns notes for the user."""
     notes: list[str] = []
-    games = cfg.get("games")
-    if not isinstance(games, dict):
-        return notes
+    raw_games = cfg.get("games")
+    games = raw_games if isinstance(raw_games, dict) else {}
     changed = False
     for pid, plugin in plugins.items():
         if not is_multi_instance(plugin):
@@ -165,6 +176,25 @@ def migrate_single_instance_games(cfg, plugins: dict) -> list[str]:
         notes.append(f"{plugin.name}: your game {root}{found} is now the game "
                      f"'{game_display_name(cfg, plugins, gid)}' (id {gid}). "
                      + (f"Moved to {target}: {', '.join(moved)}." if moved else f"Its data folder: {target}."))
+    for pid, plugin in plugins.items():
+        if is_multi_instance(plugin):
+            continue
+        entry = games.get(pid)
+        if isinstance(entry, dict) and isinstance(entry.get("added"), bool):
+            continue
+        has_settings = isinstance(entry, dict) and any(k != "added" for k in entry)
+        folder = game_data_dir(pid)
+        has_files = _has_data_files(folder)
+        if not (has_settings or has_files):
+            continue
+        if not isinstance(cfg.get("games"), dict):
+            cfg["games"] = games
+        if not isinstance(entry, dict):
+            entry = games[pid] = {}
+        entry["added"] = True
+        changed = True
+        why = "existing settings" if has_settings else f"existing data in {folder}"
+        notes.append(f"{plugin.name or pid}: marked as added ({why}).")
     if changed:
         save = getattr(cfg, "save", None)
         if callable(save):

@@ -225,7 +225,7 @@ def test_dialog_without_multi_plugins_explains(qtbot, cfg):
     dlg = ngd.NewGameDialog(cfg, {"rimworld": RimWorldPlugin()})
     qtbot.addWidget(dlg)
     assert not dlg.ok_button.isEnabled()
-    assert "No installed plugin handles several games" in dlg.message_label.text()
+    assert "already added" in dlg.message_label.text()
 
 
 def test_startup_notes_from_migration_are_logged(qtbot, multi):
@@ -245,7 +245,7 @@ def test_settings_games_tab_scrolls_with_many_games(qtbot, multi, tmp_path, warn
     dlg.show()
     qtbot.waitExposed(dlg)
     tab = dlg.games_tab
-    assert len(tab.boxes) == 26 and len(tab.remove_buttons) == 25 and "rimworld" not in tab.remove_buttons
+    assert len(tab.boxes) == 26 and len(tab.remove_buttons) == 26 and "rimworld" in tab.remove_buttons
     assert tab.boxes["fakemulti:game-07"].title() == "Fake Multi – Game 07"
     bar = tab.scroll.verticalScrollBar()
     assert bar.maximum() > 0

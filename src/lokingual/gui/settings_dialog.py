@@ -77,6 +77,11 @@ REFERENCE_TOOLTIP = ("The model gets the existing translation (e.g. English) of 
                      "It can help with ambiguous texts, but such translations are sometimes poor – "
                      "the model is told to translate from the original.")
 OBSOLETE_KEYS = ("models", "prices", "price_per_1k")      # old multi-model settings, dropped when saved
+NO_PROVIDERS_HINT = (
+    "No provider yet. Press New to add one – for example Claude (https://api.anthropic.com), "
+    "OpenAI, OpenRouter or a local server such as Ollama or LM Studio."
+)
+NO_GAMES_HINT = "No game added yet."
 
 
 class ProviderError(ValueError):
@@ -328,8 +333,16 @@ class ProvidersTab(QWidget):
         self.new_btn.clicked.connect(self.on_new)
         self.duplicate_btn.clicked.connect(self.duplicate_provider)
         self.remove_btn.clicked.connect(self.remove_provider)
+        self.empty_hint = QLabel(NO_PROVIDERS_HINT)
+        self.empty_hint.setWordWrap(True)
+        self.empty_hint.setTextFormat(Qt.TextFormat.PlainText)
+        self.empty_hint.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        set_role(self.empty_hint, "muted")
+        self.empty_hint.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.empty_hint.hide()
         left = QVBoxLayout()
-        left.addWidget(self.list)
+        left.addWidget(self.list, 1)
+        left.addWidget(self.empty_hint, 1)
         row = QHBoxLayout()
         for b in (self.new_btn, self.duplicate_btn, self.remove_btn):
             row.addWidget(b)
@@ -760,7 +773,7 @@ class ProvidersTab(QWidget):
             self._set_list_row(target)
             self._load(target)
         else:
-            self.new_provider()
+            self._show_empty()
 
     def _reload_default(self) -> None:
         self.default_combo.blockSignals(True)
@@ -794,6 +807,9 @@ class ProvidersTab(QWidget):
         self._load(name)
 
     def _load(self, name: str) -> None:
+        self.empty_hint.hide()
+        self.list.show()
+        self.form_scroll.show()
         self.current = name
         self._duplicate_of, self._auto_name = None, ""
         data = form_part(self.providers[name])
@@ -1308,7 +1324,27 @@ class ProvidersTab(QWidget):
         if self._resolve_unsaved():
             self.new_provider()
 
+    def _show_empty(self) -> None:
+        self.current = None
+        self._duplicate_of, self._auto_name = None, ""
+        self._set_list_row(None)
+        self._load_api({"url": ""})
+        for f in (self.name_edit, self.url_edit):
+            f.clear()
+        self._update_url_warning()
+        self._set_form("", None, None)
+        self._load_temperature({"url": ""})
+        self.set_batch(None)
+        self._update_key_state()
+        self._sync_api_state()
+        self.list.hide()
+        self.form_scroll.hide()
+        self.empty_hint.show()
+
     def new_provider(self) -> None:
+        self.empty_hint.hide()
+        self.list.show()
+        self.form_scroll.show()
         self.current = None
         self._duplicate_of, self._auto_name = None, ""
         self._set_list_row(None)
@@ -1600,24 +1636,30 @@ class GamesTab(QWidget):
         self.boxes: dict[str, QGroupBox] = {}
         self.removed: list[str] = []
         top = QHBoxLayout()
-        multi = [p for p in plugins.values() if is_multi_instance(p)]
-        hint = QLabel("Games of " + ", ".join(p.name for p in multi) + " are added one folder at a time."
-                      if multi else "")
-        hint.setWordWrap(True)
-        top.addWidget(hint, 1)
+        self.empty_hint = QLabel(NO_GAMES_HINT)
+        self.empty_hint.setWordWrap(True)
+        self.empty_hint.setTextFormat(Qt.TextFormat.PlainText)
+        set_role(self.empty_hint, "muted")
+        top.addWidget(self.empty_hint, 1)
+        self._top_spacer = QWidget()
+        self._top_spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        top.addWidget(self._top_spacer, 1)
         self.add_button = QPushButton("Add game…")
-        self.add_button.setToolTip("Add a game folder (for plugins that handle several games)")
+        self.add_button.setToolTip("Add a game")
         self.add_button.clicked.connect(self.add_game)
-        self.add_button.setEnabled(bool(multi))
+        self.add_button.setEnabled(bool(plugins))
         top.addWidget(self.add_button)
         self.inner = QWidget()
         self._boxes_layout = QVBoxLayout(self.inner)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setWidget(self.inner)
+        self._empty_spacer = QWidget()
+        self._empty_spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         outer = QVBoxLayout(self)
         outer.addLayout(top)
         outer.addWidget(self.scroll, 1)
+        outer.addWidget(self._empty_spacer, 1)
         self._build_boxes()
 
     # ------------------------------------------------------------------ boxes
@@ -1634,7 +1676,13 @@ class GamesTab(QWidget):
         self.reference_checks.clear()
         self.remove_buttons.clear()
         self.boxes.clear()
-        for gid in game_ids(self.draft, self.plugins):
+        ids = game_ids(self.draft, self.plugins)
+        has_games = bool(ids)
+        self.empty_hint.setVisible(not has_games)
+        self._top_spacer.setVisible(has_games)
+        self.scroll.setVisible(has_games)
+        self._empty_spacer.setVisible(not has_games)
+        for gid in ids:
             box = self._game_box(gid, self.plugins[game_plugin_id(gid)])
             self.boxes[gid] = box
             lay.addWidget(box)
@@ -1676,12 +1724,11 @@ class GamesTab(QWidget):
             ref_check.setToolTip(REFERENCE_TOOLTIP)
             form.addRow("", ref_check)
             self.reference_checks[gid] = ref_check
-        if instance:
-            remove = QPushButton("Remove")
-            remove.setToolTip("Remove this game from Lokingual (its translation memory and scan stay on disk)")
-            remove.clicked.connect(lambda _=False, p=gid: self.remove_game(p))
-            form.addRow("", remove)
-            self.remove_buttons[gid] = remove
+        remove = QPushButton("Remove")
+        remove.setToolTip("Remove this game from Lokingual (its translation memory and scan stay on disk)")
+        remove.clicked.connect(lambda _=False, p=gid: self.remove_game(p))
+        form.addRow("", remove)
+        self.remove_buttons[gid] = remove
         return box
 
     def _entry(self, gid: str) -> dict:

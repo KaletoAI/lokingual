@@ -364,6 +364,7 @@ def test_workspace_translation_sends_effort_and_cached_system(tmp_path, monkeypa
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     monkeypatch.setattr(secrets, "get_key", lambda p: KEY if p == "claude" else "")
     cfg = Config(str(tmp_path / "config" / "lokingual" / "config.json"))
+    cfg.game("rimworld")["added"] = True
     cfg.game("rimworld")["game_path"] = str(_make_game(tmp_path))
     cfg.game("rimworld")["config_path"] = str(tmp_path / "rwconfig")
     cfg.set_provider("claude", "https://api.anthropic.com/v1", "claude-sonnet-5", {"in": 3, "out": 15},

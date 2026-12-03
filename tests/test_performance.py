@@ -160,6 +160,7 @@ def big(tmp_path_factory):
         from lokingual.core.config import Config
         from lokingual.core.workspace import Workspace
         cfg = Config(str(root / "config" / "lokingual" / "config.json"))
+        cfg.game("rimworld")["added"] = True
         cfg.game("rimworld")["game_path"] = str(game)
         cfg.game("rimworld")["config_path"] = str(root / "rwconfig")
         cfg["providers"]["fake"] = {"url": "http://fake.invalid/v1", "model": "fake-model"}

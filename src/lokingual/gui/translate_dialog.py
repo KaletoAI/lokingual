@@ -26,7 +26,7 @@ from .util import NO_MODEL, OUTPUT_FACTOR, ElidedCombo, FitScrollBody, approx_co
 from .widgets import BannerLabel
 from .workers import Job
 
-NO_PROVIDER_TEXT = "No LLM provider configured – open Settings to add one."
+NO_PROVIDER_TEXT = "No LLM provider configured – open Settings → Providers to add one."
 STATUS_CHOICES = ((OPEN, "Open"), (FAILED, "Failed"), (STALE, "Stale"), (REFUSED, "Refused"),
                   (TRANSLATED, "Translated"), (REVIEWED, "Reviewed"))
 MODEL_ROLE = Qt.ItemDataRole.UserRole + 2

@@ -198,6 +198,7 @@ def test_workspace_source_language_default_hook_unknown_and_value_error(isolated
     monkeypatch.setattr(ws_mod, "load_plugins", lambda: plugins)
 
     cfg = Config()
+    cfg.game("nohook")["added"] = True
     cfg.game("nohook")["game_path"] = str(g_nohook)
     gid_ru = cfg.add_game_instance(plugins["hookmulti"], plugins["hookmulti"].probe(str(g_ru)))
     gid_unk = cfg.add_game_instance(plugins["hookmulti"], plugins["hookmulti"].probe(str(g_unk)))
@@ -525,6 +526,7 @@ def test_settings_dialog_use_reference_checkbox_visibility_and_round_trip(qtbot,
     monkeypatch.setattr(sd, "load_plugins", lambda: plugins)
 
     cfg = Config()
+    cfg.game("nohook")["added"] = True
     cfg.game("nohook")["game_path"] = str(g_nohook)
     gid_unscanned = cfg.add_game_instance(plugins["hookmulti"], plugins["hookmulti"].probe(str(g_unscanned)))
     gid_with_ref = cfg.add_game_instance(plugins["hookmulti"], plugins["hookmulti"].probe(str(g_with_ref)))

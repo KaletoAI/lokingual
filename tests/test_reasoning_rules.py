@@ -213,6 +213,7 @@ def env(tmp_path, monkeypatch):
     game = _make_game(tmp_path)
     (game / "Mods" / "alpha" / "Defs" / "r.xml").write_text(RULES)
     c = Config(str(tmp_path / "config" / "lokingual" / "config.json"))
+    c.game("rimworld")["added"] = True
     c.game("rimworld")["game_path"] = str(game)
     c.game("rimworld")["config_path"] = str(tmp_path / "rwconfig")
     c.set_provider("hub", "http://fake.invalid/v1", "think-model", {"in": 1, "out": 2})

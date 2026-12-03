@@ -202,6 +202,7 @@ def test_workspace_ignores_non_translatable(tmp_path, monkeypatch):
     (m / "About" / "About.xml").write_text(ABOUT)
     (m / "Defs" / "d.xml").write_text(DEFS)
     c = Config(str(tmp_path / "config" / "lokingual" / "config.json"))
+    c.game("rimworld")["added"] = True
     c.game("rimworld")["game_path"] = str(g)
     c.game("rimworld")["config_path"] = str(tmp_path / "rwconfig")
     ws = Workspace(c, "rimworld")
@@ -599,6 +600,7 @@ def test_workspace_scan_keeps_cache_and_has_scan_loads_once(tmp_path, monkeypatc
     (empty_mod / "About" / "About.xml").write_text('<ModMetaData><name>Empty</name><packageId>e.m</packageId></ModMetaData>')
 
     c = Config(str(tmp_path / "config" / "lokingual" / "config.json"))
+    c.game("rimworld")["added"] = True
     c.game("rimworld")["game_path"] = str(g)
     c.game("rimworld")["config_path"] = str(tmp_path / "rwconfig")
     ws = Workspace(c, "rimworld")

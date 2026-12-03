@@ -21,7 +21,7 @@ from ..core.workspace import LANG_NAMES, PackageStatus, Workspace, WorkspaceErro
 from ..plugins import load_plugins
 from . import model_picker
 from .icons import icon
-from .theme import SPACE_SM, SPACE_XS
+from .theme import SPACE_LG, SPACE_SM, SPACE_XS, set_role
 from .util import (
     OUTPUT_FACTOR,
     ElidedCombo,
@@ -39,6 +39,13 @@ SETTINGS_APP = "Lokingual"
 SORT_ROLE = Qt.ItemDataRole.UserRole
 LOAD_GRACE_MS = 250          # wait this long for a background load before showing the "Loading" page
 NEW_GAME = "\x00new-game"    # data of the "New …" entry of the game combo (never a game id)
+WELCOME_TITLE = "Welcome to Lokingual"
+WELCOME_STEPS = (
+    "1. Add a game: Game → New … (RimWorld is found automatically; for RPG Maker choose the game folder).\n\n"
+    "2. Add an LLM provider: Settings → Providers → New – e.g. Claude, OpenAI, OpenRouter "
+    "or a local server (Ollama, LM Studio) – and enter its API key.\n\n"
+    "3. Scan the game, then Translate, Review and Deploy."
+)
 
 # Errors that reading the workspace files can raise besides WorkspaceError (UnicodeDecodeError is a ValueError,
 # json errors too); shown in the error state instead of crashing.
@@ -220,13 +227,14 @@ class MainWindow(QMainWindow):
     def _build_ui(self) -> None:
         self._build_toolbar()
         self.stack = QStackedWidget()
+        self.welcome_page = self._build_welcome_page()
         self.error_page = EmptyState("error", button_text="Open Settings…", on_click=self.open_settings)
         self.error_label = self.error_page.headline_label
         self.empty_page = EmptyState("empty", button_text="Scan now", on_click=self.start_scan)
         self.empty_label = self.empty_page.headline_label
         self.table_page = self._build_table_page()
         self.loading_page = EmptyState("scan", headline="Reading the scan…")
-        for page in (self.error_page, self.empty_page, self.table_page, self.loading_page):
+        for page in (self.welcome_page, self.error_page, self.empty_page, self.table_page, self.loading_page):
             self.stack.addWidget(page)
         self.review_page = QWidget()
         self._review_page_layout = QVBoxLayout(self.review_page)
@@ -482,6 +490,53 @@ class MainWindow(QMainWindow):
         bar.addAction(action)
         return action
 
+    def _build_welcome_page(self) -> QWidget:
+        page = QWidget(self)
+        card = QWidget(page)
+        card.setMaximumWidth(560)
+        card_lay = QVBoxLayout(card)
+        card_lay.setContentsMargins(SPACE_LG, SPACE_LG, SPACE_LG, SPACE_LG)
+        card_lay.setSpacing(SPACE_SM)
+        self.welcome_title = QLabel(WELCOME_TITLE, card)
+        self.welcome_title.setTextFormat(Qt.TextFormat.PlainText)
+        self.welcome_title.setWordWrap(True)
+        self.welcome_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        font = self.welcome_title.font()
+        font.setBold(True)
+        font.setPointSize(max(font.pointSize() + 2, 12))
+        self.welcome_title.setFont(font)
+        card_lay.addWidget(self.welcome_title)
+        self.welcome_label = QLabel(WELCOME_STEPS, card)
+        self.welcome_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.welcome_label.setWordWrap(True)
+        card_lay.addWidget(self.welcome_label)
+        self.welcome_add_game_btn = QPushButton("Add game…", card)
+        set_role(self.welcome_add_game_btn, "primary")
+        self.welcome_add_game_btn.setMinimumHeight(32)
+        self.welcome_add_game_btn.clicked.connect(lambda _checked=False: self.new_game())
+        self.welcome_settings_btn = QPushButton("Open Settings…", card)
+        self.welcome_settings_btn.setMinimumHeight(32)
+        self.welcome_settings_btn.clicked.connect(lambda _checked=False: self.open_settings())
+        btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, SPACE_XS, 0, 0)
+        btn_row.setSpacing(SPACE_SM)
+        btn_row.addStretch(1)
+        btn_row.addWidget(self.welcome_add_game_btn)
+        btn_row.addWidget(self.welcome_settings_btn)
+        btn_row.addStretch(1)
+        card_lay.addLayout(btn_row)
+        h_row = QHBoxLayout()
+        h_row.setContentsMargins(0, 0, 0, 0)
+        h_row.addStretch(1)
+        h_row.addWidget(card, 1)
+        h_row.addStretch(1)
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(SPACE_LG, SPACE_LG, SPACE_LG, SPACE_LG)
+        outer.addStretch(1)
+        outer.addLayout(h_row)
+        outer.addStretch(2)
+        return page
+
     def _build_table_page(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
@@ -553,17 +608,21 @@ class MainWindow(QMainWindow):
             current = getattr(self, "_workspace_game", None)
         self.game_combo.blockSignals(True)
         self.game_combo.clear()
-        for gid in game_ids(self.cfg, self.plugins):
+        ids = game_ids(self.cfg, self.plugins)
+        self.game_combo.setPlaceholderText("New …" if not ids else "")
+        for gid in ids:
             self.game_combo.addItem(f"{game_display_name(self.cfg, self.plugins, gid)} "
                                     f"({self._detected_version(gid)})", gid)
         self.game_combo.addItem("New …", NEW_GAME)
         self.game_combo.setItemData(self.game_combo.count() - 1,
-                                    "Add a game folder (for plugins that handle several games, such as RPG Maker)",
+                                    "Add a game (RimWorld, RPG Maker, …)",
                                     Qt.ItemDataRole.ToolTipRole)
-        if current is not None:
+        if not ids:
+            self.game_combo.setCurrentIndex(-1)
+        elif current is not None:
             self._select_game(current)
         self.game_combo.blockSignals(False)
-        self.game_combo.setToolTip(self.game_combo.currentText())
+        self.game_combo.setToolTip(self.game_combo.currentText() or "Add a game (Game → New …)")
         if hasattr(self, "toolbar"):
             self._fit_game_combo()
 
@@ -598,11 +657,13 @@ class MainWindow(QMainWindow):
             self._select_game(old)
         elif self.game_combo.count() > 1:
             self.game_combo.setCurrentIndex(0)
+        else:
+            self.game_combo.setCurrentIndex(-1)
         self.game_combo.blockSignals(False)
-        self.game_combo.setToolTip(self.game_combo.currentText())
+        self.game_combo.setToolTip(self.game_combo.currentText() or "Add a game (Game → New …)")
 
     def new_game(self) -> list[str]:
-        """"New …": add game instances (NewGameDialog). The new games are saved and the first one is
+        """"New …": add a game (NewGameDialog). The new games are saved and the first one is
         opened; on cancel the previous game stays selected. Returns the new ids."""
         self._restore_game_selection()
         from .new_game_dialog import NewGameDialog
@@ -623,10 +684,22 @@ class MainWindow(QMainWindow):
                                f"The new game could not be saved: {e}")
             return []
         for gid in added:
-            self.log_view.appendPlainText(f"Game added: {game_display_name(self.cfg, self.plugins, gid)} "
-                                          f"({self.cfg.game(gid).get('game_path', '')})")
+            path = self.cfg.game(gid).get("game_path", "")
+            if not path and gid in self.plugins:
+                try:
+                    found = self.plugins[gid].detect(dict(self.cfg.game(gid)))
+                except Exception:
+                    found = []
+                path = found[0].path if found else ""
+            suffix = f" ({path})" if path else ""
+            self.log_view.appendPlainText(f"Game added: {game_display_name(self.cfg, self.plugins, gid)}{suffix}")
         self._fill_games()
-        self._select_game(added[0])                  # opens it via currentIndexChanged
+        self.game_combo.blockSignals(True)
+        self._select_game(added[0])
+        self.game_combo.blockSignals(False)
+        self.game_combo.setToolTip(self.game_combo.currentText())
+        if self._open_workspace(self.current_game()):
+            qsettings().setValue("last_game", self.current_game())
         return added
 
     # ------------------------------------------------------------------ workspace
@@ -647,12 +720,13 @@ class MainWindow(QMainWindow):
         self.model.set_rows([], None)
         self.central_stack.setCurrentWidget(self.stack)
         self._sync_nav_buttons()
-        try:
-            self.workspace = Workspace(self.cfg, game)
-        except WorkspaceError as e:
-            self.error_label.setText(str(e))
-        except READ_ERRORS as e:                     # unreadable/damaged files: show, don't crash
-            self.error_label.setText(f"Could not open the workspace for '{game}':\n{e}")
+        if game:
+            try:
+                self.workspace = Workspace(self.cfg, game)
+            except WorkspaceError as e:
+                self.error_label.setText(str(e))
+            except READ_ERRORS as e:                 # unreadable/damaged files: show, don't crash
+                self.error_label.setText(f"Could not open the workspace for '{game}':\n{e}")
         if self.workspace is not None and self.workspace.memory_note:
             self.log_view.appendPlainText(self.workspace.memory_note)
         self.workspace_changed.emit()
@@ -669,7 +743,9 @@ class MainWindow(QMainWindow):
         self._totals_dirty = False
         self._refresh_chrome()
         ws = self.workspace
-        if ws is None:
+        if not self._workspace_game and not game_ids(self.cfg, self.plugins):
+            self.stack.setCurrentWidget(self.welcome_page)
+        elif ws is None:
             self.stack.setCurrentWidget(self.error_page)
         elif getattr(ws, "_scan", None) is not None:          # scan already parsed: cheap
             self._apply_status(load_status(ws))
@@ -800,7 +876,8 @@ class MainWindow(QMainWindow):
     def _update_status_bar(self) -> None:
         ws = self.workspace
         if ws is None:
-            self.status_label.setText("Game not found")
+            no_games = not self._workspace_game and not game_ids(self.cfg, self.plugins)
+            self.status_label.setText("No game added yet" if no_games else "Game not found")
             return
         mem = ws.memory
         version = f" ({ws.install.version})" if ws.install.version else ""
@@ -835,6 +912,8 @@ class MainWindow(QMainWindow):
             self._review.setEnabled(not busy)
         for page in (self.error_page, self.empty_page):
             page.property("button").setEnabled(not busy)
+        self.welcome_add_game_btn.setEnabled(not busy)
+        self.welcome_settings_btn.setEnabled(not busy)
         self.cancel_button.setEnabled(busy and self._job_cancellable)
         self._update_review_badge()
 

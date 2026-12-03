@@ -53,6 +53,7 @@ def isolated(tmp_path, monkeypatch):
 def cfg(isolated):
     from lokingual.core.config import Config
     c = Config(str(isolated / "config" / "lokingual" / "config.json"))
+    c.game("rimworld")["added"] = True
     c.game("rimworld")["game_path"] = str(_make_game(isolated))
     c.game("rimworld")["config_path"] = str(isolated / "rwconfig")
     c["providers"]["fake"] = {"url": "http://fake.invalid/v1", "models": ["fake-model", "fake-fallback"]}

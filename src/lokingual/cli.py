@@ -13,8 +13,9 @@ import time
 
 from .core import llm as _llm
 from .core import reasoning, secrets
-from .core.config import (_UNSET, Config, clean_context, find_game_by_path, game_data_dir, game_display_name,
-                          game_ids, game_plugin_id, is_instance_id, is_multi_instance, remove_game)
+from .core.config import (_UNSET, Config, add_single_game, clean_context, find_game_by_path, game_data_dir,
+                          game_display_name, game_ids, game_plugin_id, is_game_added, is_instance_id,
+                          is_multi_instance, remove_game)
 from .core.errors import LokingualError
 from .core.exchange import FORMAT as EXCHANGE_FORMAT
 from .core.games import add_installs, find_game_installs, migrate_single_instance_games, probe_game
@@ -26,53 +27,98 @@ from .plugins import load_plugins
 
 def cmd_games(cfg, a):
     plugins = load_plugins()
-    for gid in game_ids(cfg, plugins):
+    added_ids = game_ids(cfg, plugins)
+    for gid in added_ids:
         p = plugins[game_plugin_id(gid)]
         try:
             installs = p.detect(dict(cfg.game(gid)))
         except Exception as e:                       # one broken game must not hide the others
-            installs, where = [], f"detection failed: {e}"
+            where = f"detection failed: {e}"
         else:
             where = "; ".join(f"{i.path} ({i.version})" for i in installs) or "not found"
-        print(f"{gid:12} {game_display_name(cfg, plugins, gid):20} {where}")
+        print(f"{gid:12} {game_display_name(cfg, plugins, gid):20} {where} [added]")
     for pid, p in plugins.items():
-        if is_multi_instance(p) and not any(game_plugin_id(g) == pid for g in game_ids(cfg, plugins)):
+        if any(game_plugin_id(g) == pid for g in added_ids):
+            continue
+        if is_multi_instance(p):
             print(f"{pid:12} {p.name:20} no game added (lokingual game add {pid} /path/to/game)")
+            continue
+        try:
+            installs = p.detect({})
+        except Exception as e:
+            where = f"detection failed: {e}"
+            hint = f"lokingual game add {pid} /path/to/game"
+        else:
+            where = "; ".join(f"{i.path} ({i.version})" for i in installs) or "not found"
+            hint = f"lokingual game add {pid}" if installs else f"lokingual game add {pid} /path/to/game"
+        print(f"{pid:12} {p.name:20} {where} (not added – {hint})")
 
 
 def cmd_game(cfg, a):
     plugins = load_plugins()
     if a.action == "list":
-        ids = [g for g in game_ids(cfg, plugins) if is_instance_id(g)]
+        ids = game_ids(cfg, plugins)
         if not ids:
-            print("No games added. Add one: lokingual game add PLUGIN /path/to/game")
+            print("No games added. Add one: lokingual game add PLUGIN [PATH]")
         for gid in ids:
-            print(f"{gid}\t{game_display_name(cfg, plugins, gid)}\t{cfg.game(gid).get('game_path', '')}")
+            path = cfg.game(gid).get("game_path", "")
+            if not path and not is_instance_id(gid):
+                try:
+                    found = plugins[game_plugin_id(gid)].detect(dict(cfg.game(gid)))
+                except Exception:
+                    found = []
+                path = found[0].path if found else ""
+            print(f"{gid}\t{game_display_name(cfg, plugins, gid)}\t{path}")
         return
     if a.action == "remove":
         if not a.target or a.path:
             raise WorkspaceError("Usage: lokingual game remove GAME_ID")
-        if not is_instance_id(a.target):
-            raise WorkspaceError(f"'{a.target}' is not an added game; only added games can be removed. "
-                                 f"Added: {', '.join(g for g in game_ids(cfg, plugins) if is_instance_id(g)) or 'none'}")
         name = game_display_name(cfg, plugins, a.target)
         try:
             remove_game(cfg, a.target)
         except KeyError:
+            plugin = plugins.get(a.target)
+            if plugin is not None and not is_multi_instance(plugin):
+                raise WorkspaceError(
+                    f"{plugin.name or a.target} is not added yet: lokingual game add {a.target} [path]"
+                ) from None
             raise WorkspaceError(f"Unknown game '{a.target}'. Added: "
-                                 f"{', '.join(g for g in game_ids(cfg, plugins) if is_instance_id(g)) or 'none'}") from None
+                                 f"{', '.join(game_ids(cfg, plugins)) or 'none'}") from None
         cfg.save()
         print(f"Removed '{name}' ({a.target}) from Lokingual. Its translation memory and scan stay on disk "
               f"in {game_data_dir(a.target)}; the game folder is not touched.")
         return
-    # add PLUGIN PATH
-    if not a.target or not a.path:
-        raise WorkspaceError("Usage: lokingual game add PLUGIN /path/to/game")
+    # add PLUGIN [PATH]
+    if not a.target:
+        raise WorkspaceError("Usage: lokingual game add PLUGIN [PATH]")
     plugin = plugins.get(a.target)
-    multi = [pid for pid, p in plugins.items() if is_multi_instance(p)]
-    if plugin is None or not is_multi_instance(plugin):
-        raise WorkspaceError(f"'{a.target}' is not a plugin for several games. Use one of: {', '.join(multi) or 'none'}"
-                             + (f" (for {plugin.name} use: lokingual set-path {a.target} PATH)" if plugin else ""))
+    if plugin is None:
+        raise WorkspaceError(f"Unknown plugin '{a.target}'. Available: {', '.join(sorted(plugins)) or 'none'}")
+    if not is_multi_instance(plugin):
+        if is_game_added(cfg, plugin.id):
+            print(f"{plugin.name} is already added.")
+            print("No new game added.")
+            return
+        if a.path:
+            folder = os.path.abspath(os.path.expanduser(a.path))
+            inst = probe_game(plugin, folder)
+            if inst is None:
+                raise WorkspaceError(f"No {plugin.name} game found in {folder}.")
+            add_single_game(cfg, plugin.id, inst.path)
+        else:
+            installs = plugin.detect({})
+            if not installs:
+                raise WorkspaceError(
+                    f"{plugin.name} was not found automatically. Give the game folder: "
+                    f"lokingual game add {plugin.id} /path/to/game"
+                )
+            inst = installs[0]
+            add_single_game(cfg, plugin.id)
+        cfg.save()
+        print(f"{plugin.id}\t{game_display_name(cfg, plugins, plugin.id)}\t{inst.path}")
+        return
+    if not a.path:
+        raise WorkspaceError(f"Usage: lokingual game add {a.target} /path/to/game")
     folder = os.path.abspath(os.path.expanduser(a.path))
     inst = probe_game(plugin, folder)
     installs = [inst] if inst is not None else find_game_installs(plugin, folder)
@@ -91,8 +137,15 @@ def cmd_game(cfg, a):
 
 def _check_game(cfg, game: str) -> None:
     plugins = load_plugins()
-    if game not in game_ids(cfg, plugins):
-        raise WorkspaceError(f"Unknown game '{game}'. Available: {', '.join(game_ids(cfg, plugins)) or 'none'}")
+    available = game_ids(cfg, plugins)
+    if game not in available:
+        plugin = plugins.get(game)
+        if plugin is not None:
+            if is_multi_instance(plugin):
+                raise WorkspaceError(f"{plugin.name} handles several games: add each with "
+                                     f"lokingual game add {game} /path/to/game")
+            raise WorkspaceError(f"{plugin.name or game} is not added yet: lokingual game add {game} [path]")
+        raise WorkspaceError(f"Unknown game '{game}'. Available: {', '.join(available) or 'none'}")
 
 
 def cmd_set_path(cfg, a):
@@ -101,9 +154,9 @@ def cmd_set_path(cfg, a):
     if plugin is not None and is_multi_instance(plugin):
         raise WorkspaceError(f"{plugin.name} handles several games: add each with "
                              f"lokingual game add {a.game} /path/to/game")
+    _check_game(cfg, a.game)
     path = os.path.abspath(os.path.expanduser(a.path))
     if is_instance_id(a.game):
-        _check_game(cfg, a.game)
         p = plugins[game_plugin_id(a.game)]
         inst = probe_game(p, path)
         if inst is None:
@@ -547,11 +600,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="lokingual", description="Translate games and game mods with LLMs.")
     s = p.add_subparsers(dest="cmd", required=True)
     s.add_parser("games", help="list games and detected installations")
-    x = s.add_parser("game", help="add, list or remove games of plugins that serve several games (RPG Maker)")
+    x = s.add_parser("game", help="add, list or remove games")
     x.add_argument("action", choices=["add", "list", "remove"],
-                   help="add PLUGIN PATH: add the game in PATH (or the games below it); list; remove GAME_ID")
-    x.add_argument("target", nargs="?", help="add: plugin id (e.g. rpgmaker), remove: game id")
-    x.add_argument("path", nargs="?", help="add: game folder (or a folder with several games)")
+                   help="add PLUGIN [PATH]: add a game (auto-detected or in PATH); list; remove GAME_ID")
+    x.add_argument("target", nargs="?", help="add: plugin id (e.g. rimworld, rpgmaker), remove: game id")
+    x.add_argument("path", nargs="?", help="add: game folder (optional when auto-detected, or a folder with several games)")
     x = s.add_parser("set-path", help="set the game folder manually")
     x.add_argument("game"); x.add_argument("path")
     x = s.add_parser("set-option", help="set a per-game option")

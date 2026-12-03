@@ -66,6 +66,7 @@ def test_migrated_writers_leave_no_tmp(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     cfg_path = tmp_path / "cfg" / "lokingual" / "config.json"
     cfg = Config(str(cfg_path))
+    cfg.game("rimworld")["added"] = True
     cfg.game("rimworld")["game_path"] = str(_make_game(tmp_path))
     cfg.game("rimworld")["config_path"] = str(tmp_path / "rwcfg")
     cfg.save()
@@ -406,6 +407,7 @@ def test_rev_counter_and_workspace_reuse_index_rebuilds_on_review(tmp_path, monk
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     cfg = Config(str(tmp_path / "cfg" / "lokingual" / "config.json"))
+    cfg.game("rimworld")["added"] = True
     cfg.game("rimworld")["game_path"] = str(_make_game(tmp_path))
     cfg.game("rimworld")["config_path"] = str(tmp_path / "rwcfg")
     cfg.save()

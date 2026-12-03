@@ -175,11 +175,13 @@ class Workspace:
         pid = game_plugin_id(game)
         if game not in available:
             plugin = plugins.get(pid)
-            if game == pid and plugin is not None and is_multi_instance(plugin):
-                raise WorkspaceError(
-                    f"{plugin.name} handles several games: add a game first (Game: New … in the main "
-                    f"window, CLI: lokingual game add {pid} /path/to/game). "
-                    f"Available: {', '.join(available) or 'none'}")
+            if game == pid and plugin is not None:
+                if is_multi_instance(plugin):
+                    raise WorkspaceError(
+                        f"{plugin.name} handles several games: add a game first (Game: New … in the main "
+                        f"window, CLI: lokingual game add {pid} /path/to/game). "
+                        f"Available: {', '.join(available) or 'none'}")
+                raise WorkspaceError(f"{plugin.name or pid} is not added yet: lokingual game add {pid} [path]")
             raise WorkspaceError(f"Unknown game '{game}'. Available: {', '.join(available) or 'none'}")
         self.cfg, self.plugin = cfg, plugins[pid]
         self.game_id = game

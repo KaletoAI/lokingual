@@ -178,7 +178,8 @@ def test_config_defaults_effective_limit_and_workspace_validation(tmp_path, monk
     cfg_path.write_text(json.dumps({
         "target_language": "de",
         "length_percent": 99,
-        "games": {"rimworld": {"game_path": str(_make_game(tmp_path)), "config_path": str(tmp_path / "rwcfg")}},
+        "games": {"rimworld": {"added": True, "game_path": str(_make_game(tmp_path)),
+                               "config_path": str(tmp_path / "rwcfg")}},
     }), encoding="utf-8")
     cfg = Config(str(cfg_path))
     assert cfg["length_limit"] is True
@@ -376,6 +377,7 @@ def test_memory_v1_to_v2_migration_workspace_save_and_char_counts(tmp_path, monk
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
 
     cfg = Config(str(tmp_path / "cfg" / "lokingual" / "config.json"))
+    cfg.game("rimworld")["added"] = True
     cfg.game("rimworld")["game_path"] = str(_make_game(tmp_path))
     cfg.game("rimworld")["config_path"] = str(tmp_path / "rwcfg")
     cfg.save()
@@ -469,6 +471,7 @@ def ws_env(tmp_path, monkeypatch):
     monkeypatch.setattr(secrets, "delete_key", lambda _p: None)
 
     cfg = Config(str(tmp_path / "config" / "lokingual" / "config.json"))
+    cfg.game("rimworld")["added"] = True
     cfg.game("rimworld")["game_path"] = str(_make_game(tmp_path))
     cfg.game("rimworld")["config_path"] = str(tmp_path / "rwconfig")
     cfg.set_provider("hub", "http://fake.invalid/v1", "fake-model")
