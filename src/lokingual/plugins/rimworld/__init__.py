@@ -808,10 +808,12 @@ class RimWorldPlugin(GamePlugin):
                          f"RimWorld cannot load their translation (rescan if the mod sets one)")
                 if owner.get((typ, u.extra.get("defName")), mod_id) != mod_id:
                     continue                         # a later loaded mod replaces this def
-                if u.extra.get("list"):              # sentence list item
-                    lm = re.match(r"(.*)\.(\d+)$", u.key)
-                else:
-                    lm = re.match(r"(.*\.(?:%s))\.(\d+)$" % "|".join(RULE_LISTS), u.key)
+                # Sentence list items (<opinionTexts>, <texts>, <tips> …) are injected one by one
+                # (<Def.opinionTexts.3>): RimWorld refuses a whole-list injection for any field
+                # without [TranslationCanChangeCount], which most mod fields lack. Rule lists
+                # (rulesStrings) carry that attribute and keep the whole-list form.
+                lm = None if u.extra.get("list") else re.match(
+                    r"(.*\.(?:%s))\.(\d+)$" % "|".join(RULE_LISTS), u.key)
                 if lm:
                     lists.setdefault((typ, lm.group(1)), []).append((int(lm.group(2)), u, dst))
                     continue

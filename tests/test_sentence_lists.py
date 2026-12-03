@@ -106,7 +106,10 @@ def _mem(tmp_path):
     return mem
 
 
-def test_partial_translation_builds_complete_list_in_order(tmp_path):
+def test_list_items_are_injected_one_by_one(tmp_path):
+    """RimWorld refuses whole-list injection (<X.opinionTexts><li>…) for fields without
+    [TranslationCanChangeCount] – most mod fields. Each translated item gets its own key
+    (<X.opinionTexts.1>); untranslated items are left out and stay in the original."""
     p, inst, mod, units = _setup(tmp_path)
     mem = _mem(tmp_path)
     res = p.build(inst, {"opinions": units}, {"opinions": mod}, mem, "de", {}, str(tmp_path / "bk"))
@@ -114,22 +117,20 @@ def test_partial_translation_builds_complete_list_in_order(tmp_path):
     di = os.path.join(res.output_path, "Languages", "German (Deutsch)", "DefInjected")
     typ = "NudityMattersMore_opinions.OpinionDef_Situational"
     root = ET.parse(long_path(os.path.join(di, typ, f"Opinions_{typ}.xml"))).getroot()  # > 260 chars on Windows
-    expected = list(OPINIONS)
-    expected[1] = "Es ist einfach da, was soll man mehr sagen?"
-    assert [li.text for li in root.find("Opinion_Test.opinionTexts")] == expected
+    assert [(e.tag, e.text) for e in root] == [("Opinion_Test.opinionTexts.1",
+                                                "Es ist einfach da, was soll man mehr sagen?")]
+    assert root.find("Opinion_Test.opinionTexts") is None                # never the whole-list form
     tips = ET.parse(os.path.join(di, "TipSetDef", "Opinions_TipSetDef.xml")).getroot()
-    assert [li.text for li in tips.find("Tips_Child.tips")] == ["Parent tip one.", "Parent tip two.", "Kind-Tipp."]
+    assert [(e.tag, e.text) for e in tips] == [("Tips_Child.tips.2", "Kind-Tipp.")]
     assert not os.path.isdir(os.path.join(di, "ThingDef"))            # nothing translated there
 
 
-def test_incomplete_list_is_never_spliced(tmp_path):
+def test_item_of_incomplete_list_is_still_injected(tmp_path):
+    """Index keys need no complete list: a scan missing other items still writes the translated one."""
     p, inst, mod, units = _setup(tmp_path)
     partial = [u for u in units if u.key != "Opinion_Test.opinionTexts.3"]
     res = p.build(inst, {"opinions": partial}, {"opinions": mod}, _mem(tmp_path), "de", {}, str(tmp_path / "bk"))
-    assert res.errors == [] and res.entries == 1                        # only the tips list (tail missing)
-    partial = [u for u in units if u.key != "Opinion_Test.opinionTexts.2"]
-    res = p.build(inst, {"opinions": partial}, {"opinions": mod}, _mem(tmp_path), "de", {}, str(tmp_path / "bk"))
-    assert res.errors == [] and res.entries == 1                        # gap in the middle
+    assert res.errors == [] and res.entries == 2
 
 
 def test_export_formats_include_lists(tmp_path):
@@ -139,7 +140,7 @@ def test_export_formats_include_lists(tmp_path):
     (folder,) = p.export(*args, "author_folder", str(tmp_path / "a"))
     typ = "NudityMattersMore_opinions.OpinionDef_Situational"
     f = os.path.join(folder, "Languages", "German (Deutsch)", "DefInjected", typ, f"Opinions_{typ}.xml")
-    assert ET.parse(f).getroot().find("Opinion_Test.opinionTexts")[1].text.startswith("Es ist einfach da")
+    assert ET.parse(f).getroot().find("Opinion_Test.opinionTexts.1").text.startswith("Es ist einfach da")
     (z,) = p.export(*args, "standalone_mod", str(tmp_path / "s"), zip=True)
     with zipfile.ZipFile(z) as zf:
         assert any(n.endswith("Opinions_TipSetDef.xml") and "Kind-Tipp." in zf.read(n).decode() for n in zf.namelist())
