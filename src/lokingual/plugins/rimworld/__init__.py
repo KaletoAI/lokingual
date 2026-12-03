@@ -176,6 +176,21 @@ def resolve_inheritance(d, named, memo: dict | None = None, _stack: tuple = ()):
     return res
 
 
+def def_class(d, named) -> str:
+    """The ``Class`` attribute of a def node or, if it has none, of its ``ParentName`` chain
+    (RimWorld's XML inheritance passes attributes on). ``named`` as in resolve_inheritance.
+    Empty when no node of the chain sets one."""
+    node, seen = d, set()
+    while node is not None and id(node) not in seen and len(seen) <= 50:
+        cls = (node.get("Class") or "").strip()
+        if cls:
+            return cls
+        seen.add(id(node))
+        pn = node.get("ParentName") or ""
+        node = (named(pn, node) if callable(named) else named.get(pn)) if pn else None
+    return ""
+
+
 def _steam_roots() -> list[str]:
     h = os.path.expanduser
     if sys.platform == "win32":
@@ -642,6 +657,10 @@ class RimWorldPlugin(GamePlugin):
         memo: dict = {}
         find = pool.lookup(named, os.path.realpath(mod.path))
         for (typ, dn), d in defs.items():
+            if typ == "Def":
+                # <Def Class="Ns.SomeDef">: RimWorld registers the def under its class, and only a
+                # DefInjected folder named after that class reaches it (there is no DefDatabase<Def>)
+                typ = def_class(d, find) or typ
             found: list = []
             self._walk(resolve_inheritance(d, find, memo), [], found, None)
             extra = {"type": typ, "defName": dn}
@@ -784,6 +803,9 @@ class RimWorldPlugin(GamePlugin):
                     n += 1
                     continue
                 typ = u.extra.get("type") or ""
+                if typ == "Def":
+                    warn(f"{mod.name}: some defs are written as <Def> without a Class attribute – "
+                         f"RimWorld cannot load their translation (rescan if the mod sets one)")
                 if owner.get((typ, u.extra.get("defName")), mod_id) != mod_id:
                     continue                         # a later loaded mod replaces this def
                 if u.extra.get("list"):              # sentence list item

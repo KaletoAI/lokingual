@@ -58,3 +58,37 @@ def test_extract_and_build(tmp_path):
     # second build makes a backup
     res2 = p.build(inst, {"testmod": units}, {"testmod": mods[0]}, mem, "de", {}, str(tmp_path / "bk"))
     assert res2.backup_path and os.path.isdir(res2.backup_path)
+
+
+CLASS_DEFS = '''<Defs>
+  <Def Name="BaseOpinion" Class="Ns.OpinionDef" Abstract="True"><label>base</label></Def>
+  <Def Class="Ns.OpinionDef"><defName>Op_Direct</defName><label>direct label</label></Def>
+  <Def ParentName="BaseOpinion"><defName>Op_Inherited</defName><label>inherited class</label></Def>
+  <Def><defName>Op_NoClass</defName><label>no class label</label></Def>
+  <ThingDef Class="Ns.SpecialThing"><defName>T_Special</defName><label>special thing</label></ThingDef>
+</Defs>'''
+
+
+def test_def_with_class_attribute_uses_the_class_as_def_type(tmp_path):
+    """<Def Class="Ns.X"> is registered by RimWorld under Ns.X: its DefInjected folder must be
+    named after the class (DefInjected/Def/ is never loaded). Elements with a specific tag keep it."""
+    game = make_game(tmp_path)
+    (game / "Mods" / "testmod" / "1.6" / "Defs" / "d.xml").write_text(CLASS_DEFS)
+    p = RimWorldPlugin()
+    inst = p.detect({"game_path": str(game), "config_path": str(tmp_path)})[0]
+    mods = p.list_mods(inst, {})
+    units = [u for u in p.extract(inst, mods[0]) if u.kind == "def"]
+    types = {u.extra["defName"]: u.extra["type"] for u in units}
+    assert types == {"Op_Direct": "Ns.OpinionDef", "Op_Inherited": "Ns.OpinionDef", "Op_NoClass": "Def",
+                     "T_Special": "ThingDef"}
+
+    mem = TranslationMemory(str(tmp_path / "m.json"), "de")
+    for src in ("direct label", "inherited class", "no class label", "special thing"):
+        mem.set(src, src.upper(), TRANSLATED)
+    res = p.build(inst, {"testmod": units}, {"testmod": mods[0]}, mem, "de", {}, str(tmp_path / "bk"))
+    lang = os.path.join(res.output_path, "Languages", "German (Deutsch)", "DefInjected")
+    op = ET.parse(os.path.join(lang, "Ns.OpinionDef", "TestMod_Ns.OpinionDef.xml")).getroot()
+    assert op.find("Op_Direct.label").text == "DIRECT LABEL"
+    assert op.find("Op_Inherited.label").text == "INHERITED CLASS"
+    assert os.path.isfile(os.path.join(lang, "ThingDef", "TestMod_ThingDef.xml"))
+    assert any("without a Class attribute" in w for w in res.warnings)
