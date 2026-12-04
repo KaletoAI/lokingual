@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import html
+import os
 import re
 from typing import Any
 
@@ -15,6 +16,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QForm
                                QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QTableView, QToolTip,
                                QVBoxLayout, QWidget)
 
+from ..core import replace
 from ..core.config import short_model
 from ..core.length import (
     DEFAULT_TIERS, PERCENT_MAX, PERCENT_MIN, Tier, clean_tiers, count_chars, describe_tier,
@@ -25,6 +27,7 @@ from ..core.memory import DONE, LEGACY, REUSE, STATUSES
 from ..core.units import text_hash
 from ..core.workspace import Workspace, WorkspaceError
 from .icons import icon
+from .replace_dialog import ReplaceDialog
 from .theme import DARK, LIGHT, current_tokens, set_role, status_colors
 from .util import NO_MODEL, FitScrollBody, available_screen_geometry, model_label
 from .widgets import CompactEdit
@@ -687,6 +690,7 @@ class ReviewWindow(QWidget):
         self._min_editor_height = self._saved_editor_height
         self._shown_once = False
         self._rule_cache: dict[str, dict] = {}     # source -> Workspace.rule_values (for the shown row)
+        self._last_replace: list[replace.Change] = []   # applied by the last search & replace (undo)
         self._build_ui()
         self._fill_packages()
         self._fill_models()
@@ -737,6 +741,7 @@ class ReviewWindow(QWidget):
         for seq in ("Ctrl+Return", "Ctrl+Enter"):
             QShortcut(QKeySequence(seq), self, self._save_and_next_if_enabled)
         self.focus_search_action = self._shortcut_action("Focus search", "Ctrl+F", self.focus_search)
+        self.replace_action = self._shortcut_action("Replace in translations", "Ctrl+H", self.open_replace)
         self.save_action = self._shortcut_action("Save as reviewed", "Ctrl+S", self._save_if_enabled)
         self.next_action = self._shortcut_action("Next row", "Alt+Down", self._next_if_enabled)
         self.prev_action = self._shortcut_action("Previous row", "Alt+Up", self._prev_if_enabled)
@@ -844,6 +849,10 @@ class ReviewWindow(QWidget):
         search_row.addWidget(self.search_edit, 1)
         search_row.addWidget(self.scope_combo)
         search_row.addWidget(self.count_label)
+        self.replace_btn = QPushButton("Replace…", self)
+        self.replace_btn.setToolTip("Search and replace in the translations (Ctrl+H)")
+        self.replace_btn.clicked.connect(self.open_replace)
+        search_row.addWidget(self.replace_btn)
         for label, w in (("Status:", self.status_combo), ("Model:", self.model_combo),
                          ("Package:", self.package_combo)):
             row.addWidget(QLabel(label, self))
@@ -1954,7 +1963,81 @@ class ReviewWindow(QWidget):
         a_sel.setEnabled(n_sel > 0)
         a_shown = menu.addAction(f"Re-translate all shown ({n_shown:,})…", self.retranslate_shown)
         a_shown.setEnabled(n_shown > 0)
+        menu.addSeparator()
+        menu.addAction("Replace in translations…", self.open_replace)
+        if self._last_replace:
+            menu.addAction(f"Undo last replace ({len(self._last_replace):,})", self.undo_replace)
         menu.exec(self.table.viewport().mapToGlobal(pos))
+
+    # ------------------------------------------------------------ search & replace
+    def _done_pairs(self, source_rows) -> list[tuple[str, str]]:
+        out = []
+        for i in source_rows:
+            r = self.model.row_dict(i)
+            if r.get("status") in DONE and r.get("translation"):
+                out.append((r["source"], r["translation"]))
+        return out
+
+    def _replace_dialog(self, shown, everything, find: str) -> ReplaceDialog:
+        return ReplaceDialog(shown, everything, find, self)
+
+    def _replace_backup(self) -> str:
+        """Copy of the memory before a search & replace (one file, the last replace)."""
+        path = os.path.join(os.path.dirname(self.ws.memory.path) or ".",
+                            f"memory-{self.ws.lang}.before-replace.sqlite")
+        return self.ws.memory.backup(path)
+
+    def open_replace(self) -> None:
+        """Search & replace in the finished translations of the shown (or all) rows."""
+        if not self._resolve_unsaved():
+            return
+        self._flush_search()
+        shown = self._done_pairs(self._source_of(i) for i in range(self.proxy.rowCount()))
+        everything = self._done_pairs(range(self.model.rowCount()))
+        find = self.search_edit.text() if self.proxy._scope != SCOPE_SOURCE else ""
+        dlg = self._replace_dialog(shown, everything, find)
+        if not dlg.exec():
+            return
+        changes = dlg.changes()
+        if not any(not c.skip for c in changes):
+            return
+        try:
+            backup = self._replace_backup()
+        except (OSError, ValueError) as e:
+            QMessageBox.critical(self, "No backup", f"The translation memory could not be backed up: {e}\n\n"
+                                                    f"Nothing was replaced.")
+            return
+        applied = replace.apply(self.ws.memory, changes)
+        try:
+            self.ws.memory.save()
+        except (OSError, ValueError) as e:
+            replace.undo(self.ws.memory, applied)
+            QMessageBox.critical(self, "Could not save",
+                                 f"The translation memory could not be saved: {e}\n\nNothing was replaced.")
+            return
+        self._last_replace = applied
+        self.reload_from_memory()
+        self.changed.emit()
+        QMessageBox.information(
+            self, "Replaced",
+            f"{len(applied):,} translation{'s' if len(applied) != 1 else ''} changed.\n\n"
+            f"Undo: right-click in the table → \"Undo last replace\" (while this window is open).\n"
+            f"Backup of the memory before the change: {backup}")
+
+    def undo_replace(self) -> None:
+        if not self._last_replace or not self._resolve_unsaved():
+            return
+        n = replace.undo(self.ws.memory, self._last_replace)
+        try:
+            self.ws.memory.save()
+        except (OSError, ValueError) as e:
+            replace.apply(self.ws.memory, self._last_replace)
+            QMessageBox.critical(self, "Could not save", f"The translation memory could not be saved: {e}")
+            return
+        self._last_replace = []
+        self.reload_from_memory()
+        self.changed.emit()
+        QMessageBox.information(self, "Undone", f"{n:,} translation{'s' if n != 1 else ''} restored.")
 
     def save_and_next(self) -> None:
         nxt = self._next_source()                  # before saving: a sorted table re-sorts the saved row

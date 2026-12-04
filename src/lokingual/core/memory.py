@@ -786,6 +786,25 @@ class TranslationMemory:
             self._dirty.add(h)
             self.rev += 1
 
+    def edit_dst(self, source: str, dst: str) -> bool:
+        """Change the text of a finished translation (search & replace) without changing its
+        status or maker; the old text is kept as ``previous``. False if there is none."""
+        with self._lock:
+            h = text_hash(source)
+            e = self.entries.get(h)
+            if not e or e.get("status") not in DONE or not e.get("dst") or not dst:
+                return False
+            if e["dst"] == dst:
+                return True
+            e["previous"] = {"dst": e["dst"], "status": e["status"], "model": e.get("model", ""),
+                             "provider": e.get("provider", "")}
+            e.update(dst=dst, ts=time.time())
+            e.pop("revalidated", None)
+            _count(e)
+            self._dirty.add(h)
+            self.rev += 1
+            return True
+
     def reset(self, source: str) -> None:
         """Back to open (e.g. a bad translation); keeps the old text as suggestion."""
         with self._lock:

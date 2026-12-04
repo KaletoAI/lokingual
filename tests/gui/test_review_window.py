@@ -586,3 +586,50 @@ def test_package_combo_fits_all_packages(qtbot, workspace):
     w.show()
     fm = w.package_combo.fontMetrics()
     assert w.package_combo.minimumSizeHint().width() > fm.horizontalAdvance(ALL_PACKAGES)
+
+
+def test_replace_in_translations(window, workspace, fake_llm, monkeypatch):
+    workspace.translate(["fake-model"], log=lambda *_: None)
+    window.reload_from_memory()
+    done = [s for s in workspace.memory.entries.values() if s.get("status") == "translated"]
+    assert done
+    infos = []
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: infos.append(a[2]))
+
+    def fake_dialog(shown, everything, find):
+        from lokingual.gui.replace_dialog import ReplaceDialog
+        d = ReplaceDialog(shown, everything, find, window)
+        d.find_edit.setText("DE ")
+        d.replace_edit.setText("XX ")
+        d.all_rb.setChecked(True)
+        d.update_preview()
+        assert d.apply_btn.isEnabled()
+        d.exec = lambda: True
+        return d
+    window._replace_dialog = fake_dialog
+    window.open_replace()
+    assert infos and "changed" in infos[-1]
+    mem = _reload(workspace)
+    dsts = [e["dst"] for e in mem.entries.values() if e.get("status") == "translated"]
+    assert dsts and all(d.startswith("XX ") for d in dsts)
+    assert os.path.exists(os.path.join(workspace.dir, f"memory-{workspace.lang}.before-replace.sqlite"))
+    assert window.current_row()["translation"].startswith("XX") or window.current_row()["status"] != "translated"
+    window.undo_replace()
+    mem = _reload(workspace)
+    assert all(e["dst"].startswith("DE ") for e in mem.entries.values() if e.get("status") == "translated")
+
+
+def test_replace_dialog_invalid_regex(qtbot):
+    from lokingual.gui.replace_dialog import ReplaceDialog
+    d = ReplaceDialog([("a", "Sie")], [("a", "Sie")])
+    qtbot.addWidget(d)
+    d.regex_cb.setChecked(True)
+    d.find_edit.setText("(")
+    d.update_preview()
+    assert not d.apply_btn.isEnabled() and "regular expression" in d.summary.text()
+    d.regex_cb.setChecked(False)
+    d.find_edit.setText("Sie")
+    d.replace_edit.setText("du")
+    d.update_preview()
+    assert d.apply_btn.isEnabled() and d.preview.rowCount() == 1
+    assert d.preview.item(0, 1).text() == "du"
