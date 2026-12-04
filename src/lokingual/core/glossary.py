@@ -107,6 +107,7 @@ class Glossary:
             if t and t.term and t.key not in merged:
                 merged[t.key] = t
         self.terms: list[Term] = [t for t in merged.values() if t.useful()]
+        self._characters: dict[str, Term] | None = None
         # longest terms first: "Moon Temple" before "Moon"
         ordered = sorted(enumerate(self.terms), key=lambda it: -len(it[1].term))
         self._patterns: list[tuple[re.Pattern, list[int]]] = []
@@ -119,6 +120,20 @@ class Glossary:
 
     def __bool__(self) -> bool:
         return bool(self.terms)
+
+    def character(self, name: str) -> Term | None:
+        """The glossary entry of a speaker name that has a gender (None if there is none)."""
+        if not name:
+            return None
+        if self._characters is None:
+            self._characters = {}
+            for t in self.terms:
+                if t.gender:
+                    self._characters.setdefault(t.term, t)
+                    self._characters.setdefault(t.term.casefold(), t)
+        name = " ".join(name.split())
+        t = self._characters.get(name) or self._characters.get(name.casefold())
+        return t if t is not None and (not t.case or t.term == name) else None
 
     def matches(self, text: str) -> list[Term]:
         """Terms found in ``text`` (each once, in glossary order)."""

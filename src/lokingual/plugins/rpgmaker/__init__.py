@@ -1133,6 +1133,8 @@ class RpgMakerPlugin(GamePlugin):
                         context_text=prev_msg_ctx,
                     )
                     if u_msg is not None:
+                        if mz_speaker.strip():
+                            u_msg.extra["speaker"] = mz_speaker.strip()
                         prev_msg_ctx = choice_ctx = context_line(
                             u_msg.prefix + decode(u_msg.source), speaker=mz_speaker
                         )

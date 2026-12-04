@@ -6,11 +6,13 @@ import os
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout,
-                               QHeaderView, QLabel, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem,
-                               QTabWidget, QVBoxLayout, QWidget)
+                               QHeaderView, QLabel, QListWidget, QListWidgetItem, QMessageBox, QProgressDialog,
+                               QPushButton, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
 from ..core import glossary as g
+from ..core.errors import LokingualError
 from .theme import set_role
+from .workers import Job
 
 COL_TERM, COL_TRANSLATION, COL_KEEP, COL_CASE, COL_GENDER, COL_NOTE = range(6)
 HEADERS = ["Term (source)", "Translation", "Keep as is", "Match case", "Character", "Note for the model"]
@@ -82,6 +84,10 @@ class TermTable(QTableWidget):
                 out.append(t)
         return out
 
+    def gender_combo(self, row: int) -> QComboBox | None:
+        w = self.cellWidget(row, COL_GENDER)
+        return w if isinstance(w, QComboBox) else None
+
     def find_term(self, term: str) -> int:
         key = term.casefold()
         for r in range(self.rowCount()):
@@ -146,10 +152,20 @@ class GlossaryDialog(QDialog):
         exp_btn = QPushButton("Export…", self)
         exp_btn.setToolTip("Save the terms of this tab as a file to share")
         exp_btn.clicked.connect(self.export_file)
+        self.find_chars_btn = QPushButton("Find characters…", self)
+        self.find_chars_btn.setToolTip("Add the speakers of the game's dialogue as characters")
+        self.find_chars_btn.clicked.connect(self.find_characters)
+        self.suggest_btn = QPushButton("Suggest genders…", self)
+        self.suggest_btn.setToolTip("Let the model of the default provider suggest the gender of the characters "
+                                    "without one, from lines they say and lines about them")
+        self.suggest_btn.clicked.connect(self.suggest_genders)
         self.extra_buttons = QHBoxLayout()
         for b in (add_btn, del_btn, imp_btn, exp_btn):
             self.extra_buttons.addWidget(b)
         self.extra_buttons.addStretch(1)
+        self.extra_buttons.addWidget(self.find_chars_btn)
+        self.extra_buttons.addWidget(self.suggest_btn)
+        self._job: Job | None = None
         self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel,
                                         self)
         self.buttons.accepted.connect(self.save)
@@ -181,6 +197,139 @@ class GlossaryDialog(QDialog):
             self._add_and_edit(term)
         else:
             table.setCurrentCell(row, COL_TRANSLATION)
+
+    # ------------------------------------------------------------ characters
+    def _speakers(self) -> list[tuple[str, int]] | None:
+        try:
+            return self.ws.speakers()
+        except (LokingualError, OSError, ValueError) as e:
+            QMessageBox.warning(self, "Characters", str(e))
+            return None
+
+    def _pick_speakers(self, choices: list[tuple[str, int, bool]]) -> list[str]:
+        """Checkable list of (name, lines, already in the glossary); returns the checked names."""
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Find characters")
+        lst = QListWidget(dlg)
+        for name, n, known in choices:
+            item = QListWidgetItem(f"{name}   ({n:,} line{'s' if n != 1 else ''})"
+                                   + ("  – already in the glossary" if known else ""))
+            item.setData(Qt.ItemDataRole.UserRole, name)
+            if known:
+                item.setFlags(Qt.ItemFlag.NoItemFlags)
+            else:
+                item.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+                item.setCheckState(Qt.CheckState.Checked)
+            lst.addItem(item)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, dlg)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel("Speakers of the game's dialogue. Checked names are added to this game's glossary "
+                             "as characters; set their gender there (or let the model suggest it).", dlg))
+        lay.addWidget(lst, 1)
+        lay.addWidget(bb)
+        dlg.resize(460, 520)
+        if not dlg.exec():
+            return []
+        return [lst.item(i).data(Qt.ItemDataRole.UserRole) for i in range(lst.count())
+                if lst.item(i).checkState() == Qt.CheckState.Checked]
+
+    def find_characters(self) -> None:
+        speakers = self._speakers()
+        if speakers is None:
+            return
+        if not speakers:
+            QMessageBox.information(self, "Characters", "The scan found no speaker names in this game "
+                                                        "(only some engines tell who says a line).")
+            return
+        known = {t.casefold() for key in self.tables
+                 for t in (self.tables[key].item(r, COL_TERM).text().strip()
+                           for r in range(self.tables[key].rowCount()) if self.tables[key].item(r, COL_TERM))}
+        names = self._pick_speakers([(n, c, n.casefold() in known) for n, c in speakers])
+        if not names:
+            return
+        self.tabs.setCurrentIndex(0)
+        table = self.tables["game"]
+        for n in names:
+            table.add_term(g.Term(n, speaker=True))
+        table.scrollToBottom()
+
+    def _gender_rows(self) -> list[tuple[TermTable, int, str]]:
+        """(table, row, name) of characters without a gender: rows found as speakers or named in
+        the game's dialogue speakers."""
+        speakers = {n.casefold() for n, _ in (self._speakers() or [])}
+        out = []
+        for key in ("game", "shared"):
+            table = self.tables[key]
+            if not table.isEnabled():
+                continue
+            for r in range(table.rowCount()):
+                item, combo, note = table.item(r, COL_TERM), table.gender_combo(r), table.item(r, COL_NOTE)
+                name = item.text().strip() if item else ""
+                is_speaker = bool(note.data(Qt.ItemDataRole.UserRole)) if note else False
+                if name and combo is not None and not combo.currentData() \
+                        and (is_speaker or name.casefold() in speakers):
+                    out.append((table, r, name))
+        return out
+
+    def _confirm_suggest(self, n: int, provider: str) -> bool:
+        return QMessageBox.question(
+            self, "Suggest genders",
+            f"Send up to 6 lines each of {n} character(s) to the provider '{provider}' and let its model "
+            f"suggest their gender? You can change every suggestion before saving.") \
+            == QMessageBox.StandardButton.Yes
+
+    def suggest_genders(self) -> None:
+        rows = self._gender_rows()
+        if not rows:
+            QMessageBox.information(self, "Suggest genders",
+                                    "No characters without a gender. Use \"Find characters…\" first.")
+            return
+        try:
+            provider = self.ws.provider_info(None).name
+        except LokingualError as e:
+            QMessageBox.warning(self, "Suggest genders", str(e))
+            return
+        if not self._confirm_suggest(len(rows), provider):
+            return
+        names = list(dict.fromkeys(name for _, _, name in rows))
+        progress = QProgressDialog("Asking the model…", "Cancel", 0, 0, self)
+        progress.setWindowTitle("Suggest genders")
+        progress.setMinimumDuration(0)
+        job = Job(lambda log, should_stop: self.ws.suggest_genders(names, log=log, should_stop=should_stop), self)
+        self._job = job
+        progress.canceled.connect(job.cancel)
+        job.done.connect(lambda result: self._apply_suggestions(rows, result or {}))
+        job.failed.connect(lambda msg: QMessageBox.warning(self, "Suggest genders", msg))
+        job.finished.connect(progress.reset)
+        job.finished.connect(lambda: setattr(self, "_job", None))
+        self.suggest_btn.setEnabled(False)
+        job.finished.connect(lambda: self.suggest_btn.setEnabled(True))
+        job.start()
+
+    def _apply_suggestions(self, rows, result: dict[str, tuple[str, str]]) -> None:
+        n = 0
+        for table, r, name in rows:
+            got = result.get(name)
+            combo = table.gender_combo(r)
+            if not got or combo is None or combo.currentData():
+                continue
+            gender, why = got
+            combo.setCurrentIndex(max(0, combo.findData(gender)))
+            combo.setToolTip(f"Suggested by the model: {why}" if why else "Suggested by the model")
+            n += 1
+        missing = len({name for _, _, name in rows}) - len(result)
+        QMessageBox.information(
+            self, "Suggest genders",
+            f"{n} gender(s) filled in (hover over a gender to see why). "
+            + (f"{missing} character(s) stay open: the texts did not tell. " if missing > 0 else "")
+            + "Check them, then save.")
+
+    def reject(self) -> None:
+        if self._job is not None:
+            self._job.cancel()
+        super().reject()
 
     def remove_selected(self) -> None:
         table = self.current_table()

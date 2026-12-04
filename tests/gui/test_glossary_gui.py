@@ -82,3 +82,34 @@ def test_run_sends_glossary_and_review_filter(qtbot, workspace, payloads, monkey
     g.save_terms(workspace.glossary_paths()[0], [])
     w.glossary_changed()
     assert w.proxy.rowCount() == 0
+
+
+def test_find_characters_and_suggest_genders(qtbot, workspace, monkeypatch):
+    monkeypatch.setattr(type(workspace), "speakers", lambda self: [("Mia", 9), ("Kai", 4), ("Ann", 1)])
+    calls = []
+
+    def suggest(self, names, provider=None, log=lambda _: None, should_stop=lambda: False):
+        calls.append(list(names))
+        return {"Mia": ("f", "called sister"), "Kai": ("m", "he")}
+    monkeypatch.setattr(type(workspace), "suggest_genders", suggest)
+    monkeypatch.setattr(type(workspace), "provider_info", lambda self, n=None: type("P", (), {"name": "fake"})())
+    infos = []
+    monkeypatch.setattr("lokingual.gui.glossary_dialog.QMessageBox.information", lambda *a: infos.append(a[2]))
+    d = GlossaryDialog(workspace, None)
+    qtbot.addWidget(d)
+    d.tables["shared"].add_term(g.Term("Ann", gender="f"))
+    picked = []
+    d._pick_speakers = lambda choices: picked.extend(choices) or [n for n, _, known in choices if not known]
+    d.find_characters()
+    assert picked == [("Mia", 9, False), ("Kai", 4, False), ("Ann", 1, True)]
+    t = d.tables["game"]
+    assert [t.item(r, 0).text() for r in range(t.rowCount())] == ["Mia", "Kai"]
+    d._confirm_suggest = lambda n, p: True
+    d.suggest_genders()
+    qtbot.waitUntil(lambda: d._job is None, timeout=5000)
+    assert calls == [["Mia", "Kai"]]
+    assert [t.gender_combo(r).currentData() for r in range(2)] == ["f", "m"]
+    assert "called sister" in t.gender_combo(0).toolTip()
+    d.save()
+    saved = {x.term: x for x in g.load_terms(workspace.glossary_paths()[0])}
+    assert saved["Mia"].gender == "f" and saved["Mia"].speaker and not saved["Mia"].keep

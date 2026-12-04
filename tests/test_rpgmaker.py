@@ -812,6 +812,8 @@ def test_build_inplace_and_external_update(tmp_path):
     dlg_by_key = {u.key: u for u in units["dialogue"]}
     assert dlg_by_key["Map001.json/e1/p0/i0/speaker"].source == "Captain"
     assert dlg_by_key["Troops.json/e1/p0/i0/speaker"].source == "Boss"
+    assert dlg_by_key["Map001.json/e1/p0/i0"].extra["speaker"] == "Captain"     # who says the message
+    assert "speaker" not in dlg_by_key["Map001.json/e1/p0/i8"].extra             # empty name: none
     db_by_key = {u.key: u for u in units["database"]}
     assert db_by_key["System.json/terms.commands/0"].source == "Fight"
     assert db_by_key["System.json/elements/1"].source == "Laser"

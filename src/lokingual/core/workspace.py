@@ -17,7 +17,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Callable, Iterable
 
-from . import glossary as _glossary, length, llm as _llm, masking, reasoning, refusal, secrets, translator as _translator
+from . import characters as _characters, glossary as _glossary, length, llm as _llm, masking, reasoning, refusal, secrets, translator as _translator
 from .config import (Config, clean_context, clean_parallel, data_dir, game_data_dir, game_display_name, game_ids,
                      game_plugin_id, is_multi_instance)
 from .errors import LokingualError
@@ -27,7 +27,8 @@ from .memory import BLOCKED_PREFIX, DONE, REFUSED, REVIEWED, STALE, Selection, T
 from .reuse import Match, ReuseIndex
 from .rules import RuleIndex
 from .translator import (RunStats, check_line, count_batches, estimate_tokens,
-                         text_cost, translate, unit_contexts, unit_literals, unit_references)
+                         text_cost, translate, unit_contexts, unit_literals, unit_references,
+                         unit_speakers)
 from .units import ModInfo, TextUnit, text_hash
 from ..plugins import load_plugins
 from ..plugins.base import BuildResult
@@ -754,7 +755,8 @@ class Workspace:
                          selection=sel, provider_name=info.name, rules=self.rule_index(),
                          similar=self._run_similar(), target=self.lang.upper(), max_chars=limit_fn,
                          source_language=src_lang, contexts=contexts, references=references,
-                         parallel=eff_parallel, glossary=self.glossary() or None)
+                         parallel=eff_parallel, glossary=self.glossary() or None,
+                         speakers=unit_speakers(units) or None)
 
     # ------------------------------------------------------------------ glossary
     def glossary_paths(self) -> tuple[str, str]:
@@ -764,6 +766,23 @@ class Workspace:
     def glossary(self) -> _glossary.Glossary:
         """The glossary of this game (its terms over the shared ones), read from disk."""
         return _glossary.load(self.dir, data_dir(), self.lang)
+
+    def speakers(self) -> list[tuple[str, int]]:
+        """(speaker name, lines) of all scanned texts, most lines first."""
+        return _characters.speaker_counts(u for v in self.load_scan()[1].values() for u in v)
+
+    def suggest_genders(self, names: list[str], provider: str | None = None,
+                        log: Callable[[str], None] = lambda _: None,
+                        should_stop: Callable[[], bool] = lambda: False) -> dict[str, tuple[str, str]]:
+        """name -> (gender, evidence) suggested by the provider's model from the game's texts."""
+        info = self.provider_info(provider)
+        if not info.model:
+            raise WorkspaceError(f"Provider '{info.name}' has no model set. Choose one in the settings.")
+        client = self._client(info.name)
+        units = [u for v in self.load_scan()[1].values() for u in v]
+        log(f"[{info.model}] asking for the gender of {len(names)} character(s)")
+        return _characters.suggest(lambda system, user: client.chat(info.model, system, user)[0],
+                                   names, units, log, should_stop)
 
     def _run_similar(self):
         return self.similar_snapshot()
