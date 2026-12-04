@@ -62,6 +62,11 @@ _MAX_EXPORT_MEMBER_BYTES = 2_000_000
 _GUARD_SLICE = 4096
 
 
+PATCH_NOTE = ("Sentence lists (e.g. opinion or tip texts) are XML patches in Patches/: they replace the whole "
+              "list in the original def, so they apply in every game language and also replace list items "
+              "that other mods add by patch.")
+
+
 class _SafeXMLParser:
     """Streaming XML parser for ElementTree that rejects DTDs and entity declarations."""
 
@@ -700,6 +705,7 @@ class RimWorldPlugin(GamePlugin):
             base_head = f"{typ} {dn}"
             labeled_head = f"{base_head}: {def_label}" if def_label else base_head
             sizes = collections.Counter(k.rpartition(".")[0] for k, _, c in found if c == "list")
+            patch_info = {base: self._raw_list_info(d, dn, base, n) for base, n in sizes.items()}
             for key, text, ctx in found:
                 head = base_head if key == "label" else labeled_head
                 u_extra = dict(extra, context=f"{head}, field {key}")
@@ -710,6 +716,8 @@ class RimWorldPlugin(GamePlugin):
                 elif ctx == "list":
                     u_extra["list"] = True
                     u_extra["list_len"] = sizes[key.rpartition(".")[0]]
+                    if patch_info.get(key.rpartition(".")[0]):
+                        u_extra["patch"] = patch_info[key.rpartition(".")[0]]
                     units.append(TextUnit(mod.mod_id, "def", f"{dn}.{key}", text, "", ctx, u_extra,
                                           translatable=is_translatable(text)))
                 elif is_translatable(text):
@@ -721,6 +729,36 @@ class RimWorldPlugin(GamePlugin):
                 if spec is not None:
                     u.extra["literal"] = spec
         return units
+
+    @staticmethod
+    def _raw_list_info(d, dn: str, base: str, resolved_len: int) -> dict | None:
+        """How a sentence list can be replaced by an XML patch, from the def's OWN (raw) XML –
+        patches run before inheritance. None = not safely patchable (the build then injects the
+        items one by one). RimWorld 1.7 resolves simple paths /Defs/<tag>[defName="X"]/<field>
+        quickly; unions or attribute predicates make every operation scan all defs."""
+        name = d.find("defName")
+        if name is None or (name.text or "") != dn:   # whitespace around defName: no exact match
+            return None
+        path = base.split(".")
+        if not path or path[0].isdigit() or path[-1].isdigit():
+            return None
+        if any(seg.isdigit() for seg in path) and d.get("ParentName"):
+            return None                              # li index in the raw XML may differ from the resolved one
+        node = d
+        for seg in path:
+            if seg.isdigit():
+                lis = [c for c in node if c.tag == "li"]
+                node = lis[int(seg)] if int(seg) < len(lis) else None
+            else:
+                node = node.find(seg)
+            if node is None:
+                break
+        if node is None:
+            # only a whole top-level list that the def inherits can be added to the def itself
+            return {"tag": d.tag, "mode": "add"} if len(path) == 1 else None
+        if any(c.attrib for c in node if c.tag == "li"):
+            return None                              # MayRequire & co. would be lost
+        return {"tag": d.tag, "mode": "replace"}
 
     # ----------------------------------------------------------------- build
     @staticmethod
@@ -754,8 +792,22 @@ class RimWorldPlugin(GamePlugin):
         os.makedirs(long_path(lang_dir))
         render_warnings: list[str] = []
         written_ids: list[str] = []
+        patches: dict[str, str] = {}
         files, summary, total = self._render(install, units, mods, memory,
-                                             warnings=render_warnings, written_mods=written_ids)
+                                             warnings=render_warnings, written_mods=written_ids,
+                                             patches=patches)
+        final_patches = os.path.join(target, "Patches")       # sentence lists (see _render)
+        patch_dir = final_patches + ".building"
+        if not inside(final_patches, target) or not inside(patch_dir, target):
+            raise ValueError(f"Patches folder escapes target mod folder: {final_patches}")
+        shutil.rmtree(long_path(patch_dir), ignore_errors=True)
+        for name, text in patches.items():
+            out_file = os.path.join(patch_dir, name)
+            if not inside(out_file, patch_dir):
+                raise ValueError(f"Refusing to write outside build folder: {out_file}")
+            os.makedirs(long_path(patch_dir), exist_ok=True)
+            with open(long_path(out_file), "w", encoding="utf-8") as f:
+                f.write(text)
         for rel, text in files.items():
             out_file = os.path.join(lang_dir, rel)
             if not inside(out_file, lang_dir):
@@ -764,13 +816,14 @@ class RimWorldPlugin(GamePlugin):
             with open(long_path(out_file), "w", encoding="utf-8") as f:
                 f.write(text)
         errors = []
-        io_lang_dir = long_path(lang_dir)
-        for dp, _, fn in os.walk(io_lang_dir):
-            for f in fn:
-                try:
-                    _safe_parse(os.path.join(dp, f))
-                except ET.ParseError as e:
-                    errors.append(f"{os.path.join(dp, f).replace(io_lang_dir, final_dir)}: {e}")
+        for built, final in ((lang_dir, final_dir), (patch_dir, final_patches)):
+            io_dir = long_path(built)
+            for dp, _, fn in os.walk(io_dir):
+                for f in fn:
+                    try:
+                        _safe_parse(os.path.join(dp, f))
+                    except ET.ParseError as e:
+                        errors.append(f"{os.path.join(dp, f).replace(io_dir, final)}: {e}")
         if errors:                                   # keep the working translation, leave the broken build aside
             return BuildResult(target, total, summary, "",
                                errors + [f"Build kept in {lang_dir}; old version untouched."],
@@ -782,9 +835,16 @@ class RimWorldPlugin(GamePlugin):
             if not inside(backup, backup_dir):
                 raise ValueError(f"Refusing to write backup outside backup folder: {backup}")
             shutil.move(long_path(final_dir), long_path(backup))
+        if os.path.isdir(final_patches):             # old patches go with the backup (or away)
+            if backup:
+                shutil.move(long_path(final_patches), long_path(os.path.join(backup, "_Patches")))
+            else:
+                shutil.rmtree(long_path(final_patches))
         os.replace(long_path(lang_dir), long_path(final_dir))
+        if os.path.isdir(patch_dir):
+            os.replace(long_path(patch_dir), long_path(final_patches))
         written = [mods[m] for m in written_ids]
-        self._write_about(target, lang, folder, written, summary)
+        self._write_about(target, lang, folder, written, summary, bool(patches))
         return BuildResult(target, total, summary, backup, errors,
                            render_warnings + self._activation_warnings(install, lang, folder, written))
 
@@ -812,11 +872,18 @@ class RimWorldPlugin(GamePlugin):
 
     def _render(self, install, units, mods, memory: TranslationMemory, keyed_name=None,
                 warnings: list[str] | None = None,
-                written_mods: list[str] | None = None) -> tuple[dict, list, int]:
+                written_mods: list[str] | None = None,
+                patches: dict | None = None) -> tuple[dict, list, int]:
         """The language folder content for ``units`` as ``{relative path: XML text}`` (paths below
         Languages/<Language>/), plus the (mod name, entries) summary and the total.
         ``keyed_name(mod_id, key)`` may give the Keyed file (relative to Keyed/) of a key;
-        default: one <ModName>.xml per package."""
+        default: one <ModName>.xml per package.
+
+        ``patches``: if given (a dict), sentence lists (<opinionTexts>, <texts>, <tips> …) are not
+        injected item by item but written as XML patches ``{file name: XML}`` for the mod's
+        Patches/ folder. RimWorld 1.7 needs minutes for ~100,000 indexed injections
+        (<Def.opinionTexts.N>) and refuses whole-list injections for such fields; a patch per
+        list loads in well under a second. Patches apply in every game language."""
         files: dict[str, str] = {}
         warned: set[str] = set()
 
@@ -830,11 +897,13 @@ class RimWorldPlugin(GamePlugin):
         # package's entries are written (lists as a whole, never spliced from several mods;
         # its untranslated items keep their source). Keyed: the first key wins.
         owner = self._def_owners(install, units, mods)
+        injected_lists = 0                           # sentence lists that could not become patches
         keyed_seen, def_seen, list_seen, summary, total = set(), set(), set(), [], 0
         for mod_id, mod_units in units.items():
             mod = mods[mod_id]
             prefix = re.sub(r"[^A-Za-z0-9]", "", mod.name)[:24] or re.sub(r"[^A-Za-z0-9]", "", mod_id)
             keyed, defs, lists, n = [], collections.defaultdict(list), collections.OrderedDict(), 0
+            patch_lists: dict = collections.OrderedDict()
             for u in mod_units:
                 dst = memory.translation(u.source) if u.translatable else None
                 if u.kind == "keyed":
@@ -853,10 +922,17 @@ class RimWorldPlugin(GamePlugin):
                          f"RimWorld cannot load their translation (rescan if the mod sets one)")
                 if owner.get((typ, u.extra.get("defName")), mod_id) != mod_id:
                     continue                         # a later loaded mod replaces this def
-                # Sentence list items (<opinionTexts>, <texts>, <tips> …) are injected one by one
-                # (<Def.opinionTexts.3>): RimWorld refuses a whole-list injection for any field
-                # without [TranslationCanChangeCount], which most mod fields lack. Rule lists
-                # (rulesStrings) carry that attribute and keep the whole-list form.
+                # Sentence lists (<opinionTexts>, <texts>, <tips> …): RimWorld refuses whole-list
+                # injection for fields without [TranslationCanChangeCount] (most mod fields), and
+                # item-by-item injection (<Def.opinionTexts.3>) takes minutes for ~100k items in
+                # RimWorld 1.7 – so the build writes them as XML patches (see _list_patch) and only
+                # injects item by item what cannot be patched safely. Rule lists (rulesStrings)
+                # carry the attribute and keep the whole-list injection.
+                if patches is not None and u.extra.get("list"):
+                    pm = re.match(r"(.*)\.(\d+)$", u.key)
+                    if pm:
+                        patch_lists.setdefault((typ, pm.group(1)), []).append((int(pm.group(2)), u, dst))
+                        continue
                 lm = None if u.extra.get("list") else re.match(
                     r"(.*\.(?:%s))\.(\d+)$" % "|".join(RULE_LISTS), u.key)
                 if lm:
@@ -889,6 +965,41 @@ class RimWorldPlugin(GamePlugin):
                     s += f"\t\t<li>{_xml_escape(u.prefix + (dst if dst is not None else u.source))}</li>\n"
                     n += dst is not None
                 defs[typ].append(s + f"\t</{base}>\n")
+            ops: list[str] = []
+            for (typ, base), items in patch_lists.items():
+                if (typ, base) in list_seen or all(dst is None for *_, dst in items):
+                    continue
+                if (sorted(i for i, *_ in items) != list(range(len(items)))
+                        or items[0][1].extra.get("list_len", len(items)) != len(items)):
+                    # incomplete (scan from an older version): a patch would drop items, so fall
+                    # back to item-by-item injection for this list
+                    for i, u, dst in items:
+                        if dst is not None and (typ, u.key) not in def_seen and _DEF_TYPE_RE.fullmatch(typ) \
+                                and _XML_KEY_RE.fullmatch(u.key):
+                            def_seen.add((typ, u.key))
+                            defs[typ].append(f"\t<{u.key}>{_xml_escape(dst)}</{u.key}>\n")
+                            n += 1
+                    continue
+                op = self._list_patch(items[0][1].extra.get("patch"), items[0][1].extra.get("defName") or "", base,
+                                      [u.source if dst is None else dst
+                                       for _, u, dst in sorted(items, key=lambda x: x[0])])
+                if op is None:
+                    # not safely patchable (or a scan from before patches): inject item by item
+                    for i, u, dst in items:
+                        if dst is not None and (typ, u.key) not in def_seen and _DEF_TYPE_RE.fullmatch(typ) \
+                                and _XML_KEY_RE.fullmatch(u.key):
+                            def_seen.add((typ, u.key))
+                            defs[typ].append(f"\t<{u.key}>{_xml_escape(dst)}</{u.key}>\n")
+                            n += 1
+                    injected_lists += 1
+                    continue
+                list_seen.add((typ, base))
+                ops.append(op)
+                n += sum(dst is not None for *_, dst in items)
+            if ops:                                  # two mods may share a prefix: merge, never overwrite
+                name = f"Lokingual_{prefix}.xml"
+                old = patches.get(name, '<?xml version="1.0" encoding="utf-8"?>\n<Patch>\n</Patch>\n')
+                patches[name] = old.removesuffix("</Patch>\n") + "".join(ops) + "</Patch>\n"
             by_file: dict[str, list[str]] = collections.OrderedDict()
             for key, line in keyed:
                 name = (keyed_name(mod_id, key) if keyed_name else None) or prefix + ".xml"
@@ -903,7 +1014,38 @@ class RimWorldPlugin(GamePlugin):
                 if written_mods is not None:
                     written_mods.append(mod_id)
                 total += n
+        if patches is not None and injected_lists > 200:
+            warn(f"{injected_lists} sentence lists are injected item by item, which makes RimWorld 1.7 load "
+                 f"slowly – run Scan again, then Deploy, so they can be written as fast patches")
         return files, summary, total
+
+    @staticmethod
+    def _list_patch(info: dict | None, def_name: str, key: str, items: list[str]) -> str | None:
+        """One patch operation that puts the translated list ``items`` (the RESOLVED list, parent
+        items first) into def ``def_name``. ``info`` comes from the scan (_raw_list_info): the
+        def's raw tag (<Type> or <Def Class=...>) and whether the list is in its own XML
+        ("replace") or entirely inherited ("add"). The list always carries Inherit="False" –
+        otherwise RimWorld would append it to the parent's items again."""
+        if not info or info.get("mode") not in ("replace", "add") or not def_name \
+                or not key.startswith(def_name + "."):
+            return None
+        tag, path = info.get("tag") or "", key[len(def_name) + 1:].split(".")
+        if (not _DEF_TYPE_RE.fullmatch(tag) or '"' in def_name or "'" in def_name
+                or not all(seg.isdigit() or _XML_KEY_RE.fullmatch(seg) for seg in path)
+                or path[-1].isdigit() or path[0].isdigit()):
+            return None
+        def_path = f'/Defs/{tag}[defName="{def_name}"]'
+        field = path[-1]
+        lis = "".join(f"<li>{_xml_escape(t)}</li>" for t in items)
+        value = f'<value><{field} Inherit="False">{lis}</{field}></value>'
+        if info["mode"] == "add":
+            if len(path) != 1:
+                return None
+            return (f'\t<Operation Class="PatchOperationAdd"><success>Always</success>'
+                    f"<xpath>{_xml_escape(def_path)}</xpath>{value}</Operation>\n")
+        rel = "/".join(f"li[{int(seg) + 1}]" if seg.isdigit() else seg for seg in path)
+        return (f'\t<Operation Class="PatchOperationReplace"><success>Always</success>'
+                f"<xpath>{_xml_escape(def_path + '/' + rel)}</xpath>{value}</Operation>\n")
 
     def _def_owners(self, install, units, mods) -> dict:
         """(type, defName) -> mod_id of the last loaded package that defines it."""
@@ -925,7 +1067,7 @@ class RimWorldPlugin(GamePlugin):
         return owner
 
     @staticmethod
-    def _write_about(target, lang, folder, mods, summary) -> None:
+    def _write_about(target, lang, folder, mods, summary, has_patches=False) -> None:
         about_file = os.path.join(target, "About", "About.xml")
         if not inside(about_file, target):
             raise ValueError(f"Refusing to write About.xml outside target folder: {about_file}")
@@ -943,7 +1085,7 @@ class RimWorldPlugin(GamePlugin):
 \t\t<li>1.6</li>
 \t\t<li>1.7</li>
 \t</supportedVersions>
-\t<description>Machine translations ({_xml_escape(folder)}) generated with Lokingual. Load at the end of the mod list.
+\t<description>Machine translations ({_xml_escape(folder)}) generated with Lokingual. Load at the end of the mod list.{(chr(10) + chr(10) + _xml_escape(PATCH_NOTE)) if has_patches else ''}
 
 {_xml_escape(listing)}</description>
 \t<loadAfter>
@@ -1007,16 +1149,19 @@ class RimWorldPlugin(GamePlugin):
             entries = done_entries(units[mid], memory)
             keyed_map = self._keyed_files(install, mod) if fmt == AUTHOR_FOLDER else {}
             render_warnings: list[str] = []
+            # a standalone mod ships sentence lists as patches (fast in RimWorld 1.7); the author
+            # folder goes into the mod's own Languages/ folder, where patches cannot live
+            patches: dict[str, str] | None = {} if fmt == STANDALONE_MOD else None
             files, _summary, total = self._render(install, {mid: units[mid]}, {mid: mod}, memory,
                                                   keyed_name=lambda _m, key: keyed_map.get(key),
-                                                  warnings=render_warnings)
+                                                  warnings=render_warnings, patches=patches)
             for w in render_warnings:
                 log(w)
             if not entries or not total:
                 log(f"{mod.name}: nothing translated – skipped")
                 continue
             bad = []
-            for rel, text in files.items():
+            for rel, text in list(files.items()) + [(f"Patches/{k}", v) for k, v in (patches or {}).items()]:
                 try:
                     _safe_fromstring(text.encode("utf-8"))
                 except ET.ParseError as e:
@@ -1045,7 +1190,16 @@ class RimWorldPlugin(GamePlugin):
                     os.makedirs(long_path(os.path.dirname(path)), exist_ok=True)   # may pass 260 chars
                     with open(long_path(path), "w", encoding="utf-8") as f:
                         f.write(text)
+                for name, text in (patches or {}).items():
+                    path = os.path.join(root, "Patches", name)
+                    if not inside(path, root):
+                        raise ValueError(f"Refusing to write outside export folder: {path}")
+                    os.makedirs(long_path(os.path.dirname(path)), exist_ok=True)
+                    with open(long_path(path), "w", encoding="utf-8") as f:
+                        f.write(text)
                 credits = credits_text(mod, lang_name, entries)
+                if patches:
+                    credits = credits.rstrip("\n") + "\n\n" + PATCH_NOTE + "\n"
                 credits_path = os.path.join(root, "CREDITS.txt")
                 if not inside(credits_path, root):
                     raise ValueError(f"Refusing to write outside export folder: {credits_path}")
@@ -1127,6 +1281,8 @@ class RimWorldPlugin(GamePlugin):
             return True                              # Languages/… or <load folder>/Languages/…
         if parts == ["About", "About.xml"]:
             return f"<author>{cls.EXPORT_AUTHOR}</author>" in read()
+        if len(parts) == 2 and parts[0] == "Patches" and re.fullmatch(r"Lokingual_[\w.-]+\.xml", parts[1]):
+            return True                              # sentence-list patches of a standalone export
         return False
 
     @classmethod
