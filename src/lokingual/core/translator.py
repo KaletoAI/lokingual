@@ -4,6 +4,7 @@
 and CLI always pass exactly one model (one provider = one model, no automatic fallback)."""
 from __future__ import annotations
 
+import math
 import re
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
@@ -246,6 +247,10 @@ def check_line_reason(source: str, translation: str,
     if problem is None and not masking.placeholders_ok(source, translation):
         # placeholders_ok decides (as before); placeholder_problem only words the reason
         return FAILED, masking.placeholder_problem(source, translation) or "placeholders do not match the source"
+    if problem is None:
+        for o, c in (("{", "}"), ("[", "]")):
+            if source.count(o) == source.count(c) and translation.count(o) != translation.count(c):
+                return FAILED, f"unpaired {o if translation.count(o) > translation.count(c) else c} in the translation"
     if problem is None and literal is not None:
         why = masking.literal_problem(source, translation, literal)
         if why:
@@ -273,9 +278,26 @@ def _answers_shifted(ids: list[str], results: dict, literal: dict | None = None)
             if other.strip() and check_line_reason(src, other, (literal or {}).get(i))[0] is None \
                     and not _context_translated(src, other, []) and _plausible_pair(src, other):
                 fixed += 1
-        if fixed >= 2:                  # one line alone can fit a neighbour by chance ({fi} lines)
+        # one line alone can fit a neighbour by chance ({fi} lines); and in texts that share their
+        # placeholders a few failing lines fit neighbours too: then the lengths decide whether the
+        # answers as a whole fit the neighbours better than their own texts
+        if fixed >= 2 and _length_fit(ids, results, step) < _length_fit(ids, results, 0):
             return True
     return False
+
+
+def _length_fit(ids: list[str], results: dict, step: int) -> float:
+    """Mean length mismatch (|log| of the length ratio) between each source and the answer
+    ``step`` lines further on (0 = its own answer); inf when no pair exists."""
+    diffs = []
+    for n, i in enumerate(ids):
+        j = n + step
+        if i not in results or not 0 <= j < len(ids) or ids[j] not in results:
+            continue
+        src, out = results[i][0], results[ids[j]][1]
+        if out.strip():
+            diffs.append(abs(math.log(len(out.strip()) + 3) - math.log(len(src.strip()) + 3)))
+    return sum(diffs) / len(diffs) if diffs else math.inf
 
 
 def _plausible_pair(source: str, translation: str) -> bool:
@@ -543,9 +565,14 @@ def make_batches(texts: list[str], token_budget: int,
     return out
 
 
-def _strip_echoed_max(raw: str, limit: int) -> str:
-    m = re.match(rf"^\s*{limit}\t(.*)$", raw, re.DOTALL)
-    return m.group(1).lstrip() if m else raw
+_ECHOED_NUMBER = re.compile(r"^\s*\d{1,4}\t(.*)$", re.DOTALL)
+
+
+def _strip_echoed_max(raw: str, source: str) -> str:
+    """Drop a number + TAB the model put before the translation (an echoed or recounted MAX
+    column: "85\tAh… Ja"), unless the source itself starts like that."""
+    m = _ECHOED_NUMBER.match(raw)
+    return m.group(1).lstrip() if m and not _ECHOED_NUMBER.match(source) else raw
 
 
 def apply_response(batch: Batch, response: str, memory: TranslationMemory, model: str, provider: str = "",
@@ -583,9 +610,7 @@ def apply_response(batch: Batch, response: str, memory: TranslationMemory, model
         if i not in parsed:
             continue
         raw = parsed[i]
-        lim = _valid_limit(limits.get(i))
-        if lim is not None:
-            raw = _strip_echoed_max(raw, lim)
+        raw = _strip_echoed_max(raw, src)
         raw_dst = masking.from_line(masking.unmask(raw, inv), src)
         raw_prob, raw_reason = check_line_reason(src, raw_dst, literal.get(i))
         if raw_prob is None and contexts.get(i) and _context_translated(src, raw_dst, contexts[i]):

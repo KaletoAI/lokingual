@@ -39,6 +39,7 @@ from lokingual.core.translator import (
     PROMPT,
     PROMPT_LIMITS,
     Batch,
+    apply_response,
     count_batches,
     make_batches,
     plan_batches,
@@ -669,3 +670,16 @@ def test_selection_src_min_src_max_and_cli_flags(ws_env, capsys, tmp_path):
     assert ws_reloaded2.memory.status("Hello {0} from alpha") == TRANSLATED
     assert ws_reloaded2.memory.status("I feel good about alpha.") == TRANSLATED
     assert ws_reloaded2.memory.status("[INITIATOR_nameDef] waved at alpha.") == OPEN
+
+
+def test_echoed_number_other_than_max_stripped(tmp_path):
+    """Real answers: "85\tAh… Ja" for MAX 84 – any number + TAB before the text is dropped."""
+    mem = TranslationMemory(str(tmp_path / "m.json"), "de")
+    srcs = ["Ah... yes, that too!", "Naturally covered ({0})", "12\tkeep"]
+    b = make_batches(srcs, 2000, max_chars={"Ah... yes, that too!": 84}.get)[0]
+    ids = {s: i for i, s, _, _ in b.items}
+    apply_response(b, f"{ids[srcs[0]]}\t85\tAh… ja, das auch!\n{ids[srcs[1]]}\t25\tNatürlich bedeckt ({{0}})\n"
+                      f"{ids[srcs[2]]}\t12\tbehalten", mem, "m")
+    assert mem.translation(srcs[0]) == "Ah… ja, das auch!"
+    assert mem.translation(srcs[1]) == "Natürlich bedeckt ({0})"         # no limit sent, still dropped
+    assert mem.get(srcs[2])["dst"] == "12\tbehalten"                    # the source starts like that
