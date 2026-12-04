@@ -185,6 +185,16 @@ class GamePlugin(ABC):
               memory: TranslationMemory, lang: str, settings: dict, backup_dir: str) -> BuildResult:
         """Write the translation into the game's structure (deployment)."""
 
+    # ---------------------------------------------------------------- fonts
+    font_check: bool = False                # the game's fonts can be checked (font_sources)
+    font_replacement: bool = False          # deploy can switch the translation to another font
+                                            # (game setting "font": path of a .ttf/.otf/.ttc)
+
+    def font_sources(self, install: GameInstall) -> list[tuple[str, Callable[[], set[int]]]]:
+        """(label, loader of the font's code points) of the fonts the game ships. A loader raises
+        core.fonts.FontError when the font cannot be read."""
+        return []
+
     # ---------------------------------------------------------------- export
     export_formats: tuple[str, ...] = (LOKINGUAL_FILE,)
 

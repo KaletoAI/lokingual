@@ -17,7 +17,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Callable, Iterable
 
-from . import characters as _characters, glossary as _glossary, length, llm as _llm, masking, reasoning, refusal, secrets, translator as _translator
+from . import characters as _characters, fonts as _fonts, glossary as _glossary, length, llm as _llm, masking, reasoning, refusal, secrets, translator as _translator
 from .config import (Config, clean_context, clean_parallel, data_dir, game_data_dir, game_display_name, game_ids,
                      game_plugin_id, is_multi_instance)
 from .errors import LokingualError
@@ -818,8 +818,73 @@ class Workspace:
     # ---------------------------------------------------------------- build
     def build(self) -> BuildResult:
         mods, units = self.load_scan()
-        return self.plugin.build(self.install, units, mods, self.memory, self.lang, self.settings,
-                                 os.path.join(self.dir, "backups"))
+        result = self.plugin.build(self.install, units, mods, self.memory, self.lang, self.settings,
+                                   os.path.join(self.dir, "backups"))
+        if getattr(self.plugin, "font_check", False):
+            try:
+                note = self.font_warning(self.font_report(), getattr(self.plugin, "font_replacement", False))
+            except (OSError, ValueError, LokingualError):
+                note = ""
+            if note:
+                result.warnings.append(note)
+        return result
+
+    # --------------------------------------------------------------- fonts
+    def translated_chars(self) -> Counter:
+        """character -> translations using it, over the finished translations of all scanned texts."""
+        texts, seen = [], set()
+        for us in self.load_scan()[1].values():
+            for u in us:
+                if u.source in seen:
+                    continue
+                seen.add(u.source)
+                dst = self.memory.translation(u.source)
+                if dst:
+                    texts.append(dst)
+        return _fonts.used_chars(texts)
+
+    def replacement_font(self) -> str:
+        """The replacement font set for this game ("" = none; only plugins with font_replacement)."""
+        if not getattr(self.plugin, "font_replacement", False):
+            return ""
+        path = self.settings.get("font")
+        return path if isinstance(path, str) else ""
+
+    def set_replacement_font(self, path: str | None) -> None:
+        """Store (or clear with None/"") the replacement font; applied by the next deploy."""
+        if not getattr(self.plugin, "font_replacement", False):
+            raise WorkspaceError(f"{self.plugin.name} games cannot get a replacement font.")
+        entry = self.cfg.game(self.game_id)
+        if path:
+            entry["font"] = os.path.abspath(path)
+        else:
+            entry.pop("font", None)
+        self.cfg.save()
+        self.settings = dict(entry)
+
+    def font_report(self, needed: Counter | None = None) -> list[_fonts.FontReport]:
+        """One report per font of the game (and the replacement font, labelled "Replacement: …")."""
+        needed = self.translated_chars() if needed is None else needed
+        sources = list(self.plugin.font_sources(self.install)) if getattr(self.plugin, "font_check", False) else []
+        repl = self.replacement_font()
+        if repl:
+            sources.insert(0, (f"Replacement: {repl}", lambda: _fonts.cmap_of_file(repl)))
+        return _fonts.check(sources, needed)
+
+    @staticmethod
+    def font_warning(reports: list[_fonts.FontReport], replaceable: bool = True) -> str:
+        """One deploy warning when fonts lack characters of the translations ("" = none)."""
+        repl = next((r for r in reports if r.label.startswith("Replacement: ")), None)
+        if repl is not None:
+            return "" if repl.ok else f"The replacement font lacks characters of the translation: {repl.summary(8)}"
+        bad = [r for r in reports if r.missing]
+        if not bad:
+            return ""
+        chars = sorted({ch for r in bad for ch in r.missing}, key=lambda ch: -max(r.missing.get(ch, 0) for r in bad))
+        return (f"{len(bad)} of the game's {len(reports)} font(s) lack characters of the translation "
+                f"({' '.join(chars[:8])}{' …' if len(chars) > 8 else ''}) – they may show as boxes. "
+                "Tools › Check fonts… shows which fonts"
+                + (" and can set a replacement font." if replaceable else "."))
 
     # --------------------------------------------------------------- review
     @staticmethod

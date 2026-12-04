@@ -10,6 +10,7 @@ import re
 import tempfile
 from typing import Iterator
 
+from ...core import fonts
 from ...core.fsutil import atomic_write_json, atomic_write_text
 from ...core.memory import TranslationMemory
 from ...core.units import ModInfo, TextUnit
@@ -787,15 +788,36 @@ def _image_fallbacks(
 
 
 # ---------------------------------------------------------------------- plugin
+def _listdir_safe(path: str) -> list[str]:
+    try:
+        return os.listdir(path)
+    except OSError:
+        return []
+
+
 class RpgMakerPlugin(GamePlugin):
     id = "rpgmaker"
     name = "RPG Maker MV/MZ"
     languages = LANGUAGES
     multi_instance = True
+    font_check = True
 
     def __init__(self) -> None:
         self._settings: dict = {}
         self._source_language_cache: dict[tuple[str, str], str] = {}
+
+    def font_sources(self, install: GameInstall):
+        """The fonts in the game's ``fonts`` folder (MV: gamefont.css, MZ: System.json name them)."""
+        out = []
+        root = install.path
+        for name in sorted(_listdir_safe(root)):
+            folder = os.path.join(root, name)
+            if name.lower() != "fonts" or not os.path.isdir(folder) or os.path.islink(folder):
+                continue
+            for rel in fonts.find_font_files(folder, max_depth=2):
+                path = os.path.join(folder, rel)
+                out.append((f"{name}/{rel.replace(os.sep, '/')}", lambda p=path: fonts.cmap_of_file(p)))
+        return out
 
     def source_languages(self, install: GameInstall) -> list[str]:
         return source_languages(install)

@@ -400,6 +400,9 @@ class MainWindow(QMainWindow):
         self.backfill_action = tools.addAction("Assign model to translations without model…")
         self.backfill_action.setToolTip("Record a provider's model on old translations that have none")
         self.backfill_action.triggered.connect(lambda _checked=False: self.open_backfill())
+        self.fonts_action = tools.addAction("Check fonts…")
+        self.fonts_action.setToolTip("Can the game's fonts show the translation? Set a replacement font")
+        self.fonts_action.triggered.connect(lambda _checked=False: self.open_fonts())
         tools.setToolTipsVisible(True)
         # old names: "Re-translate…" is the Translate dialog ("What to translate" chooses by status/model)
         self.retranslate_action = self.translate_action
@@ -909,6 +912,8 @@ class MainWindow(QMainWindow):
         self.export_action.setEnabled(scanned and not busy)
         self.backfill_action.setEnabled(has_ws and not busy)
         self.glossary_action.setEnabled(has_ws)
+        self.fonts_action.setEnabled(scanned and not busy
+                                     and bool(getattr(self.workspace.plugin, "font_check", False)))
         self.settings_action.setEnabled(not busy)
         self.game_combo.setEnabled(not busy)
         if hasattr(self, "packages_nav_btn"):
@@ -1117,6 +1122,14 @@ class MainWindow(QMainWindow):
         dialog = GlossaryDialog(ws, self)
         if dialog.exec() and self._review is not None and shiboken6.isValid(self._review):
             self._review.glossary_changed()
+
+    def open_fonts(self) -> None:
+        """Tools > Check fonts…: font coverage of the translation, replacement font (modal)."""
+        ws = self.workspace
+        if ws is None or self.is_busy():
+            return
+        from .font_dialog import FontDialog
+        FontDialog(ws, self).exec()
 
     def open_backfill(self) -> None:
         """Tools > Assign model to translations without model…: count first, then the user confirms."""

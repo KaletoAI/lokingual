@@ -592,3 +592,41 @@ def test_bad_archive_offset_fails_one_file_only(tmp_path, R):
         read_rpa_file(str(arc), [(2 ** 64, 4, b"")])
     with pytest.raises(RpycError):
         read_rpa_index(str(arc))
+
+
+# ------------------------------------------------------------------ fonts
+def test_font_sources_and_replacement_font(tmp_path, R):
+    from fontutil import ttf
+    from lokingual.core import fonts
+    from lokingual.plugins.renpy import FONT_NAME
+    root = make_game(tmp_path, R)
+    game = root / "game"
+    (game / "gui").mkdir()
+    (game / "gui" / "Title.ttf").write_bytes(ttf("ABCabc"))
+    write_rpa(game / "fonts.rpa", {"fonts/Body.ttf": ttf("abcäöü"), "fonts/Broken.otf": b"junk-not-font"})
+    (root / "renpy" / "common").mkdir()
+    (root / "renpy" / "common" / "DejaVuSans.ttf").write_bytes(ttf("abcäöüß"))
+    p = RenPyPlugin()
+    inst = p.probe(str(root))
+    srcs = dict(p.font_sources(inst))
+    assert set(srcs) == {"game/gui/Title.ttf", "Ren'Py's default font (DejaVuSans)",
+                         "fonts.rpa: fonts/Body.ttf", "fonts.rpa: fonts/Broken.otf"}
+    reps = {r.label: r for r in fonts.check(srcs.items(), fonts.used_chars(["äß"]))}
+    assert set(reps["fonts.rpa: fonts/Body.ttf"].missing) == {"ß"}
+    assert reps["Ren'Py's default font (DejaVuSans)"].ok and reps["fonts.rpa: fonts/Broken.otf"].error
+
+    mods, units = _scan(p, inst)
+    font = tmp_path / "Noto.ttf"
+    font.write_bytes(ttf("abcäöüß"))
+    res = p.build(inst, units, mods, Mem(), "de", {"font": str(font)}, "")
+    text = (game / "tl" / "german" / OUTPUT_NAME).read_text(encoding="utf-8")
+    copied = game / "tl" / "german" / (FONT_NAME + ".ttf")
+    assert copied.read_bytes() == font.read_bytes()
+    assert 'translate german python:\n    gui.text_font = "tl/german/lokingual-font.ttf"' in text
+    assert 'translate german style default:\n    font "tl/german/lokingual-font.ttf"' in text
+    assert "game/tl/german/lokingual-font.ttf" not in dict(p.font_sources(inst))   # not one of the game's
+    # cleared: the copy goes, the block too; a missing font is reported
+    p.build(inst, units, mods, Mem(), "de", {}, "")
+    assert not copied.exists() and "style default" not in (game / "tl" / "german" / OUTPUT_NAME).read_text()
+    res = p.build(inst, units, mods, Mem(), "de", {"font": str(tmp_path / "gone.ttf")}, "")
+    assert any("replacement font" in w for w in res.warnings) and not copied.exists()
