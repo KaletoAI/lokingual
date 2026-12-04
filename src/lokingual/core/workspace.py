@@ -17,8 +17,8 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Callable, Iterable
 
-from . import length, llm as _llm, masking, reasoning, refusal, secrets, translator as _translator
-from .config import (Config, clean_context, clean_parallel, game_data_dir, game_display_name, game_ids,
+from . import glossary as _glossary, length, llm as _llm, masking, reasoning, refusal, secrets, translator as _translator
+from .config import (Config, clean_context, clean_parallel, data_dir, game_data_dir, game_display_name, game_ids,
                      game_plugin_id, is_multi_instance)
 from .errors import LokingualError
 from .games import game_source_language
@@ -754,7 +754,16 @@ class Workspace:
                          selection=sel, provider_name=info.name, rules=self.rule_index(),
                          similar=self._run_similar(), target=self.lang.upper(), max_chars=limit_fn,
                          source_language=src_lang, contexts=contexts, references=references,
-                         parallel=eff_parallel)
+                         parallel=eff_parallel, glossary=self.glossary() or None)
+
+    # ------------------------------------------------------------------ glossary
+    def glossary_paths(self) -> tuple[str, str]:
+        """(file of this game, file shared by all games) for the target language."""
+        return _glossary.game_path(self.dir, self.lang), _glossary.shared_path(data_dir(), self.lang)
+
+    def glossary(self) -> _glossary.Glossary:
+        """The glossary of this game (its terms over the shared ones), read from disk."""
+        return _glossary.load(self.dir, data_dir(), self.lang)
 
     def _run_similar(self):
         return self.similar_snapshot()

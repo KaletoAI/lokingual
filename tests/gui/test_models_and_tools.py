@@ -131,8 +131,8 @@ def test_review_refused_row_has_no_translation_model(qtbot, providers, fake_llm,
     assert w.attempt_label.text() == "refuser · provider: strict (refused)" and w.attempt_label.isVisible()
     assert [w.model_combo.itemText(i) for i in range(w.model_combo.count())] == ["All models"]
     w.status_combo.setCurrentText("All")
-    assert [w.status_combo.itemText(i) for i in range(w.status_combo.count())][:4] == [
-        "All", "Failed + refused", "Too long", "Open",
+    assert [w.status_combo.itemText(i) for i in range(w.status_combo.count())][:5] == [
+        "All", "Failed + refused", "Too long", "Glossary", "Open",
     ]
 
 
@@ -154,7 +154,7 @@ def test_deploy_wording_everywhere(qtbot, providers):
     texts = [a.text() for a in win.findChildren(QAction)]
     assert "Build" not in texts and "Deploy" in texts
     menu = [a.text() for a in win.translation_menu.actions() if not a.isSeparator()]
-    assert menu == ["Scan", "Translate…", "Review…", "Deploy", "Export…"]
+    assert menu == ["Scan", "Translate…", "Review…", "Deploy", "Export…", "Glossary…"]
     assert [a.text() for a in win.tools_menu.actions()] == ["Assign model to translations without model…"]
     assert [a.text() for a in win.menuBar().actions()] == ["&File", "&View", "&Translation", "&Tools", "&Help"]
     assert win.settings_action in win.file_menu.actions()

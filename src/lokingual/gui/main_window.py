@@ -388,6 +388,11 @@ class MainWindow(QMainWindow):
         menu.addAction(self.review_action)
         menu.addAction(self.build_action)
         menu.addAction(self.export_action)
+        menu.addSeparator()
+        self.glossary_action = menu.addAction("Glossary…")
+        self.glossary_action.setShortcut(QKeySequence("Ctrl+G"))
+        self.glossary_action.setToolTip("Required translations, names to keep and characters of this game")
+        self.glossary_action.triggered.connect(lambda _checked=False: self.open_glossary())
         menu.setToolTipsVisible(True)
         self.translation_menu = menu
         tools = self.menuBar().addMenu("&Tools")
@@ -903,6 +908,7 @@ class MainWindow(QMainWindow):
         self.build_action.setEnabled(scanned and not busy)
         self.export_action.setEnabled(scanned and not busy)
         self.backfill_action.setEnabled(has_ws and not busy)
+        self.glossary_action.setEnabled(has_ws)
         self.settings_action.setEnabled(not busy)
         self.game_combo.setEnabled(not busy)
         if hasattr(self, "packages_nav_btn"):
@@ -1101,6 +1107,16 @@ class MainWindow(QMainWindow):
         self._keep(dialog)
         dialog.open()
         return dialog
+
+    def open_glossary(self) -> None:
+        """Translation > Glossary…: edit the glossary of the current game (modal)."""
+        ws = self.workspace
+        if ws is None:
+            return
+        from .glossary_dialog import GlossaryDialog
+        dialog = GlossaryDialog(ws, self)
+        if dialog.exec() and self._review is not None and shiboken6.isValid(self._review):
+            self._review.glossary_changed()
 
     def open_backfill(self) -> None:
         """Tools > Assign model to translations without model…: count first, then the user confirms."""

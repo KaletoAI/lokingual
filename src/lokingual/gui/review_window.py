@@ -51,6 +51,7 @@ ALL = "All"
 ATTENTION = "attention"                              # status filter: failed + refused (needs a decision)
 ATTENTION_STATUSES = ("failed", "refused")
 TOO_LONG = "too_long"                                # status filter: translations over their character limit
+GLOSSARY = "glossary"                                # status filter: translations not following the glossary
 SCOPE_BOTH = "both"
 SCOPE_SOURCE = "source"
 SCOPE_TRANSLATION = "translation"
@@ -132,6 +133,8 @@ class ReviewModel(QAbstractTableModel):
         self._dst_haystack: list[str] | None = None
         self._length_enabled: bool = True
         self._length_tiers: tuple[Tier, ...] = DEFAULT_TIERS
+        self._glossary = None                          # core.glossary.Glossary (filter "Glossary")
+        self._gloss_cache: dict[tuple[str, str], str] = {}
         self.set_rows(rows)
 
     # ---------------------------------------------------------------- data
@@ -171,6 +174,21 @@ class ReviewModel(QAbstractTableModel):
             return False
         limit = self.row_limit(r)
         return limit is not None and _dst_chars(r) > limit
+
+    def set_glossary(self, glossary) -> None:
+        self._glossary = glossary
+        self._gloss_cache.clear()
+
+    def glossary_problem(self, row: dict | int) -> str:
+        """Terms of the glossary a finished translation does not use ("" = none)."""
+        r = row if isinstance(row, dict) else self._rows[row]
+        if not self._glossary or r.get("status") not in DONE or not r.get("translation"):
+            return ""
+        key = (r["source"], r["translation"])
+        if key not in self._gloss_cache:
+            self._gloss_cache[key] = ", ".join(
+                f"{t.term} → {t.expected()}" for t in self._glossary.problems(*key))
+        return self._gloss_cache[key]
 
     @staticmethod
     def _hay(row: dict) -> str:
@@ -486,6 +504,9 @@ class ReviewFilter(QSortFilterProxyModel):
         elif self._status == TOO_LONG:
             if not model.too_long(r):
                 return False
+        elif self._status == GLOSSARY:
+            if not model.glossary_problem(r):
+                return False
         elif self._status != ALL and r["status"] != self._status:
             return False
         if self._package and self._package not in r["packages"]:
@@ -666,6 +687,7 @@ class ReviewWindow(QWidget):
         rows = workspace.strings(packages, similar=False)
         self.model = ReviewModel(rows, self)
         self.model.set_length_rule(*workspace.length_settings())
+        self.model.set_glossary(self._load_glossary())
         self._similar_lookup = None                # Workspace.similar_snapshot, made on first use
         self._similar_job: Job | None = None       # builds a large reuse index off the GUI thread
         self._similar_checked: set[int] = set()    # source rows looked up already
@@ -791,6 +813,9 @@ class ReviewWindow(QWidget):
                                          "fix them by hand or re-translate them", Qt.ItemDataRole.ToolTipRole)
         self.status_combo.addItem("Too long", TOO_LONG)
         self.status_combo.setItemData(2, "Translations longer than their character limit",
+                                      Qt.ItemDataRole.ToolTipRole)
+        self.status_combo.addItem("Glossary", GLOSSARY)
+        self.status_combo.setItemData(3, "Translations that do not use the wording of the glossary",
                                       Qt.ItemDataRole.ToolTipRole)
         for status in STATUSES:
             self.status_combo.addItem(status.capitalize(), status)
@@ -1577,6 +1602,9 @@ class ReviewWindow(QWidget):
         self.attempt_label.setText(attempt_info(r) if r else "–")
         self._editor_form.setRowVisible(self.attempt_label, self.attempt_label.text() != "–")
         reason = (r.get("fail_reason") or "") if r.get("status") in ATTENTION_STATUSES else ""
+        if not reason and raw_r is not None:
+            missing = self.model.glossary_problem(raw_r)
+            reason = f"glossary not followed: {missing}" if missing else ""
         self.reason_label.setText(reason or "–")
         self._editor_form.setRowVisible(self.reason_label, bool(reason))
         prev = r.get("previous") or {}
@@ -1964,10 +1992,38 @@ class ReviewWindow(QWidget):
         a_shown = menu.addAction(f"Re-translate all shown ({n_shown:,})…", self.retranslate_shown)
         a_shown.setEnabled(n_shown > 0)
         menu.addSeparator()
+        term = self.source_edit.textCursor().selectedText().strip()
+        menu.addAction(f"Add “{term[:30]}” to the glossary…" if term else "Glossary…",
+                       lambda: self.open_glossary(term))
         menu.addAction("Replace in translations…", self.open_replace)
         if self._last_replace:
             menu.addAction(f"Undo last replace ({len(self._last_replace):,})", self.undo_replace)
         menu.exec(self.table.viewport().mapToGlobal(pos))
+
+    # ------------------------------------------------------------ glossary
+    def _load_glossary(self):
+        try:
+            return self.ws.glossary()
+        except (AttributeError, OSError):
+            return None
+
+    def _glossary_dialog(self, term: str):
+        from .glossary_dialog import GlossaryDialog
+        return GlossaryDialog(self.ws, self, term)
+
+    def open_glossary(self, term: str = "") -> None:
+        dlg = self._glossary_dialog(term)
+        if dlg.exec():
+            self.glossary_changed()
+
+    def glossary_changed(self) -> None:
+        """Re-read the glossary (after the editor saved) and refresh the "Glossary" filter."""
+        self.model.set_glossary(self._load_glossary())
+        if self.proxy._status == GLOSSARY:
+            self.proxy.set_status(GLOSSARY)
+            self._update_count()
+        if self._current is not None:
+            self._show_info(self.current_row())
 
     # ------------------------------------------------------------ search & replace
     def _done_pairs(self, source_rows) -> list[tuple[str, str]]:

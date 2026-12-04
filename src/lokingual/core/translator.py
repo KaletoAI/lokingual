@@ -21,7 +21,8 @@ from .units import text_hash
 
 _HASH_NOTE = (
     "Lines starting with # are context only "
-    "(translations of [terms] used in the texts, similar texts translated before, "
+    "(the glossary – its wording is required –, translations of [terms] used in the texts, "
+    "similar texts translated before, "
     "reference translations, the situation a text appears in): use them for "
     "consistent wording and meaning (translate from the original), never output them. "
     "A line '# Before ID <ID>' quotes what is said in the game just before the text with that ID: "
@@ -105,18 +106,20 @@ def similar_line(sources: list[str], similar, used: int = 0, target: str = "",
     return SIMILAR_HEAD + "; ".join(parts) if parts else ""
 
 
-def batch_payload(batch: "Batch", rules, memory, similar=None, target: str = "") -> str:
-    """The user message of a batch with its context lines (terms, similar translated texts)."""
+def batch_payload(batch: "Batch", rules, memory, similar=None, target: str = "", glossary=None) -> str:
+    """The user message of a batch with its context lines (glossary, terms, similar translated texts)."""
     ctx = rules.context(batch.sources, memory) if rules is not None else ""
     used = len(CONTEXT_HEAD) + len(ctx) if ctx else 0
-    return batch.payload(ctx, similar_line(batch.sources, similar, used, target, no_switch=bool(batch.literal)))
+    gloss = glossary.line(batch.sources) if glossary else ""
+    return batch.payload(ctx, similar_line(batch.sources, similar, used, target, no_switch=bool(batch.literal)),
+                         gloss)
 
 
 def _split_blocked(batch: "Batch", error: Exception, provider, model: str, system: str, rules, memory,
                    provider_name: str, include_reviewed: bool, outcomes: dict, log,
                    similar=None, target: str = "",
                    should_stop: Callable[[], bool] = lambda: False,
-                   too_long: set | None = None) -> tuple[int, int, int, Usage]:
+                   too_long: set | None = None, glossary=None) -> tuple[int, int, int, Usage]:
     """A content filter blocked the whole batch, usually because of one or a few texts. Halve
     it until the blocked texts stand alone: those become REFUSED (a refusal by this model),
     the others are translated normally."""
@@ -146,7 +149,8 @@ def _split_blocked(batch: "Batch", error: Exception, provider, model: str, syste
             sub_lit = {i: batch.literal[i] for i, *_ in part if i in batch.literal} if batch.literal else None
             sub = Batch(part, sub_limits or None, sub_ctxs or None, sub_refs or None, literal=sub_lit or None)
             try:
-                answer, usage = provider.chat(model, system, batch_payload(sub, rules, memory, similar, target))
+                answer, usage = provider.chat(model, system, batch_payload(sub, rules, memory, similar, target,
+                                                                           glossary))
             except ContentBlocked as e:
                 error = e
                 stack.append(part)
@@ -177,10 +181,12 @@ class Batch:
     level: int = 0
     literal: dict[str, str] | None = None                        # id -> allowed extra tokens (literal mods)
 
-    def payload(self, context: str = "", similar: str = "") -> str:
-        """The user message: optional context lines (terms, then similar translated texts; not
-        items), then ID<TAB>text (or ID<TAB>MAX<TAB>text) lines."""
-        lines = [f"{CONTEXT_HEAD}{masking.to_line(context)}"] if context else []
+    def payload(self, context: str = "", similar: str = "", glossary: str = "") -> str:
+        """The user message: optional context lines (glossary, terms, then similar translated
+        texts; not items), then ID<TAB>text (or ID<TAB>MAX<TAB>text) lines."""
+        lines = [masking.to_line(glossary)] if glossary else []
+        if context:
+            lines.append(f"{CONTEXT_HEAD}{masking.to_line(context)}")
         if similar:
             lines.append(masking.to_line(similar))
         if self.literal:
@@ -666,7 +672,8 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
               contexts: dict[str, list[str]] | None = None,
               references: dict | None = None,
               parallel: int = 1,
-              literal: dict[str, str] | None = None) -> RunStats:
+              literal: dict[str, str] | None = None,
+              glossary=None) -> RunStats:
     """Translate the texts ``selection`` picks (default: open/failed/stale/refused). With several
     ``models`` each one gets what the previous ones refused (fallback chain; GUI/CLI pass one).
     Results are recorded with ``model`` and ``provider_name``.
@@ -770,7 +777,8 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
                 submitted_total += 1
                 batch_over: set[str] = set()
                 try:
-                    answer, usage = provider.chat(model, system, batch_payload(b, rules, memory, similar, target))
+                    answer, usage = provider.chat(model, system,
+                                                  batch_payload(b, rules, memory, similar, target, glossary))
                     ok, ref, bad = apply_response(b, answer, memory, model, provider_name,
                                                   selection.include_reviewed, outcomes, too_long=batch_over)
                 except (AuthError, BadRequest):
@@ -782,7 +790,8 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
                     try:
                         ok, ref, bad, usage = _split_blocked(b, e, provider, model, system, rules, memory,
                                                              provider_name, selection.include_reviewed, outcomes, log,
-                                                             similar, target, should_stop, too_long=batch_over)
+                                                             similar, target, should_stop, too_long=batch_over,
+                                                             glossary=glossary)
                     except BaseException:
                         memory.save()
                         raise
@@ -813,7 +822,7 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
                             n_sub, b_sub = level_batches[idx]
                             idx += 1
                             submitted_total += 1
-                            payload = batch_payload(b_sub, rules, memory, similar, target)
+                            payload = batch_payload(b_sub, rules, memory, similar, target, glossary)
                             fut = pool.submit(provider.chat, model, system, payload)
                             in_flight[fut] = (n_sub, b_sub)
 
@@ -841,7 +850,7 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
                                     ok, ref, bad, usage = _split_blocked(
                                         b, e, provider, model, system, rules, memory,
                                         provider_name, selection.include_reviewed, outcomes, log,
-                                        similar, target, should_stop, too_long=batch_over,
+                                        similar, target, should_stop, too_long=batch_over, glossary=glossary,
                                     )
                                 except BaseException as split_err:
                                     if fatal_error is None:
