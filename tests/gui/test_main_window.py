@@ -344,6 +344,8 @@ def test_status_is_read_in_background(qtbot, workspace, monkeypatch):
     assert win.progress.maximum() == 0                          # busy indicator
     assert not win.translate_action.isEnabled()
     qtbot.waitUntil(lambda: not win.is_busy(), timeout=10000)
+    assert (win.progress.maximum(), win.progress.value()) == (1, 0)    # idle: empty, not a full bar
+    assert not win.cancel_button.isEnabled()
     assert win.stack.currentWidget() is win.table_page
     assert set(table_rows(win)) == {"Alpha Mod", "Beta Mod"}
     assert threads and threading.main_thread() not in threads

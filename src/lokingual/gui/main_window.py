@@ -958,7 +958,7 @@ class MainWindow(QMainWindow):
         if job is not None:
             job.deleteLater()
         self.progress.setRange(0, 1)
-        self.progress.setValue(1)
+        self.progress.setValue(0)                   # idle: an empty bar (a full one looked like a hung task)
         self._job_cancellable = False
         if self._job_handled:                       # views already updated from the job result
             self._refresh_chrome()

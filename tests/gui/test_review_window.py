@@ -578,3 +578,11 @@ def test_refused_wording_offers_last_output_and_batch_refusal_does_not(qtbot, wo
     assert workspace.revalidate() == 1
     e_fixed = _reload(workspace).get("{fi}« Нашла!»")
     assert e_fixed["status"] == "translated" and e_fixed["dst"] == "{fi}«Gefunden!»"
+
+
+def test_package_combo_fits_all_packages(qtbot, workspace):
+    w = ReviewWindow(workspace, None)
+    qtbot.addWidget(w)
+    w.show()
+    fm = w.package_combo.fontMetrics()
+    assert w.package_combo.minimumSizeHint().width() > fm.horizontalAdvance(ALL_PACKAGES)

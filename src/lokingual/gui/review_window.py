@@ -816,14 +816,14 @@ class ReviewWindow(QWidget):
         )
         self.package_combo = QComboBox(self)
         self.package_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.package_combo.setMinimumContentsLength(6)
+        self.package_combo.setMinimumContentsLength(len(ALL_PACKAGES))   # "All packages" never cut
         self.package_combo.currentIndexChanged.connect(
             lambda _i: self._on_filter_package(self.package_combo.currentData()))
         self.model_combo = QComboBox(self)
         self.model_combo.setToolTip("Only translations made by this model")
         # long model ids must not push the search field away: the popup still shows them in full
         self.model_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.model_combo.setMinimumContentsLength(6)
+        self.model_combo.setMinimumContentsLength(4)       # it stretches; keeps the window usable at 700 px
         self.model_combo.currentIndexChanged.connect(self._on_filter_model)
         self.src_min_spin = _CompactSpinBox(self)
         self.src_min_spin.setRange(0, MANUAL_LIMIT_MAX)
