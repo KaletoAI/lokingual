@@ -5,6 +5,7 @@ import copy
 import html
 import os
 import re
+import sqlite3
 from typing import Any
 
 from PySide6.QtCore import (QAbstractTableModel, QEvent, QItemSelectionModel, QModelIndex, QObject,
@@ -2059,14 +2060,14 @@ class ReviewWindow(QWidget):
             return
         try:
             backup = self._replace_backup()
-        except (OSError, ValueError) as e:
+        except (OSError, ValueError, sqlite3.Error) as e:
             QMessageBox.critical(self, "No backup", f"The translation memory could not be backed up: {e}\n\n"
                                                     f"Nothing was replaced.")
             return
         applied = replace.apply(self.ws.memory, changes)
         try:
             self.ws.memory.save()
-        except (OSError, ValueError) as e:
+        except (OSError, ValueError, sqlite3.Error) as e:
             replace.undo(self.ws.memory, applied)
             QMessageBox.critical(self, "Could not save",
                                  f"The translation memory could not be saved: {e}\n\nNothing was replaced.")
@@ -2086,7 +2087,7 @@ class ReviewWindow(QWidget):
         n = replace.undo(self.ws.memory, self._last_replace)
         try:
             self.ws.memory.save()
-        except (OSError, ValueError) as e:
+        except (OSError, ValueError, sqlite3.Error) as e:
             replace.apply(self.ws.memory, self._last_replace)
             QMessageBox.critical(self, "Could not save", f"The translation memory could not be saved: {e}")
             return

@@ -756,7 +756,7 @@ class Workspace:
                          similar=self._run_similar(), target=self.lang.upper(), max_chars=limit_fn,
                          source_language=src_lang, contexts=contexts, references=references,
                          parallel=eff_parallel, glossary=self.glossary() or None,
-                         speakers=unit_speakers(units) or None)
+                         speakers=unit_speakers(u for v in self.load_scan()[1].values() for u in v) or None)
 
     # ------------------------------------------------------------------ glossary
     def glossary_paths(self) -> tuple[str, str]:
@@ -820,7 +820,7 @@ class Workspace:
         mods, units = self.load_scan()
         result = self.plugin.build(self.install, units, mods, self.memory, self.lang, self.settings,
                                    os.path.join(self.dir, "backups"))
-        if getattr(self.plugin, "font_check", False):
+        if getattr(self.plugin, "font_check", False) and not getattr(self.plugin, "font_fallback", False):
             try:
                 note = self.font_warning(self.font_report(), getattr(self.plugin, "font_replacement", False))
             except (OSError, ValueError, LokingualError):
@@ -876,6 +876,8 @@ class Workspace:
         """One deploy warning when fonts lack characters of the translations ("" = none)."""
         repl = next((r for r in reports if r.label.startswith("Replacement: ")), None)
         if repl is not None:
+            if repl.error:
+                return f"The replacement font could not be read: {repl.error}"
             return "" if repl.ok else f"The replacement font lacks characters of the translation: {repl.summary(8)}"
         bad = [r for r in reports if r.missing]
         if not bad:

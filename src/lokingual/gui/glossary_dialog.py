@@ -166,6 +166,7 @@ class GlossaryDialog(QDialog):
         self.extra_buttons.addWidget(self.find_chars_btn)
         self.extra_buttons.addWidget(self.suggest_btn)
         self._job: Job | None = None
+        self._closed = False
         self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel,
                                         self)
         self.buttons.accepted.connect(self.save)
@@ -296,11 +297,12 @@ class GlossaryDialog(QDialog):
         names = list(dict.fromkeys(name for _, _, name in rows))
         progress = QProgressDialog("Asking the model…", "Cancel", 0, 0, self)
         progress.setWindowTitle("Suggest genders")
+        progress.setWindowModality(Qt.WindowModality.WindowModal)   # no edits that move rows meanwhile
         progress.setMinimumDuration(0)
         job = Job(lambda log, should_stop: self.ws.suggest_genders(names, log=log, should_stop=should_stop), self)
         self._job = job
         progress.canceled.connect(job.cancel)
-        job.done.connect(lambda result: self._apply_suggestions(rows, result or {}))
+        job.done.connect(lambda result: self._apply_suggestions(names, result or {}))
         job.failed.connect(lambda msg: QMessageBox.warning(self, "Suggest genders", msg))
         job.finished.connect(progress.reset)
         job.finished.connect(lambda: setattr(self, "_job", None))
@@ -308,9 +310,12 @@ class GlossaryDialog(QDialog):
         job.finished.connect(lambda: self.suggest_btn.setEnabled(True))
         job.start()
 
-    def _apply_suggestions(self, rows, result: dict[str, tuple[str, str]]) -> None:
+    def _apply_suggestions(self, names: list[str], result: dict[str, tuple[str, str]]) -> None:
+        if self._closed:
+            return                                         # closed meanwhile: nothing to fill in
         n = 0
-        for table, r, name in rows:
+        # the rows as they are now (found by name), not as they were when the question was sent
+        for table, r, name in self._gender_rows():
             got = result.get(name)
             combo = table.gender_combo(r)
             if not got or combo is None or combo.currentData():
@@ -319,16 +324,20 @@ class GlossaryDialog(QDialog):
             combo.setCurrentIndex(max(0, combo.findData(gender)))
             combo.setToolTip(f"Suggested by the model: {why}" if why else "Suggested by the model")
             n += 1
-        missing = len({name for _, _, name in rows}) - len(result)
+        missing = len(names) - len(result)
         QMessageBox.information(
             self, "Suggest genders",
             f"{n} gender(s) filled in (hover over a gender to see why). "
             + (f"{missing} character(s) stay open: the texts did not tell. " if missing > 0 else "")
             + "Check them, then save.")
 
-    def reject(self) -> None:
+    def _stop_job(self) -> None:
+        self._closed = True
         if self._job is not None:
             self._job.cancel()
+
+    def reject(self) -> None:
+        self._stop_job()
         super().reject()
 
     def remove_selected(self) -> None:
@@ -386,4 +395,5 @@ class GlossaryDialog(QDialog):
         except (OSError, TypeError, json.JSONDecodeError) as e:
             QMessageBox.critical(self, "Glossary", f"The glossary could not be saved: {e}")
             return
+        self._stop_job()
         self.accept()

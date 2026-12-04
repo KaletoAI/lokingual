@@ -10,7 +10,7 @@ LATIN = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,!?'\" "
 GERMAN = LATIN + "äöüÄÖÜß"
 
 
-@pytest.mark.parametrize("make", [ttf, woff, lambda c: ttc("xyz", c)])
+@pytest.mark.parametrize("make", [ttf, woff, lambda c: ttc(c, "xyz")])
 def test_read_cmap(tmp_path, make):
     p = tmp_path / "f.bin"
     p.write_bytes(make(GERMAN + "😀"))
@@ -72,3 +72,22 @@ def test_rpgmaker_font_sources(tmp_path):
     srcs = dict(p.font_sources(inst))
     assert list(srcs) == ["fonts/mplus-1m-regular.woff"]
     assert ord("a") in srcs["fonts/mplus-1m-regular.woff"]()
+
+
+def test_crafted_cmap_is_fast_and_bounded():
+    import struct
+    import time
+    n = 50_000
+    f12 = struct.pack(">HHIII", 12, 0, 16 + 12 * n, 0, n) + struct.pack(">III", 0, 0x10FFFF, 1) * n
+    t = time.monotonic()
+    assert len(fonts._parse_cmap(struct.pack(">HHHHI", 0, 1, 3, 10, 12) + f12)) == 0x110000
+    assert time.monotonic() - t < 3
+    k = 30_000                                   # format 4 with indexed lookups over and over
+    f4 = (struct.pack(">HHHHHHH", 4, 0, 0, 2 * k, 0, 0, 0) + struct.pack(f">{k}H", *[0xFFFE] * k) + b"\0\0"
+          + struct.pack(f">{k}H", *[0] * k) + struct.pack(f">{k}h", *[0] * k) + struct.pack(f">{k}H", *[2] * k))
+    with pytest.raises(fonts.FontError):
+        fonts._parse_cmap(struct.pack(">HHHHI", 0, 1, 3, 1, 12) + f4)
+
+
+def test_collection_reads_first_font(tmp_path):
+    assert ord("ß") not in fonts.cmap_of_bytes(ttc("abc", GERMAN))

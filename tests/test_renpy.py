@@ -622,7 +622,7 @@ def test_font_sources_and_replacement_font(tmp_path, R):
     text = (game / "tl" / "german" / OUTPUT_NAME).read_text(encoding="utf-8")
     copied = game / "tl" / "german" / (FONT_NAME + ".ttf")
     assert copied.read_bytes() == font.read_bytes()
-    assert 'translate german python:\n    gui.text_font = "tl/german/lokingual-font.ttf"' in text
+    assert 'translate german python:' in text and '_lokingual_gui.text_font = "tl/german/lokingual-font.ttf"' in text
     assert 'translate german style default:\n    font "tl/german/lokingual-font.ttf"' in text
     assert "game/tl/german/lokingual-font.ttf" not in dict(p.font_sources(inst))   # not one of the game's
     # cleared: the copy goes, the block too; a missing font is reported

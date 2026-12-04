@@ -85,10 +85,19 @@ def _edge(ch: str) -> bool:
     return ch.isalnum() and ord(ch) < 0x2E80          # not CJK: those scripts have no spaces
 
 
+_MARKUP = re.compile(r"\{[^{}]*\}|\[[^\[\]]*\]|<[^<>]*>|\\[A-Za-z]+\[[^\]]*\]")
+
+
+def _plain(text: str) -> str:
+    """``text`` with tags, placeholders and control codes blanked out (same length, so a term
+    never matches inside markup like {color=#f00} or [PAWN_nameDef])."""
+    return _MARKUP.sub(lambda m: " " * len(m.group(0)), text)
+
+
 def _term_regex(t: Term) -> str:
     body = re.escape(t.term)
     if _edge(t.term[0]):
-        body = r"(?<!\w)" + body
+        body = r"(?<![\w'’])" + body
     if _edge(t.term[-1]):
         # English plurals/possessives of the term count as the term ("Moon Temples", "Mia's")
         tail = r"(?:e?s|'s)?" if t.term[-1].isascii() and t.term[-1].isalpha() else ""
@@ -139,11 +148,20 @@ class Glossary:
         """Terms found in ``text`` (each once, in glossary order)."""
         if not self.terms or not text:
             return []
-        found: set[int] = set()
+        text = _plain(text)
+        hits: list[tuple[int, int, int]] = []             # (start, end, term index)
         for pat, _ids in self._patterns:
             for m in pat.finditer(text):
                 if m.lastgroup:
-                    found.add(int(m.lastgroup[1:]))
+                    hits.append((m.start(), m.end(), int(m.lastgroup[1:])))
+        # the longest match wins where matches of different patterns overlap ("Fire Sword" > "Fire")
+        taken: list[tuple[int, int]] = []
+        found: set[int] = set()
+        for start, end, i in sorted(hits, key=lambda h: (h[0] - h[1], h[0])):
+            if any(start < e and s < end for s, e in taken):
+                continue
+            taken.append((start, end))
+            found.add(i)
         return [self.terms[i] for i in sorted(found)]
 
     def line(self, sources: Iterable[str], budget: int = GLOSSARY_CHARS) -> str:

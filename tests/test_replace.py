@@ -74,3 +74,13 @@ def test_apply_skips_changed_meanwhile(tmp_path):
     applied = replace.apply(m, changes)
     assert "You win." not in {c.source for c in applied}
     assert m.get("You win.")["dst"] == "Ihr gewinnt."
+
+
+def test_undo_restores_previous(tmp_path):
+    m = _mem(tmp_path)
+    m.set("You win.", "Ihr gewinnt.", TRANSLATED, "m2")          # previous = "Sie gewinnen."
+    before = dict(m.get("You win.")["previous"])
+    applied = replace.apply(m, replace.plan([("You win.", "Ihr gewinnt.")], replace.compile_pattern("Ihr"), "Du"))
+    assert m.get("You win.")["previous"]["dst"] == "Ihr gewinnt."
+    assert replace.undo(m, applied) == 1
+    assert m.get("You win.")["dst"] == "Ihr gewinnt." and m.get("You win.")["previous"] == before

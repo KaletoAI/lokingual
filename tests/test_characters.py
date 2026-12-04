@@ -54,3 +54,13 @@ def test_speaker_line_only_for_characters_with_gender():
     assert line == f"{SPEAKER_HEAD}ID {i}: Mia (female)"
     assert batch_payload(b, None, None, glossary=gl).count(SPEAKER_HEAD) == 0
     assert gl.character("mia") is not None and gl.character("Kai") is None
+
+
+def test_line_also_said_without_known_speaker_has_none():
+    units = [U("Yes.", "Mia", key="a"), U("Yes.", key="b"), U("Sure.", "Mia")]
+    assert unit_speakers(units) == {"Sure.": "Mia"}
+
+
+def test_speaker_codes_and_strict_gender_words():
+    assert ch.speaker_of(U("x", r"\C[2]Mia\C[0]")) == "Mia" and ch.speaker_of(U("x", r"\N[1]")) == ""
+    assert ch.parse_answer("Mia\tN/A\nKai\tnone\nAnn\tfemale", ["Mia", "Kai", "Ann"]) == {"Ann": ("f", "")}

@@ -92,8 +92,10 @@ class FontDialog(QDialog):
 
     def _busy(self, busy: bool) -> None:
         if self.replaceable:
-            for b in (self.choose_btn, self.find_btn, self.remove_btn, self.use_btn):
+            for b in (self.choose_btn, self.find_btn, self.remove_btn, self.use_btn, self.suggestions):
                 b.setEnabled(not busy)
+            if not busy:
+                self.remove_btn.setEnabled(bool(self.ws.replacement_font()))
 
     def refresh(self) -> None:
         self.status.setText("Checking the fonts…")
@@ -121,6 +123,10 @@ class FontDialog(QDialog):
             text = "No translations yet – nothing to check."
         elif not reports:
             text = "No font files found in the game (it may use fonts of the system)."
+        elif bad and getattr(self.ws.plugin, "font_fallback", False):
+            text = (f"{bad} font(s) lack characters of the translation ({len(needed):,} different characters "
+                    f"are used). This engine shows such characters in a font of the player's system: "
+                    f"they appear, but may look different from the rest of the text.")
         elif bad:
             text = (f"{bad} font(s) lack characters of the translation ({len(needed):,} different characters "
                     f"are used). Missing characters usually show as boxes or not at all.")

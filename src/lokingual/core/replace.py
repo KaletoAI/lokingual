@@ -4,12 +4,13 @@ Only finished translations (translated/reviewed) change; a change that would bre
 placeholders of its source or leave the translation empty is skipped."""
 from __future__ import annotations
 
+import copy
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Iterable
 
 from .masking import placeholders_ok
-from .memory import DONE, TranslationMemory
+from .memory import TranslationMemory
 
 SKIP_PLACEHOLDERS = "placeholders would no longer match the source"
 SKIP_EMPTY = "the translation would be empty"
@@ -21,6 +22,7 @@ class Change:
     old: str
     new: str
     skip: str = ""                 # why the change is not applied ("" = applied)
+    previous: dict | None = field(default=None, repr=False)   # the entry's "previous" before applying
 
 
 def compile_pattern(find: str, *, regex: bool = False, case: bool = False, whole_word: bool = False) -> re.Pattern:
@@ -77,10 +79,10 @@ def apply(memory: TranslationMemory, changes: Iterable[Change]) -> list[Change]:
         if c.skip:
             continue
         e = memory.get(c.source)
-        if not e or e.get("status") not in DONE or e.get("dst") != c.old:
-            continue
-        memory.edit_dst(c.source, c.new)
-        done.append(c)
+        prev = copy.deepcopy(e.get("previous")) if e else None
+        if memory.edit_dst(c.source, c.new, expected=c.old):
+            c.previous = prev
+            done.append(c)
     return done
 
 
@@ -88,8 +90,6 @@ def undo(memory: TranslationMemory, changes: Iterable[Change]) -> int:
     """Put back the old texts of applied ``changes`` where the translation is still the new text."""
     n = 0
     for c in changes:
-        e = memory.get(c.source)
-        if e and e.get("status") in DONE and e.get("dst") == c.new:
-            memory.edit_dst(c.source, c.old)
+        if memory.edit_dst(c.source, c.old, expected=c.new, previous=c.previous):
             n += 1
     return n

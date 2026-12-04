@@ -688,15 +688,18 @@ def _replacement_font(settings: dict | None) -> str:
 
 def _font_lines(target: str, rel: str) -> list[str]:
     q = python_string(rel)
-    return ([f"translate {target} python:"] + [f"    gui.{v} = {q}" for v in GUI_FONT_VARS]
+    # games made before Ren'Py 6.99.12 have no gui store: only set its variables where it exists
+    return ([f"translate {target} python:", '    _lokingual_gui = getattr(renpy.store, "gui", None)',
+             "    if _lokingual_gui is not None:"]
+            + [f"        _lokingual_gui.{v} = {q}" for v in GUI_FONT_VARS]
             + ["", f"translate {target} style default:", f"    font {q}", ""])
 
 
 def _same_file(a: str, b: str) -> bool:
     try:
-        if os.path.getsize(a) != os.path.getsize(b):
+        if os.path.getsize(long_path(a)) != os.path.getsize(long_path(b)):
             return False
-        with open(a, "rb") as fa, open(b, "rb") as fb:
+        with open(long_path(a), "rb") as fa, open(long_path(b), "rb") as fb:
             return hashlib.sha256(fa.read()).digest() == hashlib.sha256(fb.read()).digest()
     except OSError:
         return False
@@ -1118,8 +1121,8 @@ class RenPyPlugin(GamePlugin):
         os.makedirs(out_dir, exist_ok=True)
         for ext in FONT_REPLACE_EXTS:                  # our old copy (other font type, or none wanted)
             old = os.path.join(out_dir, FONT_NAME + ext)
-            if FONT_NAME + ext != font_name and os.path.isfile(old) and not os.path.islink(old):
-                os.remove(old)
+            if FONT_NAME + ext != font_name and os.path.isfile(long_path(old)) and not os.path.islink(old):
+                os.remove(long_path(old))
         if font:
             dst = os.path.join(out_dir, font_name)
             if os.path.islink(dst) or not inside(dst, root):

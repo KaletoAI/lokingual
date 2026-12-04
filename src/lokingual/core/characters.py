@@ -9,6 +9,9 @@ from typing import Callable, Iterable
 from . import masking
 from .units import TextUnit
 
+# RPG Maker escape codes in a name (colour, icon, actor name reference …)
+_CODES = re.compile(r"\\[A-Za-z]+\[[^\]]*\]|\\[A-Za-z{}!.|^<>$]")
+_GENDER_WORDS = {"m": "m", "male": "m", "f": "f", "female": "f", "n": "n", "neutral": "n"}
 SUGGEST_PER_REQUEST = 12        # characters per request
 EVIDENCE_LINES = 6              # lines per character (said by them / mentioning them)
 EVIDENCE_LINE_MAX = 160
@@ -27,7 +30,10 @@ def speaker_of(u: TextUnit) -> str:
     if not isinstance(name, str):
         nw = extra.get("name_window")
         name = nw.get("name") if isinstance(nw, dict) else None
-    return " ".join(name.split()) if isinstance(name, str) else ""
+    if not isinstance(name, str):
+        return ""
+    name = " ".join(_CODES.sub("", name).split())     # \C[2]Mia\C[0] -> Mia
+    return name if any(ch.isalpha() for ch in name) else ""
 
 
 def speaker_counts(units: Iterable[TextUnit]) -> list[tuple[str, int]]:
@@ -79,8 +85,8 @@ def parse_answer(answer: str, names: list[str]) -> dict[str, tuple[str, str]]:
         if len(parts) < 2:
             continue
         name = by_key.get(parts[0].lstrip("#").strip().casefold())
-        g = parts[1].lower()[:1]
-        if name and g in ("m", "f", "n") and name not in out:
+        g = _GENDER_WORDS.get(parts[1].lower().strip(" .*"))
+        if name and g and name not in out:
             out[name] = (g, parts[2] if len(parts) > 2 else "")
     return out
 

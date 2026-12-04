@@ -488,18 +488,14 @@ def unit_speakers(units) -> dict[str, str]:
     """source -> speaker name (``unit.extra["speaker"]`` or the name of an RPG Maker name window)
     for texts that always have the same speaker."""
     from .characters import speaker_of
-    out: dict[str, str] = {}
-    mixed: set[str] = set()
+    names: dict[str, str] = {}             # source -> its one speaker ("" = none / several)
     for u in units:
-        if not getattr(u, "translatable", True) or u.source in mixed:
+        if not getattr(u, "translatable", True):
             continue
         name = speaker_of(u)
-        if not name:
-            continue
-        if out.setdefault(u.source, name) != name:
-            mixed.add(u.source)
-            del out[u.source]
-    return out
+        if names.setdefault(u.source, name) != name:
+            names[u.source] = ""            # said by several people, or also without a known speaker
+    return {src: name for src, name in names.items() if name}
 
 
 def plan_batches(texts: list[str], token_budget: int, rules: RuleIndex | None = None,

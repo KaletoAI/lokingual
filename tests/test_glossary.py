@@ -62,3 +62,11 @@ def test_glossary_in_payload_and_apply(tmp_path):
     mem = TranslationMemory(str(tmp_path / "m.json"), "de")
     ans = f"{ids['Enter the Moon Temple.']}\tBetritt den Mondtempel.\n{ids['Hello.']}\tHallo."
     assert apply_response(b, ans, mem, "m") == (2, 0, 0)
+
+
+def test_longest_match_across_case_groups_and_markup():
+    gl = g.Glossary([g.Term("Fire Sword", "Flammenschwert", case=True), g.Term("Fire", "Feuer"),
+                     g.Term("color", "Farbe"), g.Term("s", "x")])
+    assert [t.term for t in gl.matches("The Fire Sword glows")] == ["Fire Sword"]
+    assert gl.problems("The Fire Sword glows", "Das Flammenschwert leuchtet") == []
+    assert gl.matches("{color=#f00}It's [PAWN_color] <color> red") == []

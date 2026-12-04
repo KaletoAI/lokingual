@@ -801,6 +801,7 @@ class RpgMakerPlugin(GamePlugin):
     languages = LANGUAGES
     multi_instance = True
     font_check = True
+    font_fallback = True          # MV/MZ draw text in a browser canvas: missing glyphs come from system fonts
 
     def __init__(self) -> None:
         self._settings: dict = {}

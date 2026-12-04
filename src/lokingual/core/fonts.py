@@ -1,5 +1,5 @@
 """Which characters a font has (its cmap), without third-party libraries: TrueType/OpenType
-(.ttf/.otf), collections (.ttc, all fonts united) and WOFF 1 (.woff). WOFF2 needs Brotli and is
+(.ttf/.otf), collections (.ttc: the first font, the one games load) and WOFF 1 (.woff). WOFF2 needs Brotli and is
 reported as unreadable.
 
 Used to check whether the fonts of a game can show the characters of the translations, and to
@@ -48,44 +48,65 @@ def _sfnt_tables(f: BinaryIO, base: int) -> dict[bytes, tuple[int, int]]:
     return out
 
 
+MAX_SUBTABLES = 16             # Unicode subtables looked at per font
+MAX_GROUPS = 200_000           # ranges read per subtable (real fonts: a few thousand)
+MAX_INDEXED = 0x10000          # codes looked up one by one per format-4 subtable (BMP size)
+
+
+def _set_of(ranges: list[tuple[int, int]]) -> set[int]:
+    """Code points of possibly overlapping ``(first, last)`` ranges: merged first, so a font
+    repeating huge ranges costs no more than one."""
+    out: set[int] = set()
+    last = -1
+    for s, e in sorted(ranges):
+        s = max(s, last + 1)
+        if s <= e:
+            out.update(range(s, e + 1))
+            last = e
+    return out
+
+
 def _parse_cmap(data: bytes) -> set[int]:
     if len(data) < 4:
         raise FontError("cmap too short")
     _ver, num = struct.unpack(">HH", data[:4])
-    cps: set[int] = set()
+    ranges: list[tuple[int, int]] = []
+    singles: set[int] = set()
     seen = set()
-    found = False
+    found = symbol = False
     for i in range(num):
-        if 4 + 8 * i + 8 > len(data):
+        if 4 + 8 * i + 8 > len(data) or len(seen) >= MAX_SUBTABLES:
             break
         pid, eid, off = struct.unpack(">HHI", data[4 + 8 * i:12 + 8 * i])
-        unicode_table = pid == 0 or (pid == 3 and eid in (1, 10)) or (pid == 3 and eid == 0)
+        unicode_table = pid == 0 or (pid == 3 and eid in (0, 1, 10))
         if not unicode_table or off in seen or off + 2 > len(data):
             continue
         seen.add(off)
         fmt = struct.unpack(">H", data[off:off + 2])[0]
         try:
             if fmt == 4:
-                cps |= _fmt4(data, off)
-            elif fmt == 12 or fmt == 13:
-                cps |= _fmt12(data, off)
+                _fmt4(data, off, ranges, singles)
+            elif fmt in (12, 13):
+                _fmt12(data, off, ranges)
             elif fmt == 6:
-                cps |= _fmt6(data, off)
+                singles |= _fmt6(data, off)
             elif fmt == 0:
-                cps |= {c for c in range(256) if data[off + 6 + c]}
+                singles |= {c for c in range(256) if data[off + 6 + c]}
             else:
                 continue
             found = True
+            symbol = symbol or (pid == 3 and eid == 0)
         except (struct.error, IndexError):
             continue
-        if pid == 3 and eid == 0:              # symbol font: codes live at U+F000–F0FF
-            cps |= {c - 0xF000 for c in cps if 0xF020 <= c <= 0xF0FF}
     if not found:
         raise FontError("no Unicode character map")
+    cps = _set_of(ranges) | singles
+    if symbol:                                 # symbol font: codes live at U+F000–F0FF
+        cps |= {c - 0xF000 for c in cps if 0xF020 <= c <= 0xF0FF}
     return cps
 
 
-def _fmt4(d: bytes, off: int) -> set[int]:
+def _fmt4(d: bytes, off: int, ranges: list, singles: set) -> None:
     seg2 = struct.unpack(">H", d[off + 6:off + 8])[0]
     n = seg2 // 2
     ends = struct.unpack(f">{n}H", d[off + 14:off + 14 + seg2])
@@ -93,40 +114,42 @@ def _fmt4(d: bytes, off: int) -> set[int]:
     starts = struct.unpack(f">{n}H", d[starts_off:starts_off + seg2])
     deltas = struct.unpack(f">{n}h", d[starts_off + seg2:starts_off + 2 * seg2])
     ro_off = starts_off + 2 * seg2
-    ranges = struct.unpack(f">{n}H", d[ro_off:ro_off + seg2])
-    out = set()
+    offsets = struct.unpack(f">{n}H", d[ro_off:ro_off + seg2])
+    budget = MAX_INDEXED
     for i in range(n):
         s, e = starts[i], ends[i]
-        if s == 0xFFFF:
+        if s == 0xFFFF or s > e:
             continue
-        if ranges[i] == 0:                    # glyph = code + delta: one code may map to glyph 0
-            out.update(range(s, e + 1))
+        if offsets[i] == 0:                    # glyph = code + delta: one code may map to glyph 0
             zero = (-deltas[i]) & 0xFFFF
             if s <= zero <= e:
-                out.discard(zero)
+                ranges += [(s, zero - 1), (zero + 1, e)]
+            else:
+                ranges.append((s, e))
             continue
+        budget -= e - s + 1
+        if budget < 0:
+            raise FontError("damaged character map")
         for c in range(s, e + 1):
-            p = ro_off + 2 * i + ranges[i] + 2 * (c - s)
+            p = ro_off + 2 * i + offsets[i] + 2 * (c - s)
             if p + 2 > len(d):
                 break
             glyph = struct.unpack(">H", d[p:p + 2])[0]
             if glyph and (glyph + deltas[i]) & 0xFFFF:
-                out.add(c)
-    return out
+                singles.add(c)
 
 
-def _fmt12(d: bytes, off: int) -> set[int]:
+def _fmt12(d: bytes, off: int, ranges: list) -> None:
     fmt = struct.unpack(">H", d[off:off + 2])[0]
     n = struct.unpack(">I", d[off + 12:off + 16])[0]
-    out = set()
-    for i in range(min(n, (len(d) - off - 16) // 12)):
+    n = min(n, (len(d) - off - 16) // 12)
+    if n > MAX_GROUPS:
+        raise FontError("damaged character map")
+    for i in range(n):
         s, e, g = struct.unpack(">III", d[off + 16 + 12 * i:off + 28 + 12 * i])
-        if e - s > 0x110000:
+        if s > e or s > 0x10FFFF or (fmt == 13 and g == 0):
             continue
-        if fmt == 13 and g == 0:
-            continue
-        out.update(range(s, min(e, 0x10FFFF) + 1))
-    return out
+        ranges.append((s, min(e, 0x10FFFF)))
 
 
 def _fmt6(d: bytes, off: int) -> set[int]:
@@ -176,11 +199,8 @@ def read_cmap(f: BinaryIO) -> set[int]:
         n = struct.unpack(">I", _read(f, 8, 4))[0]
         if not 0 < n <= 64:
             raise FontError("bad font collection")
-        offs = struct.unpack(f">{n}I", _read(f, 12, 4 * n))
-        out: set[int] = set()
-        for o in offs:
-            out |= _sfnt_cmap(f, o)
-        return out
+        # games and Ren'Py load the first font of a collection
+        return _sfnt_cmap(f, struct.unpack(">I", _read(f, 12, 4))[0])
     if magic == b"wOFF":
         return _woff_cmap(f)
     if magic == b"wOF2":

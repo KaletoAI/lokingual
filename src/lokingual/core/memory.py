@@ -1,6 +1,7 @@
 """Translation memory with per-string status and stale detection."""
 from __future__ import annotations
 
+import copy
 import json
 import os
 import sqlite3
@@ -21,6 +22,7 @@ STATUSES = (OPEN, TRANSLATED, REVIEWED, REFUSED, FAILED, STALE)
 TODO = frozenset({OPEN, FAILED, STALE, REFUSED})     # default selection of a translation run
 HUMAN, LEGACY = "human", "legacy"                      # "model" of reviewed / imported entries
 REUSE = "reuse"                                        # "model" of translations taken over from an equal string
+_KEEP = object()                                     # edit_dst: keep the old text as previous
 BLOCKED_PREFIX = "[blocked by content policy]"         # last_output of a content-filter block
 LAST_OUTPUT_MAX = 8000                                 # cap of last_output kept on failed/refused attempts
 LEGACY_LAST_OUTPUT_CUT = 500                           # older memories cut last_output at 500 chars
@@ -786,18 +788,28 @@ class TranslationMemory:
             self._dirty.add(h)
             self.rev += 1
 
-    def edit_dst(self, source: str, dst: str) -> bool:
+    def edit_dst(self, source: str, dst: str, expected: str | None = None,
+                 previous: object = _KEEP) -> bool:
         """Change the text of a finished translation (search & replace) without changing its
-        status or maker; the old text is kept as ``previous``. False if there is none."""
+        status or maker. Only when its text is still ``expected`` (if given). The old text becomes
+        ``previous``, unless ``previous`` is given: then that is stored (None = no previous;
+        an undo puts back what was there). False if nothing was changed."""
         with self._lock:
             h = text_hash(source)
             e = self.entries.get(h)
             if not e or e.get("status") not in DONE or not e.get("dst") or not dst:
                 return False
+            if expected is not None and e["dst"] != expected:
+                return False
             if e["dst"] == dst:
                 return True
-            e["previous"] = {"dst": e["dst"], "status": e["status"], "model": e.get("model", ""),
-                             "provider": e.get("provider", "")}
+            if previous is _KEEP:
+                e["previous"] = {"dst": e["dst"], "status": e["status"], "model": e.get("model", ""),
+                                 "provider": e.get("provider", "")}
+            elif previous:
+                e["previous"] = copy.deepcopy(previous)
+            else:
+                e.pop("previous", None)
             e.update(dst=dst, ts=time.time())
             e.pop("revalidated", None)
             _count(e)
