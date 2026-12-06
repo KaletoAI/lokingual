@@ -69,8 +69,8 @@ PARALLEL_TOOLTIP = (
 )
 RPM_TOOLTIP = (
     "The provider's limit of requests per minute: lokingual never sends more within any 60 seconds and "
-    "waits when the limit is reached (the wait shows in the log). Applies to all requests to this server, "
-    "also model tests. 0 = no limit."
+    "waits when the limit is reached (the wait shows in the log). All requests to this server count, "
+    "also those of model tests and of other provider entries for it. 0 = no limit."
 )
 API_CHOICES = (
     ("openai", "OpenAI-compatible"),
@@ -1316,6 +1316,7 @@ class ProvidersTab(QWidget):
         def run(log, should_stop):
             resolved_url, note = _llm.resolve_api_url(orig_url, key)
             client = _llm.make_client({**data, "url": resolved_url}, key)   # without the provider's current switches
+            _llm.attach_run(client, should_stop, log)
             res = reasoning.probe(client, model, language=language, log=log, should_stop=should_stop)
             return res, resolved_url, note
         job = Job(run, self)

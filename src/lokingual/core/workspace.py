@@ -437,6 +437,7 @@ class Workspace:
         if not info.model:
             raise WorkspaceError(f"Provider '{info.name}' has no model set.")
         client = _llm.make_client(self.cfg.provider(info.name), secrets.get_key(info.name))
+        _llm.attach_run(client, should_stop, log)
         return reasoning.probe(client, info.model, language=LANG_NAMES.get(self.lang, self.lang),
                                include_effort=include_effort, log=log, should_stop=should_stop)
 
@@ -779,6 +780,7 @@ class Workspace:
         if not info.model:
             raise WorkspaceError(f"Provider '{info.name}' has no model set. Choose one in the settings.")
         client = self._client(info.name)
+        _llm.attach_run(client, should_stop, log)
         units = [u for v in self.load_scan()[1].values() for u in v]
         log(f"[{info.model}] asking for the gender of {len(names)} character(s)")
         return _characters.suggest(lambda system, user: client.chat(info.model, system, user)[0],

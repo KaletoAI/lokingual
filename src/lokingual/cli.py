@@ -387,7 +387,7 @@ def _rpm(value: int | None):
         return _UNSET
     if isinstance(value, bool) or value < 0 or value > RPM_MAX:
         raise WorkspaceError(f"Give --rpm between 0 (no limit) and {RPM_MAX}.")
-    return value or _UNSET
+    return value or None                # 0: no limit (also on duplicate: not copied)
 
 
 def cmd_provider(cfg, a):
@@ -469,6 +469,7 @@ def cmd_provider(cfg, a):
                   f"if requests fail with 404, try {_llm.api_url_candidates(url)[1]}.")
         try:
             client = _llm.make_client({**p, "url": url}, key)
+            _llm.attach_run(client, None, print)
             res = reasoning.probe(client, p["model"], language=lang, include_effort=not a.no_effort, log=print)
         except AuthError as e:
             extra = f"\nKeyring error: {secrets.last_error}" if secrets.last_error else ""

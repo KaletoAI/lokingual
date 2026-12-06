@@ -410,42 +410,46 @@ class RunStopped(ProviderError):
 
 
 class RateLimiter:
-    """At most ``per_minute`` requests in any 60 seconds (sliding window), shared by all threads
-    and runs that use the same provider host (see ``rate_limiter``)."""
-    WINDOW = 60.0
+    """Requests in any 60 seconds (sliding window, plus a second of margin for network delays),
+    shared by all threads, runs and provider entries that use the same host (see ``rate_limiter``).
+    Every request counts; each caller waits for its own limit (``per_minute``; 0 = no limit)."""
+    WINDOW = 61.0
     ANNOUNCE_EVERY = 15.0           # one "waiting" log line per this many seconds, not one per thread
 
-    def __init__(self, per_minute: int, clock: Callable[[], float] = time.monotonic,
+    def __init__(self, per_minute: int = 0, clock: Callable[[], float] = time.monotonic,
                  sleep: Callable[[float], None] = time.sleep):
-        self.per_minute = max(1, int(per_minute))
+        self.per_minute = max(0, int(per_minute))
         self._clock, self._sleep = clock, sleep
         self._times: deque[float] = deque()
         self._lock = threading.Lock()
         self._announced = -1e18
 
     def acquire(self, should_stop: Callable[[], bool] | None = None,
-                on_wait: Callable[[float, int], None] | None = None) -> bool:
-        """Wait for a free slot and take it. False (no slot taken) when ``should_stop()`` turns
-        true while waiting. ``on_wait(seconds, per_minute)`` reports a wait of a second or more
-        (once per call, and once per ANNOUNCE_EVERY seconds over all threads)."""
+                on_wait: Callable[[float, int], None] | None = None, per_minute: int | None = None) -> bool:
+        """Wait until fewer than ``per_minute`` (default: the limiter's own) requests were sent
+        within the window, then count this one. With 0 the request is only counted. False (not
+        counted) when ``should_stop()`` turns true while waiting. ``on_wait(seconds, per_minute)``
+        reports a wait of a second or more (once per call, once per ANNOUNCE_EVERY s overall)."""
+        limit = self.per_minute if per_minute is None else max(0, int(per_minute))
         told = False
         while True:
             with self._lock:
                 now = self._clock()
                 while self._times and now - self._times[0] >= self.WINDOW:
                     self._times.popleft()
-                if len(self._times) < self.per_minute:
+                if not limit or len(self._times) < limit:
                     self._times.append(now)
                     return True
-                delay = self._times[0] + self.WINDOW - now
-                announce = not told and delay >= 1 and now - self._announced >= self.ANNOUNCE_EVERY
+                delay = self._times[len(self._times) - limit] + self.WINDOW - now
+                announce = (on_wait is not None and not told and delay >= 1
+                            and now - self._announced >= self.ANNOUNCE_EVERY)
                 if announce:
                     self._announced = now
             if should_stop is not None and should_stop():
                 return False
-            if announce and on_wait is not None:
+            if announce:
                 told = True
-                on_wait(delay, self.per_minute)
+                on_wait(delay, limit)
             self._sleep(min(max(delay, 0.01), 0.5))
 
 
@@ -453,32 +457,52 @@ _LIMITERS: dict[str, RateLimiter] = {}
 _LIMITERS_LOCK = threading.Lock()
 
 
-def rate_limiter(key: str, per_minute: int) -> RateLimiter:
-    """The shared limiter for ``key`` (the provider's host), set to ``per_minute``: requests sent
-    shortly before (an earlier run, a model test) still count."""
+def host_key(base_url: str) -> str:
+    """``host:port`` of a URL (default port filled in), the key of its shared limiter."""
+    u = urlsplit(base_url)
+    try:
+        port = u.port
+    except ValueError:
+        port = None
+    return f"{(u.hostname or '').lower()}:{port or (443 if u.scheme == 'https' else 80)}"
+
+
+def rate_limiter(key: str) -> RateLimiter:
+    """The shared request counter of ``key`` (``host_key``): requests sent shortly before (an
+    earlier run, a model test, another provider entry on the same server) still count."""
     with _LIMITERS_LOCK:
         lim = _LIMITERS.get(key)
         if lim is None:
-            lim = _LIMITERS[key] = RateLimiter(per_minute)
-        else:
-            lim.per_minute = max(1, int(per_minute))
+            lim = _LIMITERS[key] = RateLimiter()
         return lim
 
 
 class _Limited:
-    """Request limit of a client: ``limiter`` (None = no limit), and for the run that uses the
-    client ``should_stop`` (stops waiting) and ``on_wait`` (reports a wait)."""
+    """Request limit of a client: ``limiter`` (the host's counter; None = not counted), ``rpm``
+    (this client's limit; None = the limiter's own, 0 = count only), and for the run that uses
+    the client ``should_stop`` (stops waiting) and ``on_wait`` (reports a wait)."""
     limiter: RateLimiter | None = None
+    rpm: int | None = None
     should_stop: Callable[[], bool] | None = None
     on_wait: Callable[[float, int], None] | None = None
 
     def _wait_turn(self) -> None:
-        if self.limiter is not None and not self.limiter.acquire(self.should_stop, self.on_wait):
+        if self.limiter is not None and not self.limiter.acquire(self.should_stop, self.on_wait, self.rpm):
             raise RunStopped("stopped while waiting for the provider's request limit")
 
     def _keep_limits(self, other: _Limited) -> _Limited:
-        other.limiter, other.should_stop, other.on_wait = self.limiter, self.should_stop, self.on_wait
+        other.limiter, other.rpm = self.limiter, self.rpm
+        other.should_stop, other.on_wait = self.should_stop, self.on_wait
         return other
+
+
+def attach_run(client, should_stop: Callable[[], bool] | None, log: Callable[[str], None] | None) -> None:
+    """Let a run stop ``client``'s waits for the request limit and log them."""
+    if not isinstance(client, _Limited):
+        return
+    client.should_stop = should_stop
+    client.on_wait = None if log is None else (lambda sec, per_minute: log(
+        f"  waiting {math.ceil(sec)} s for the provider's request limit ({per_minute} per minute)"))
 
 
 class OpenAICompatible(_Limited):
@@ -702,7 +726,6 @@ def make_client(provider_cfg: dict, api_key: str = "", *, extra_body: dict | Non
             extra_body=extra_body,
             prompt_suffix=prompt_suffix,
         )
-    rpm = clean_rpm(pcfg.get("rpm"), None)
-    if rpm is not None:
-        client.limiter = rate_limiter(urlsplit(client.base_url).netloc.lower(), rpm)
+    client.limiter = rate_limiter(host_key(client.base_url))     # every request counts, limited or not
+    client.rpm = clean_rpm(pcfg.get("rpm"), 0)
     return client

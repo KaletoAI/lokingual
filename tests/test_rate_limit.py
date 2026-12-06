@@ -56,7 +56,7 @@ def test_limiter_reports_the_wait_once_and_stops_when_asked():
     waits = []
     assert lim.acquire(on_wait=lambda s, n: waits.append((round(s), n)))
     assert lim.acquire(on_wait=lambda s, n: waits.append((round(s), n)))
-    assert waits == [(60, 1)]
+    assert waits == [(61, 1)]                         # 60 s window + 1 s margin
     stop_at = clock.t + 5
     assert not lim.acquire(should_stop=lambda: clock.t >= stop_at)
     assert clock.t < stop_at + 1                      # gave up soon after the stop, no slot taken
@@ -85,17 +85,30 @@ def test_clean_rpm_and_provider_entry():
     assert "rpm" not in make_provider("https://x.invalid/v1", "m", rpm=0)
 
 
-def test_make_client_shares_the_limiter_per_url(monkeypatch):
+def test_make_client_counts_per_host_and_each_entry_waits_for_its_own_limit(monkeypatch):
     monkeypatch.setattr(llm, "_LIMITERS", {})
     a = llm.make_client({"url": "https://rpm.invalid/v1", "model": "m", "rpm": 10})
-    b = llm.make_client({"url": "https://rpm.invalid/v1", "model": "n", "rpm": 4, "api": "anthropic"})
-    assert llm.make_client({"url": "https://rpm.invalid/v1", "model": "m"}).limiter is None
-    assert a.limiter is b.limiter and a.limiter.per_minute == 4          # the latest setting counts
-    assert a.clone(prompt_suffix="/no_think").limiter is a.limiter
-    lim, _ = _limiter(1)
-    a.limiter = lim
+    b = llm.make_client({"url": "https://RPM.invalid:443/v1", "model": "n", "rpm": 4, "api": "anthropic"})
+    free = llm.make_client({"url": "https://rpm.invalid/v1", "model": "o"})
+    other = llm.make_client({"url": "https://other.invalid/v1", "model": "m", "rpm": 4})
+    assert a.limiter is b.limiter is free.limiter is not other.limiter
+    assert (a.rpm, b.rpm, free.rpm) == (10, 4, 0)
+    assert a.clone(prompt_suffix="/no_think").limiter is a.limiter and a.clone().rpm == 10
+    lim, clock = _limiter(0)
+    for c in (a, b, free):
+        c.limiter = lim
+    for _ in range(3):
+        free._wait_turn()                              # not limited, but counted
+    b._wait_turn()                                     # 4th request: still within b's 4
+    start = clock.t
+    b._wait_turn()                                     # 5th: b waits, a (10) does not
+    assert clock.t >= start + 61
+    start = clock.t
+    a._wait_turn()
+    assert clock.t == start
     a.should_stop = lambda: True
-    lim.acquire()
+    for _ in range(10):
+        lim.acquire()
     with pytest.raises(RunStopped):
         a.chat("m", "sys", "user")                     # stopped before anything is sent
 
@@ -123,6 +136,8 @@ def test_config_duplicate_and_cli_keep_rpm(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "rpm: 12" in next(ln for ln in out.splitlines() if " inf " in ln)
     assert "rpm" not in next(ln for ln in out.splitlines() if " free " in ln)
+    cli.main(["provider", "duplicate", "inf", "inf-free", "--model", "m3", "--rpm", "0"])
+    assert "rpm" not in Config(str(cfg_path)).provider("inf-free")
     with pytest.raises(SystemExit, match="rpm"):
         cli.main(["provider", "add", "bad", "https://x.invalid/v1", "--model", "m", "--rpm", "-1"])
 
@@ -225,3 +240,41 @@ def test_rate_limit_hint_for_one_request_at_a_time(tmp_path):
     translate(_units(2), TranslationMemory(str(tmp_path / "m.sqlite"), "de"), Busy(), ["m"],
               language="German", token_budget=10, log=logs.append)
     assert logs.count(RATE_LIMIT_HINT_ONE) == 1
+
+
+def test_parallel_run_error_stops_the_queued_requests(tmp_path):
+    import time
+    lim = RateLimiter(1)
+    lim.WINDOW = 30.0                                  # real time: queued requests would wait 30 s
+    prov = LimitedProvider(lim)
+    real_chat = prov.chat
+    t0 = time.monotonic()
+
+    def chat(model, system, user):
+        real_chat(model, system, user)
+        raise llm.AuthError("HTTP 401: invalid key")
+    prov.chat = chat
+    with pytest.raises(llm.AuthError):
+        translate(_units(6), TranslationMemory(str(tmp_path / "m.sqlite"), "de"), prov, ["m"],
+                  language="German", token_budget=10, log=lambda _: None, parallel=4)
+    assert prov.calls == 1                             # the 3 queued batches were not sent
+    assert time.monotonic() - t0 < 3
+
+
+def test_reasoning_probe_and_gender_suggestion_stop_while_waiting(monkeypatch):
+    from lokingual.core import reasoning
+    lim, clock = _limiter(1)
+    client = llm.make_client({"url": "https://rpm.invalid/v1", "model": "m", "rpm": 1})
+    client.limiter = lim
+    sent = []
+    monkeypatch.setattr(type(client), "_request", lambda self, path, body, timeout: sent.append(1) or {
+        "choices": [{"message": {"content": "Hallo"}}], "usage": {}})
+    logs = []
+    stop_at = clock.t + 3
+    llm.attach_run(client, lambda: clock.t >= stop_at, logs.append)
+    try:
+        reasoning.probe(client, "m", language="German", log=logs.append, should_stop=lambda: clock.t >= stop_at)
+    except llm.ProviderError:
+        pass
+    assert len(sent) == 1 and clock.t < stop_at + 5
+    assert any("request limit (1 per minute)" in ln for ln in logs)

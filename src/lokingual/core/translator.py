@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import math
 import re
+import threading
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from itertools import groupby
@@ -13,7 +14,8 @@ from typing import Callable
 
 from . import masking, refusal
 from .length import count_chars, is_too_long
-from .llm import AuthError, BadRequest, ContentBlocked, OpenAICompatible, ProviderError, RunStopped, Usage
+from .llm import (AuthError, BadRequest, ContentBlocked, OpenAICompatible, ProviderError, RunStopped, Usage,
+                  attach_run)
 from .memory import BLOCKED_PREFIX, FAILED, REFUSED, TRANSLATED, Selection, TranslationMemory
 from .rules import RuleIndex
 from .units import text_hash
@@ -747,10 +749,8 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
     too_long_set: set[str] = set()
     submitted_total = 0
     rate_limit_warned = False
-    if getattr(provider, "limiter", None) is not None:      # the provider's requests-per-minute limit
-        provider.should_stop = should_stop
-        provider.on_wait = lambda sec, per_minute: log(
-            f"  waiting {math.ceil(sec)} s for the provider's request limit ({per_minute} per minute)")
+    halt = threading.Event()        # parallel run ends (error, budget): queued requests stop waiting
+    attach_run(provider, lambda: halt.is_set() or should_stop(), log)
 
     def finish() -> RunStats:
         stats.refused_texts = [s for s, o in outcomes.items() if o == REFUSED]
@@ -924,6 +924,8 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
                             done_count += 1
                             _apply_ok(n, len(plan), len(batches), model, done_count, ok, ref, bad, usage, batch_over)
                             refill()
+                        if fatal_error is not None or stop_reason is not None:
+                            halt.set()
 
                     if fatal_error is not None:
                         memory.save()
