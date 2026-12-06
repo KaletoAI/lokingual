@@ -88,8 +88,11 @@ REFERENCE_LABEL = "Send the game's own translation as a hint"
 REFERENCE_TOOLTIP = ("The model gets the existing translation (e.g. English) of each text as context. "
                      "It can help with ambiguous texts, but such translations are sometimes poor – "
                      "the model is told to translate from the original.")
-WORD_WRAP_TOOLTIP = ("Lets the game wrap translated messages to the window width (needs a word-wrap "
-                     "plugin in the game, e.g. YEP_MessageCore). Applied when you deploy.")
+WORD_WRAP_TOOLTIP = ("How translated messages get their line breaks when you deploy. Auto: Lokingual breaks "
+                     "the lines to the length of the game's own message lines and splits a message that "
+                     "gets too long for the window. Game plugin: <WordWrap> for the game's message plugin "
+                     "(e.g. YEP_MessageCore) – other plugins of the game can switch it off. Off: the line "
+                     "breaks of the translation.")
 OBSOLETE_KEYS = ("models", "prices", "price_per_1k")      # old multi-model settings, dropped when saved
 NO_PROVIDERS_HINT = (
     "No provider yet. Press New to add one – for example Claude (https://api.anthropic.com), "
@@ -1795,14 +1798,14 @@ class GamesTab(QWidget):
             wrap_combo = QComboBox()
             wrap_info = game_word_wrap_info(plugin, install)
             if wrap_info is None:
-                auto_text = "Auto"
+                plugin_text = "Word wrap by the game's plugin"
             elif wrap_info:
-                auto_text = f"Auto – {wrap_info}"
+                plugin_text = f"Word wrap by the game's plugin ({wrap_info})"
             else:
-                auto_text = "Auto – no wrap plugin found (off)"
-            wrap_combo.addItem(auto_text, "auto")
-            wrap_combo.addItem("Word wrap (game plugin)", "wordwrap")
-            wrap_combo.addItem("Off – keep the original line breaks", "off")
+                plugin_text = "Word wrap by the game's plugin (none found)"
+            wrap_combo.addItem("Auto – Lokingual breaks the lines", "auto")
+            wrap_combo.addItem(plugin_text, "wordwrap")
+            wrap_combo.addItem("Off – keep the translation's line breaks", "off")
             stored_wrap = self._entry(gid).get("word_wrap")
             idx = wrap_combo.findData(stored_wrap) if isinstance(stored_wrap, str) else -1
             wrap_combo.setCurrentIndex(idx if idx >= 0 else 0)

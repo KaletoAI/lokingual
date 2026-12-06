@@ -2145,8 +2145,8 @@ def test_word_wrap_plugin_and_info(tmp_path, capsys):
 
 def test_word_wrap_build_inplace_mv(tmp_path):
     no_plugin_warning = (
-        "Word wrap requested, but no word-wrap plugin "
-        "(YEP_MessageCore / VisuMZ_1_MessageCore) is active; messages keep their line breaks."
+        "Word wrap by the game's plugin requested, but no word-wrap plugin "
+        "(YEP_MessageCore / VisuMZ_1_MessageCore) is active; Lokingual breaks the lines itself."
     )
     events = [
         _cmd(101, "", 0, 0, 2),
@@ -2210,9 +2210,15 @@ def test_word_wrap_build_inplace_mv(tmp_path):
     mods_yep = {m.mod_id: m for m in p.list_mods(inst_yep, {})}
     units_yep = {mid: p.extract(inst_yep, m) for mid, m in mods_yep.items()}
 
-    # auto with YEP -> single 401 line with <WordWrap>; scroll 105/405 & choice 102/402 unchanged
+    # auto with YEP -> Lokingual breaks the lines itself (no <WordWrap>: game plugins can switch the
+    # plugin's wrap off); too few messages to measure the width here, so the lines stay
     res_auto_yep = p.build(inst_yep, units_yep, mods_yep, mem, "de", {})
     assert res_auto_yep.warnings == []
+    cmd_auto = json.loads((root_yep / "data" / "Map001.json").read_text(encoding="utf-8"))["events"][1]["pages"][0]["list"]
+    assert [c["parameters"][0] for c in cmd_auto if c["code"] == 401] == [
+        r"\n<Anna>Erste Zeile", "Zweite Zeile", "", "Dritter Absatz"]
+    res_ww = p.build(inst_yep, units_yep, mods_yep, mem, "de", {"word_wrap": "wordwrap"})
+    assert res_ww.warnings == []
     cmd_yep = json.loads((root_yep / "data" / "Map001.json").read_text(encoding="utf-8"))["events"][1]["pages"][0]["list"]
     assert [c["parameters"][0] for c in cmd_yep if c["code"] == 401] == [
         r"\n<Anna>Erste Zeile Zweite Zeile<br><br>Dritter Absatz<WordWrap>"
@@ -2248,19 +2254,18 @@ def test_word_wrap_build_inplace_mv(tmp_path):
         "Dritter Absatz",
     ]
 
-    # unknown setting with YEP -> behaves like auto (wrapped) + warning
+    # unknown setting with YEP -> behaves like auto + warning
     res_unk_yep = p.build(inst_yep, units_yep, mods_yep, mem, "de", {"word_wrap": "bogus"})
     assert len(res_unk_yep.warnings) == 1
     cmd_unk_yep = json.loads((root_yep / "data" / "Map001.json").read_text(encoding="utf-8"))["events"][1]["pages"][0]["list"]
     assert [c["parameters"][0] for c in cmd_unk_yep if c["code"] == 401] == [
-        r"\n<Anna>Erste Zeile Zweite Zeile<br><br>Dritter Absatz<WordWrap>"
-    ]
+        r"\n<Anna>Erste Zeile", "Zweite Zeile", "", "Dritter Absatz"]
 
 
 def test_word_wrap_build_srd(tmp_path):
     no_plugin_warning = (
-        "Word wrap requested, but no word-wrap plugin "
-        "(YEP_MessageCore / VisuMZ_1_MessageCore) is active; messages keep their line breaks."
+        "Word wrap by the game's plugin requested, but no word-wrap plugin "
+        "(YEP_MessageCore / VisuMZ_1_MessageCore) is active; Lokingual breaks the lines itself."
     )
     mem = TranslationMemory(str(tmp_path / "srd_wrap_mem.json"), "de")
     mem.set("z1\nz2", "Zeile 1\nZeile 2\n\nAbsatz 2", TRANSLATED)
@@ -2294,9 +2299,13 @@ def test_word_wrap_build_srd(tmp_path):
     mods_yep = {m.mod_id: m for m in p.list_mods(inst_yep, {})}
     units_yep = {mid: p.extract(inst_yep, m) for mid, m in mods_yep.items()}
 
-    # auto with YEP -> message wrapped with <WordWrap>; scroll & choice unchanged
+    # auto with YEP -> Lokingual's own breaks (too few messages to measure: lines stay)
     res_auto_yep = p.build(inst_yep, units_yep, mods_yep, mem, "de", {})
     assert res_auto_yep.warnings == []
+    trans_auto = json.loads((root_yep / "data" / "Translations.json").read_text(encoding="utf-8"))
+    assert trans_auto["msg"]["z1\nz2"]["Deutsch"] == "Zeile 1\nZeile 2\n\nAbsatz 2"
+    # word wrap by the plugin: <WordWrap>; scroll & choice unchanged
+    p.build(inst_yep, units_yep, mods_yep, mem, "de", {"word_wrap": "wordwrap"})
     trans_yep = json.loads((root_yep / "data" / "Translations.json").read_text(encoding="utf-8"))
     assert trans_yep["msg"]["z1\nz2"]["Deutsch"] == "Zeile 1 Zeile 2<br><br>Absatz 2<WordWrap>"
     assert trans_yep["msg"]["Древняя летопись\nвторая строка"]["Deutsch"] == "Alte Chronik\nzweite Zeile"
@@ -2319,11 +2328,11 @@ def test_word_wrap_build_srd(tmp_path):
     trans_ww_yep = json.loads((root_yep / "data" / "Translations.json").read_text(encoding="utf-8"))
     assert trans_ww_yep["msg"]["z1\nz2"]["Deutsch"] == "Zeile 1 Zeile 2<br><br>Absatz 2<WordWrap>"
 
-    # unknown setting with YEP -> wrapped (like auto) + warning
+    # unknown setting with YEP -> like auto + warning
     res_unk_yep = p.build(inst_yep, units_yep, mods_yep, mem, "de", {"word_wrap": "bogus"})
     assert len(res_unk_yep.warnings) == 1
     trans_unk_yep = json.loads((root_yep / "data" / "Translations.json").read_text(encoding="utf-8"))
-    assert trans_unk_yep["msg"]["z1\nz2"]["Deutsch"] == "Zeile 1 Zeile 2<br><br>Absatz 2<WordWrap>"
+    assert trans_unk_yep["msg"]["z1\nz2"]["Deutsch"] == "Zeile 1\nZeile 2\n\nAbsatz 2"
 
 
 # ----------------------------------------- 10. Name windows & speaker_name
@@ -2582,7 +2591,7 @@ def test_build_name_windows_inplace_and_srd(tmp_path):
 
     # With YEP_MessageCore active -> <WordWrap> at the end, rendered name window at the beginning
     _write_plugins_js(root_ip, [("YEP_MessageCore", True)])
-    res_ip_ww = p.build(inst_ip, units_ip, mods_ip, mem, "de", {})
+    res_ip_ww = p.build(inst_ip, units_ip, mods_ip, mem, "de", {"word_wrap": "wordwrap"})
     assert res_ip_ww.entries == 2
     cmd_ip_ww = json.loads((root_ip / "data" / "Map001.json").read_text(encoding="utf-8"))["events"][1]["pages"][0]["list"]
     assert cmd_ip_ww[1] == _cmd(
@@ -2642,8 +2651,8 @@ def test_build_name_windows_inplace_and_srd(tmp_path):
         "text": {"ts_1": "\x1bnr<\x1bc[30]Noemi>Hallo aus dem Store!"}
     }
 
-    # WordWrap auto (YEP active) -> name window at start, <WordWrap> at end
-    res_srd_ww = p.build(inst_srd, units_srd, mods_srd, mem, "de", {})
+    # Word wrap by the plugin (YEP active) -> name window at start, <WordWrap> at end
+    res_srd_ww = p.build(inst_srd, units_srd, mods_srd, mem, "de", {"word_wrap": "wordwrap"})
     assert res_srd_ww.entries == 3
     trans_ww = json.loads((root_srd / "data" / "Translations.json").read_text(encoding="utf-8"))
     assert trans_ww["msg"][k_noemi]["Deutsch"] == (

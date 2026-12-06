@@ -36,6 +36,7 @@ from .srd import (
     update_plugins_js,
 )
 from .textstore import parse_textstore
+from .wrap import DEFAULT_ROWS, line_width, pages, wrap_lines
 
 __all__ = [
     "LANGUAGES",
@@ -456,8 +457,8 @@ def _srd_config(install: GameInstall) -> SrdConfig:
 
 WORD_WRAP_PLUGINS: tuple[str, ...] = ("YEP_MessageCore", "VisuMZ_1_MessageCore")
 _NO_WRAP_PLUGIN_WARNING = (
-    "Word wrap requested, but no word-wrap plugin "
-    "(YEP_MessageCore / VisuMZ_1_MessageCore) is active; messages keep their line breaks."
+    "Word wrap by the game's plugin requested, but no word-wrap plugin "
+    "(YEP_MessageCore / VisuMZ_1_MessageCore) is active; Lokingual breaks the lines itself."
 )
 
 
@@ -476,21 +477,77 @@ def word_wrap_plugin(root: str | os.PathLike[str]) -> str:
     return ""
 
 
-def _resolve_word_wrap(root: str, settings: dict) -> tuple[bool, list[str]]:
+def _resolve_word_wrap(root: str, settings: dict) -> tuple[str, list[str]]:
+    """How messages get their line breaks: "lokingual" (default: the deploy breaks them to the
+    game's line width), "plugin" (``<WordWrap>`` for the game's message plugin) or "off"."""
     mode = settings.get("word_wrap", "auto")
-    plugin_name = word_wrap_plugin(root)
     warnings: list[str] = []
     if mode == "off":
-        return False, warnings
+        return "off", warnings
     if mode == "auto":
-        return bool(plugin_name), warnings
+        return "lokingual", warnings
     if mode == "wordwrap":
-        if plugin_name:
-            return True, warnings
+        if word_wrap_plugin(root):
+            return "plugin", warnings
         warnings.append(_NO_WRAP_PLUGIN_WARNING)
-        return False, warnings
+        return "lokingual", warnings
     warnings.append(f"Unknown word_wrap setting {mode!r}; using 'auto'.")
-    return bool(plugin_name), warnings
+    return "lokingual", warnings
+
+
+def _message_rows(root: str) -> int:
+    """Lines a message window shows: YEP_MessageCore's "Message Rows", else RPG Maker's 4."""
+    obj = active_plugins(_peek_optional(root, "js/plugins.js")).get("YEP_MessageCore")
+    params = obj.get("parameters") if isinstance(obj, dict) else None
+    try:
+        rows = int(str((params or {}).get("Message Rows", "")).strip())
+    except ValueError:
+        return DEFAULT_ROWS
+    return rows if 1 <= rows <= 20 else DEFAULT_ROWS
+
+
+def _actor_names(root: str) -> dict[int, str]:
+    try:
+        actors = json.loads((_peek_optional(root, "data/Actors.json") or b"[]").decode("utf-8-sig"))
+    except ValueError:
+        return {}
+    return {a["id"]: a["name"] for a in actors if isinstance(a, dict) and isinstance(a.get("id"), int)
+            and isinstance(a.get("name"), str)} if isinstance(actors, list) else {}
+
+
+class _Wrapper:
+    """Line breaks of translated messages for one deploy (see ``_resolve_word_wrap``)."""
+
+    def __init__(self, mode: str, width: int | None = None, rows: int = DEFAULT_ROWS,
+                 names: dict[int, str] | None = None):
+        self.mode, self.width, self.rows, self.names = mode, width, rows, names or {}
+
+    @classmethod
+    def for_game(cls, root: str, settings: dict, units: dict[str, list[TextUnit]]) -> tuple[_Wrapper, list[str]]:
+        mode, warnings = _resolve_word_wrap(root, settings)
+        if mode != "lokingual":
+            return cls(mode), warnings
+        names = _actor_names(root)
+        width = line_width((decode(u.source) for us in units.values() for u in us if u.kind == "message"), names)
+        if width is None:                    # too few messages to measure: keep the translation's breaks
+            return cls("off"), warnings
+        return cls(mode, width, _message_rows(root), names), warnings
+
+    def messages(self, dst: str) -> list[list[str]]:
+        """The 401 lines of each message that shows ``dst`` (more than one when it is too long)."""
+        if self.mode == "plugin":
+            return [[wrap_message(dst)]]
+        if self.mode == "lokingual" and self.width:
+            return pages(wrap_lines(dst, self.width, self.names), self.rows)
+        return [dst.split("\n")]
+
+    def text(self, dst: str) -> str:
+        """``dst`` as one string (SRD translation file: a message cannot be split there)."""
+        if self.mode == "plugin":
+            return wrap_message(dst)
+        if self.mode == "lokingual" and self.width:
+            return "\n".join(wrap_lines(dst, self.width, self.names))
+        return dst
 
 
 def source_languages(install: GameInstall) -> list[str]:
@@ -1779,7 +1836,7 @@ class RpgMakerPlugin(GamePlugin):
             if not isinstance(trans_data.get(section), dict):
                 trans_data[section] = {}
 
-        use_word_wrap, warnings = _resolve_word_wrap(root, settings)
+        wrapper, warnings = _Wrapper.for_game(root, settings, units)
         srd_json_changed = False
         db_edits: dict[str, dict[int, dict[str, str]]] = {}
         ts_edits: dict[str, dict[str, str]] = {}
@@ -1803,7 +1860,7 @@ class RpgMakerPlugin(GamePlugin):
                         continue
                     entry = trans_data["msg"].setdefault(srd_key, {})
                     if isinstance(entry, dict):
-                        entry[target_name] = wrap_message(dst) if (use_word_wrap and u.kind == "message") else dst
+                        entry[target_name] = wrapper.text(dst) if u.kind == "message" else dst
                         srd_json_changed = True
                         if ("msg", srd_key) not in seen_srd:
                             seen_srd.add(("msg", srd_key))
@@ -2011,7 +2068,7 @@ class RpgMakerPlugin(GamePlugin):
         settings: dict,
     ) -> BuildResult:
         root = install.path
-        use_word_wrap, warnings = _resolve_word_wrap(root, settings)
+        wrapper, warnings = _Wrapper.for_game(root, settings, units)
         per_file: dict[str, list[tuple[str, TextUnit, str]]] = {}
 
         for mod_id, mod_units in units.items():
@@ -2042,7 +2099,7 @@ class RpgMakerPlugin(GamePlugin):
             elif fname in DB_FILES and isinstance(data, list):
                 self._apply_inplace_db(data, edits, counts_by_mod)
             else:
-                self._apply_inplace_events(fname, data, edits, counts_by_mod, word_wrap=use_word_wrap)
+                self._apply_inplace_events(fname, data, edits, counts_by_mod, wrapper=wrapper)
             if sum(counts_by_mod.values()) > before:
                 _write_compact_json_with_backup(root, rel_file, data, files, created)
                 written_rels.add(rel_file)
@@ -2224,7 +2281,7 @@ class RpgMakerPlugin(GamePlugin):
         edits: list[tuple[str, TextUnit, str]],
         counts: dict[str, int],
         *,
-        word_wrap: bool = False,
+        wrapper: _Wrapper | None = None,
     ) -> None:
         grouped: dict[tuple, dict[int, list[tuple[str, TextUnit, str, str]]]] = {}
         for mod_id, u, dst in edits:
@@ -2277,15 +2334,16 @@ class RpgMakerPlugin(GamePlugin):
                             if end_ci > ci + 1 and isinstance(cmd_list[ci + 1], dict)
                             else cmd.get("indent", 0)
                         )
-                        out_lines = (
-                            [wrap_message(dst)]
-                            if (word_wrap and u.kind == "message" and code == 101)
-                            else dst.split("\n")
-                        )
-                        cmd_list[ci + 1 : end_ci] = [
-                            {"code": line_code, "indent": indent, "parameters": [line]}
-                            for line in out_lines
-                        ]
+                        if wrapper is not None and u.kind == "message" and code == 101:
+                            msgs = wrapper.messages(dst)
+                        else:
+                            msgs = [dst.split("\n")]
+                        new_cmds = [{"code": line_code, "indent": indent, "parameters": [line]} for line in msgs[0]]
+                        for more in msgs[1:]:          # too long for one window: more messages, same settings
+                            new_cmds.append({"code": 101, "indent": cmd.get("indent", 0),
+                                             "parameters": cmd.get("parameters")})
+                            new_cmds += [{"code": line_code, "indent": indent, "parameters": [line]} for line in more]
+                        cmd_list[ci + 1 : end_ci] = new_cmds
                         counts[mod_id] = counts.get(mod_id, 0) + 1
                     elif u.kind == "choice" and sub.startswith("c") and code == 102:
                         try:

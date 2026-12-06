@@ -139,10 +139,7 @@ def test_settings_dialog_word_wrap_visibility_texts_preselection_and_round_trip(
     assert gid_nowrap not in combos
     assert "nowrapsingle" not in combos
 
-    expected_tooltip = (
-        "Lets the game wrap translated messages to the window width (needs a word-wrap "
-        "plugin in the game, e.g. YEP_MessageCore). Applied when you deploy."
-    )
+    expected_tooltip = sd.WORD_WRAP_TOOLTIP
     yep_combo = combos[gid_yep]
     form = dlg.games_tab.boxes[gid_yep].layout()
     assert isinstance(form, QFormLayout)
@@ -151,13 +148,13 @@ def test_settings_dialog_word_wrap_visibility_texts_preselection_and_round_trip(
 
     # Texts and item data for detected plugin, no plugin found, hook raising, and missing install
     assert _combo_items(yep_combo) == [
-        ("auto", "Auto – YEP_MessageCore"),
-        ("wordwrap", "Word wrap (game plugin)"),
-        ("off", "Off – keep the original line breaks"),
+        ("auto", "Auto – Lokingual breaks the lines"),
+        ("wordwrap", "Word wrap by the game's plugin (YEP_MessageCore)"),
+        ("off", "Off – keep the translation's line breaks"),
     ]
-    assert _combo_items(combos[gid_none])[0] == ("auto", "Auto – no wrap plugin found (off)")
-    assert _combo_items(combos[gid_err])[0] == ("auto", "Auto")
-    assert _combo_items(combos[gid_missing])[0] == ("auto", "Auto")
+    assert _combo_items(combos[gid_none])[1] == ("wordwrap", "Word wrap by the game's plugin (none found)")
+    assert _combo_items(combos[gid_err])[1] == ("wordwrap", "Word wrap by the game's plugin")
+    assert _combo_items(combos[gid_missing])[1] == ("wordwrap", "Word wrap by the game's plugin")
 
     # Preselection: missing -> auto, unknown -> auto
     assert yep_combo.currentData() == "auto"
