@@ -2787,3 +2787,60 @@ def test_name_window_escaped_backslash_codes_are_not_part_of_the_name():
     assert name == "Лира"
     assert rest == "Вот."
     assert render_name_window(prefix, name, "Lira") == "\\nr<\\\\c[30]Lira\\\\c[0]>"
+
+
+def test_variable_texts_from_control_variables(tmp_path):
+    """Control Variables with a script that is only a string, into a variable shown via \\V[n]
+    (status screens, name boxes) that no script reads."""
+    from lokingual.plugins.rpgmaker import js_string, js_string_literal
+    assert js_string_literal('"Bather: Assaulted."') == "Bather: Assaulted."
+    assert js_string_literal("'it\\'s';") == "it's"
+    assert js_string_literal('"\\x41\\u{1F600}"') == "A\U0001F600"
+    assert js_string_literal('"\\ud83d\\ude00"') == "\U0001F600"
+    assert js_string_literal('"\\ud83d"') == "\ufffd"                 # lone surrogate: no crash
+    assert js_string_literal('"a" + "b"') is None
+    assert js_string("a\u2028b") == '"a\\u2028b"'
+    events = [
+        _cmd(122, 126, 126, 0, 4, '"Bather: Assaulted while being scrubbed."'),
+        _cmd(122, 127, 127, 0, 4, '"Mode A"'),          # read by a condition: stays
+        _cmd(111, 12, '$gameVariables.value(127) === "Mode A"'),
+        _cmd(122, 128, 128, 0, 4, '"42"'),              # no letters
+        _cmd(122, 129, 129, 0, 4, '"Hidden"'),          # never shown: maybe a file name
+        _cmd(101, "", 0, 0, 2), _cmd(401, "\\V[126] \\V[127] \\V[128]"),
+    ]
+    root = _make_plain_mv_game(tmp_path, events)
+    p = RpgMakerPlugin()
+    inst = p.detect({"game_path": str(root)})[0]
+    mods = {m.mod_id: m for m in p.list_mods(inst, {})}
+    units = {mid: p.extract(inst, m) for mid, m in mods.items()}
+    var = [u for us in units.values() for u in us if u.kind == "variable"]
+    assert [u.source for u in var] == ["Bather: Assaulted while being scrubbed."]
+    mem = TranslationMemory(str(tmp_path / "m.sqlite"), "de")
+    mem.set(var[0].source, 'Bader: Beim "Schrubben" belästigt.', TRANSLATED)
+    for _ in range(2):                                  # a redeploy gives the same result
+        p.build(inst, units, mods, mem, "de", {})
+        cmds = json.loads((root / "data" / "Map001.json").read_text(encoding="utf-8"))["events"][1]["pages"][0]["list"]
+        assert cmds[0]["parameters"][4] == '"Bader: Beim \\"Schrubben\\" belästigt."'
+        assert cmds[1]["parameters"][4] == '"Mode A"'
+    again = {mid: p.extract(inst, m) for mid, m in mods.items()}
+    assert [u.source for us in again.values() for u in us if u.kind == "variable"] == [var[0].source]
+
+
+def test_read_variable_pattern():
+    from lokingual.plugins.rpgmaker import _READ_VAR_RE
+    found = lambda t: [m.group(1) or m.group(2) for m in _READ_VAR_RE.finditer(t)]
+    assert found(r"\N<\v[18]>") == [] and found(r"\\N<\\v[18]>") == []     # shown, not read
+    assert found("a.atk + v[18] * 2") == ["18"]
+    assert found("$gameVariables.value(5) + $gameVariables._data[6]") == ["5", "6"]
+
+
+def test_plugin_parameter_showing_a_variable(tmp_path):
+    events = [_cmd(122, 34, 34, 0, 4, '"[Find a home]"'), _cmd(122, 35, 35, 0, 4, '"Secret"')]
+    root = _make_plain_mv_game(tmp_path, events)
+    plugin = {"name": "TMMenuLabel", "status": True, "description": "",
+              "parameters": {"value": "$gameVariables.value(34)   // shown", "check": "$gameVariables.value(35) === 'x'"}}
+    (root / "js" / "plugins.js").write_text("var $plugins =\n[\n" + json.dumps(plugin, ensure_ascii=False) + "\n];\n", encoding="utf-8")
+    p = RpgMakerPlugin()
+    inst = p.detect({"game_path": str(root)})[0]
+    units = [u for m in p.list_mods(inst, {}) for u in p.extract(inst, m)]
+    assert [u.source for u in units if u.kind == "variable"] == ["[Find a home]"]

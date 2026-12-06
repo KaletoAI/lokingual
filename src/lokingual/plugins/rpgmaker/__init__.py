@@ -35,7 +35,7 @@ from .srd import (
     render_overlay_js,
     update_plugins_js,
 )
-from .textstore import parse_textstore
+from .textstore import js_unescape, parse_textstore
 from .wrap import DEFAULT_ROWS, face_width, line_width, pages, wrap_lines
 
 __all__ = [
@@ -585,6 +585,90 @@ class _Wrapper:
         if self.mode == "lokingual" and self.width:
             return "\n".join(wrap_lines(dst, self.face if face else self.width, self.names))
         return dst
+
+
+_JS_STRING_RE = re.compile(r"""^\s*(?:"((?:[^"\\\r\n]|\\.)*)"|'((?:[^'\\\r\n]|\\.)*)')\s*;?\s*$""")
+_SHOWN_VAR_RE = re.compile(r"\\+[Vv]\[(\d+)\]")
+# a plugin parameter that is nothing but the variable's value (TMMenuLabel and the like): shown
+_PARAM_VALUE_RE = re.compile(r'"\s*\$gameVariables\s*\.\s*value\s*\(\s*(\d+)\s*\)\s*;?\s*(?://[^"\\]*)?"')
+# a script that reads a variable: $gameVariables.value(n), $gameVariables._data[n], v[n] (formulas)
+_READ_VAR_RE = re.compile(r"\$gameVariables\s*\.\s*(?:value\s*\(|_data\s*\[)\s*(\d+)\s*[)\]]|(?<![\\\w$.])v\s*\[\s*(\d+)\s*\]")
+
+
+def js_string_literal(script: str) -> str | None:
+    """The text of a script that is nothing but one JavaScript string literal ("…" or '…'), else None."""
+    m = _JS_STRING_RE.match(script) if isinstance(script, str) else None
+    if m is None:
+        return None
+    text = js_unescape(m.group(1) if m.group(1) is not None else m.group(2))
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:               # a lone surrogate escape: not a usable text
+        return None
+    return text
+
+
+def js_string(text: str) -> str:
+    """``text`` as a JavaScript string literal (valid in pre-ES2019 engines too)."""
+    return json.dumps(text, ensure_ascii=False).replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+
+
+def _event_lists(root: str) -> Iterator[list]:
+    for rel in [f"data/{f}" for f in _map_files(root)] + ["data/CommonEvents.json", "data/Troops.json"]:
+        try:
+            data = _read_json(root, rel)
+        except (OSError, ValueError):
+            continue
+        stack = [data]
+        while stack:
+            o = stack.pop()
+            if isinstance(o, dict):
+                if isinstance(o.get("list"), list):
+                    yield o["list"]
+                stack.extend(v for v in o.values() if isinstance(v, (dict, list)))
+            elif isinstance(o, list):
+                stack.extend(v for v in o if isinstance(v, (dict, list)))
+
+
+def _shown_text_variables(root: str) -> set[int]:
+    """Variables that hold a text to show: written as ``\\V[n]`` somewhere (messages, database,
+    plugin parameters, plugin code) and read by no script ($gameVariables.value(n) …) – a script
+    that reads it might compare the text, and a translation would break that."""
+    shown: set[int] = set()
+    read: set[int] = set()
+
+    def scan(text: str) -> None:
+        shown.update(int(n) for n in _SHOWN_VAR_RE.findall(text))
+        for m in _READ_VAR_RE.finditer(text):
+            read.add(int(m.group(1) or m.group(2)))
+
+    data_dir = os.path.join(root, "data")
+    try:
+        names = sorted(f for f in os.listdir(data_dir) if f.lower().endswith(".json"))
+    except OSError:
+        names = []
+    for name in names:
+        try:
+            scan(json.dumps(_read_json(root, f"data/{name}"), ensure_ascii=False))
+        except (OSError, ValueError):
+            pass
+    for sub in ("js", os.path.join("js", "plugins")):
+        try:
+            files = sorted(os.listdir(os.path.join(root, sub)))
+        except OSError:
+            continue
+        for name in files:
+            if name.endswith(".js"):
+                try:
+                    with open(os.path.join(root, sub, name), encoding="utf-8", errors="replace") as f:
+                        text = f.read()
+                except OSError:
+                    continue
+                if sub == "js" and name == "plugins.js":
+                    shown.update(int(n) for n in _PARAM_VALUE_RE.findall(text))
+                    text = _PARAM_VALUE_RE.sub('""', text)
+                scan(text)
+    return shown - read
 
 
 def source_languages(install: GameInstall) -> list[str]:
@@ -1207,6 +1291,7 @@ class RpgMakerPlugin(GamePlugin):
         chosen_lang: str,
         has_en_ref: bool,
         srd_trans: dict[str, dict],
+        text_vars: set[int] | None = None,
     ) -> Iterator[TextUnit]:
         msg_table = srd_trans["msg"]
         cmd_table = srd_trans["cmd"]
@@ -1283,6 +1368,22 @@ class RpgMakerPlugin(GamePlugin):
                 ci = end_ci
                 continue
 
+            if code == 122 and text_vars and not srd_active and len(params) > 4 and params[3] == 4:
+                # "Control Variables" with a script that is only a string, into variables the game
+                # shows through \V[n] (status screens, name boxes …) and no script reads
+                literal = js_string_literal(params[4])
+                ids = range(params[0], params[1] + 1) if isinstance(params[0], int) and isinstance(params[1], int) else ()
+                if literal and re.search(r"[^\W\d_]", literal) and ids and all(i in text_vars for i in ids):
+                    u_var = self._make_unit(
+                        mod_id, "variable", f"{key_prefix}/i{ci}/var", literal,
+                        "Text stored in a game variable and shown through \\V[n] (status screen, name box …)",
+                        rel_file, orig_lang, chosen_lang, False,
+                    )
+                    if u_var is not None:
+                        yield u_var
+                ci += 1
+                continue
+
             if code == 102:
                 choices = params[0] if params and isinstance(params[0], list) else []
                 for c_idx, ch in enumerate(choices):
@@ -1315,6 +1416,7 @@ class RpgMakerPlugin(GamePlugin):
         srd_trans = _load_srd_translations(root) if (srd_active and (chosen_lang != orig_lang or has_en_ref)) else {
             "msg": {}, "cmd": {}, "terms": {}, "custom": {}
         }
+        text_vars = None if srd_active else _shown_text_variables(root)
 
         for fname in _map_files(root):
             rel = f"data/{fname}"
@@ -1338,7 +1440,7 @@ class RpgMakerPlugin(GamePlugin):
                     if isinstance(cmd_list, list):
                         yield from self._iter_event_list(
                             cmd_list, mod_id, f"{fname}/e{ei}/p{pi}", rel,
-                            is_mz, srd_active, orig_lang, chosen_lang, has_en_ref, srd_trans,
+                            is_mz, srd_active, orig_lang, chosen_lang, has_en_ref, srd_trans, text_vars,
                         )
 
         ce_rel = "data/CommonEvents.json"
@@ -1354,7 +1456,7 @@ class RpgMakerPlugin(GamePlugin):
                 if isinstance(cmd_list, list):
                     yield from self._iter_event_list(
                         cmd_list, mod_id, f"CommonEvents.json/e{ei}", ce_rel,
-                        is_mz, srd_active, orig_lang, chosen_lang, has_en_ref, srd_trans,
+                        is_mz, srd_active, orig_lang, chosen_lang, has_en_ref, srd_trans, text_vars,
                     )
 
         tr_rel = "data/Troops.json"
@@ -1376,7 +1478,7 @@ class RpgMakerPlugin(GamePlugin):
                     if isinstance(cmd_list, list):
                         yield from self._iter_event_list(
                             cmd_list, mod_id, f"Troops.json/e{ei}/p{pi}", tr_rel,
-                            is_mz, srd_active, orig_lang, chosen_lang, has_en_ref, srd_trans,
+                            is_mz, srd_active, orig_lang, chosen_lang, has_en_ref, srd_trans, text_vars,
                         )
 
     def _iter_database(self, install: GameInstall, settings: dict | None, mod_id: str = "database") -> Iterator[TextUnit]:
@@ -2386,6 +2488,11 @@ class RpgMakerPlugin(GamePlugin):
                             new_cmds += [{"code": line_code, "indent": indent, "parameters": [line]} for line in more]
                         cmd_list[ci + 1 : end_ci] = new_cmds
                         counts[mod_id] = counts.get(mod_id, 0) + 1
+                    elif u.kind == "variable" and sub == "var" and code == 122:
+                        params = cmd.get("parameters")
+                        if isinstance(params, list) and len(params) > 4 and params[3] == 4:
+                            params[4] = js_string(dst)
+                            counts[mod_id] = counts.get(mod_id, 0) + 1
                     elif u.kind == "choice" and sub.startswith("c") and code == 102:
                         try:
                             c_idx = int(sub[1:])
