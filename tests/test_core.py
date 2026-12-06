@@ -306,6 +306,16 @@ def test_restore_edge_codes_and_apply_response_and_revalidate(tmp_path):
     assert masking.restore_edge_codes(s3, d3) == "{pop[25]}{^}Buh!{.}{.}"
     assert masking.restore_edge_codes(s3, "Buh!") == "{pop[25]}{^}Buh!{.}{.}"
     assert masking.restore_edge_codes("{pop[25]} {^}Бу!", "Buh!") == "{pop[25]} {^}Buh!"
+    # a code of the run also starts a later line (RPG Maker {>} per line): still restored
+    s_lines = "{>}{i[1624]}Drenched: Flode is wet.\n{>}Her speed drops."
+    want = "{>}{i[1624]}Durchnässt: Flode ist nass.\n{>}Ihr Tempo sinkt."
+    assert masking.restore_edge_codes(s_lines, "Durchnässt: Flode ist nass.\n{>}Ihr Tempo sinkt.") == want
+    # only part of the run kept: the rest is put back
+    assert masking.restore_edge_codes(s_lines, "{>}Durchnässt: Flode ist nass.\n{>}Ihr Tempo sinkt.") == want
+    assert masking.restore_edge_codes(s3, "Buh!{.}") == "{pop[25]}{^}Buh!{.}{.}"
+    # every code still there (moved): unchanged
+    assert masking.restore_edge_codes(s_lines, "Durchnässt {>}{i[1624]}: nass.\n{>}Tempo.") \
+        == "Durchnässt {>}{i[1624]}: nass.\n{>}Tempo."
     # Broken code, single broken code, code in the middle, or code already in translation: unchanged
     assert masking.restore_edge_codes(s_broken, d_broken) == d_broken
     assert masking.restore_edge_codes("{I[25]}Что-то...", "{I[25}Hier...") == "{I[25}Hier..."

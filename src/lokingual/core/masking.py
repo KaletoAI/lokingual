@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 
 PLACEHOLDER = re.compile(r"\[[^\[\]\s]+\]|\{[^{}]+\}|\\n|</?(?:color(?:=[^>]*)?|b|i|size(?:=[^>]*)?)>")
 _LONG_PREFIX = re.compile(r"\[([A-Z][A-Z0-9]{2,})_")
@@ -311,9 +312,18 @@ def _restore_quotes(source_text: str, translation: str) -> str:
     return translation
 
 
+def _dropped(codes: list[str], source: str, translation: str) -> bool:
+    """True when ``translation`` lacks the ``codes`` of an edge run: each of them occurs at most as
+    often as in the source minus its uses in the run (``{>}`` may still start a later line)."""
+    src = Counter(PLACEHOLDER.findall(source))
+    dst = Counter(PLACEHOLDER.findall(translation))
+    return all(dst[c] <= src[c] - n for c, n in Counter(codes).items())
+
+
 def restore_edge_codes(source: str, translation: str) -> str:
-    """Put back leading/trailing control-code runs dropped from ``translation`` when none of that
-    run's codes appear anywhere in ``translation``."""
+    """Put back leading/trailing control-code runs dropped from ``translation``: the whole run, or
+    the rest of it when the translation kept its first (leading) or last (trailing) codes. A run
+    counts as dropped when the translation has fewer of its codes than the source."""
     if not source or not translation or not translation.strip():
         return translation
     if translation.count("{") != translation.count("}"):
@@ -322,17 +332,29 @@ def restore_edge_codes(source: str, translation: str) -> str:
     if not start_run and not end_run:
         return translation
     src_codes = set(PLACEHOLDER.findall(source))
-    dst_matches = list(PLACEHOLDER.finditer(translation))
-    dst_codes = {m.group(0) for m in dst_matches}
     out = translation
-    if start_run and not out.startswith(start_run) and not dst_codes.intersection(start_codes):
-        lead = dst_matches[0] if dst_matches and dst_matches[0].start() == 0 else None
-        if lead is None or lead.group(0) in src_codes or "?" in lead.group(0) or _pawn_symbol(lead.group(0)):
-            out = start_run + _restore_quotes(source[len(start_run):], out)
-    if end_run and not out.endswith(end_run) and not dst_codes.intersection(end_codes):
-        tail = dst_matches[-1] if dst_matches and dst_matches[-1].end() == len(translation) else None
-        if tail is None or tail.group(0) in src_codes or "?" in tail.group(0) or _pawn_symbol(tail.group(0)):
-            out = out + end_run
+    if start_run and not out.startswith(start_run):
+        dst_run, dst_codes, _, _ = _edge_runs(out)
+        kept = len(dst_codes) if dst_codes == start_codes[:len(dst_codes)] else 0
+        rest = start_codes[kept:]
+        lead = PLACEHOLDER.match(out[len(dst_run):] if kept else out)
+        if rest and _dropped(rest, source, translation) and (
+                lead is None or lead.group(0) in src_codes or "?" in lead.group(0)
+                or _pawn_symbol(lead.group(0))):
+            body = out[len(dst_run):] if kept else out
+            out = start_run + _restore_quotes(source[len(start_run):], body)
+    if end_run and not out.endswith(end_run):
+        _, _, dst_run, dst_codes = _edge_runs(out)
+        kept = len(dst_codes) if dst_codes and dst_codes == end_codes[len(end_codes) - len(dst_codes):] else 0
+        rest = end_codes[:len(end_codes) - kept]
+        body = out[:len(out) - len(dst_run)] if kept else out
+        tail = None
+        for m in PLACEHOLDER.finditer(body):
+            tail = m if m.end() == len(body) else None
+        if rest and _dropped(rest, source, translation) and (
+                tail is None or tail.group(0) in src_codes or "?" in tail.group(0)
+                or _pawn_symbol(tail.group(0))):
+            out = body + end_run
     return out
 
 
