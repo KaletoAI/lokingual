@@ -493,7 +493,8 @@ def test_settings_dialog_parallel_row_round_trip(qtbot, tmp_path, monkeypatch):
     assert tab.parallel_spin.value() == 1
     assert tab.parallel_spin.toolTip() == (
         "How many batches are sent at the same time. Local servers like vLLM and most cloud APIs are "
-        "much faster with 4–16; lower it if the provider answers with rate-limit errors. 1 = one after another."
+        "much faster with 4–16; lower it if the provider answers with rate-limit errors. 1 = one after another. "
+        "Set it to the provider's limit of concurrent requests (sessions), if it has one."
     )
     assert tab.parallel_spin.toolTip() == PARALLEL_TOOLTIP
     assert not tab.form_dirty()

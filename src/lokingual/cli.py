@@ -13,8 +13,8 @@ import time
 
 from .core import llm as _llm
 from .core import reasoning, secrets
-from .core.config import (PARALLEL_MAX, PARALLEL_MIN, _UNSET, Config, add_single_game, clean_context,
-                          clean_parallel, find_game_by_path, game_data_dir, game_display_name, game_ids,
+from .core.config import (PARALLEL_MAX, PARALLEL_MIN, RPM_MAX, _UNSET, Config, add_single_game, clean_context,
+                          clean_parallel, clean_rpm, find_game_by_path, game_data_dir, game_display_name, game_ids,
                           game_plugin_id, is_game_added, is_instance_id, is_multi_instance, remove_game)
 from .core.errors import LokingualError
 from .core.exchange import FORMAT as EXCHANGE_FORMAT
@@ -382,6 +382,14 @@ def _parallel(value: int | None, unset=_UNSET):
     return value
 
 
+def _rpm(value: int | None):
+    if value is None:
+        return _UNSET
+    if isinstance(value, bool) or value < 0 or value > RPM_MAX:
+        raise WorkspaceError(f"Give --rpm between 0 (no limit) and {RPM_MAX}.")
+    return value or _UNSET
+
+
 def cmd_provider(cfg, a):
     if a.action == "add":
         if a.name in cfg.provider_names():
@@ -397,7 +405,7 @@ def cmd_provider(cfg, a):
         stored_api = api if (a.api is not None or api != "openai") else _UNSET
         try:
             cfg.set_provider(a.name, url, a.model or "", price, a.context,
-                             temperature=temp, api=stored_api, parallel=par)
+                             temperature=temp, api=stored_api, parallel=par, rpm=_rpm(a.rpm))
         except ValueError as e:
             raise WorkspaceError(str(e)) from None
         cfg.save()
@@ -414,7 +422,7 @@ def cmd_provider(cfg, a):
         try:
             new, copied = cfg.duplicate_provider(a.name, a.url, a.model, _price(a), a.context,
                                                  temperature=_temperature(a.temperature), api=dup_api,
-                                                 parallel=par)
+                                                 parallel=par, rpm=_rpm(a.rpm))
         except ValueError as e:
             raise WorkspaceError(str(e)) from None
         cfg.save()
@@ -513,6 +521,8 @@ def cmd_provider(cfg, a):
                 temp_str = "default" if temp is None else f"{temp:g}"
                 detail = f"api: {api}  temp: {temp_str}"
             detail += f"  parallel: {clean_parallel(p.get('parallel'), 1)}"
+            if clean_rpm(p.get("rpm"), None):
+                detail += f"  rpm: {clean_rpm(p.get('rpm'))}"
             print(f"{mark} {n:20} {p['model'] or '-':30} {p['url']}  {detail}  key: {key}{price}")
         if keyring_err:
             print(f"Warning: {keyring_err}", file=sys.stderr)
@@ -698,6 +708,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="API type: openai or anthropic (default: anthropic for api.anthropic.com, else openai)")
     x.add_argument("--parallel", type=int, metavar="N",
                    help=f"parallel requests ({PARALLEL_MIN}..{PARALLEL_MAX}, default: {PARALLEL_MIN})")
+    x.add_argument("--rpm", type=int, metavar="N",
+                   help="the provider's limit of requests per minute (default: no limit)")
     x = s.add_parser("key", help="store an API key in the system keyring")
     x.add_argument("action", choices=["set", "delete"]); x.add_argument("provider")
     x = s.add_parser("import-legacy", help="import an en->target JSON dictionary")

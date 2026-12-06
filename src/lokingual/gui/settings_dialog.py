@@ -34,7 +34,7 @@ from ..core import llm as _llm
 from ..core import reasoning
 from ..core import secrets as keystore
 from ..core.config import (
-    PARALLEL_MAX, PARALLEL_MIN, _UNSET, Config, clean_context, clean_parallel, clean_price,
+    PARALLEL_MAX, PARALLEL_MIN, RPM_MAX, _UNSET, Config, clean_context, clean_parallel, clean_price, clean_rpm,
     duplicate_name, is_legacy_provider, make_provider, short_model, split_legacy_provider,
 )
 from ..core.config import (game_data_dir, game_display_name, game_ids, game_plugin_id, is_instance_id,
@@ -60,11 +60,17 @@ LENGTH_TOOLTIP = ("Every text is sent to the model with this character limit (in
                   "re-translation). Translations that are still longer are kept and marked as too long in "
                   "the review. Short texts are usually UI labels: give them their own tier.")
 # provider settings edited by the form; others (reasoning, request_extra, …) are kept
-FORM_KEYS = ("url", "model", "price", "context", "batch_tokens", "temperature", "api", "parallel")
+FORM_KEYS = ("url", "model", "price", "context", "batch_tokens", "temperature", "api", "parallel", "rpm")
 DUPLICATE_DROPS = ("reasoning",)                          # not copied by "Duplicate" (tested for another model)
 PARALLEL_TOOLTIP = (
     "How many batches are sent at the same time. Local servers like vLLM and most cloud APIs are "
-    "much faster with 4–16; lower it if the provider answers with rate-limit errors. 1 = one after another."
+    "much faster with 4–16; lower it if the provider answers with rate-limit errors. 1 = one after another. "
+    "Set it to the provider's limit of concurrent requests (sessions), if it has one."
+)
+RPM_TOOLTIP = (
+    "The provider's limit of requests per minute: lokingual never sends more within any 60 seconds and "
+    "waits when the limit is reached (the wait shows in the log). Applies to all requests to this server, "
+    "also model tests. 0 = no limit."
 )
 API_CHOICES = (
     ("openai", "OpenAI-compatible"),
@@ -202,7 +208,7 @@ def price_text(value: float | None) -> str:
 def parse_provider(name: str, url: str, model: str, price_in: object = None, price_out: object = None,
                    context: object = None, batch_tokens: object = None,
                    temperature: object = _UNSET, api: object = _UNSET,
-                   parallel: object = _UNSET) -> tuple[str, dict]:
+                   parallel: object = _UNSET, rpm: object = _UNSET) -> tuple[str, dict]:
     """Validate form input and return (name, provider settings). Raises ProviderError.
 
     Prices are USD per 1M tokens; both empty = unknown. Only one of them filled is an error (the other
@@ -218,7 +224,8 @@ def parse_provider(name: str, url: str, model: str, price_in: object = None, pri
     par = clean_parallel(parallel)
     par = par if isinstance(par, int) and par > PARALLEL_MIN else _UNSET
     return name, _with_batch(
-        make_provider(url, (model or "").strip(), price, context, temperature=temperature, api=api, parallel=par),
+        make_provider(url, (model or "").strip(), price, context, temperature=temperature, api=api, parallel=par,
+                      rpm=rpm),
         batch_tokens,
     )
 
@@ -242,7 +249,7 @@ def form_part(data: dict) -> dict:
     par = par if isinstance(par, int) and par > PARALLEL_MIN else _UNSET
     return _with_batch(
         make_provider(url.strip().rstrip("/"), model, data.get("price"), data.get("context"),
-                      temperature=temp, api=api, parallel=par),
+                      temperature=temp, api=api, parallel=par, rpm=data.get("rpm", _UNSET)),
         data.get("batch_tokens"),
     )
 
@@ -409,6 +416,7 @@ class ProvidersTab(QWidget):
         form.addRow("Temperature:", self._temperature_widget())
         form.addRow("Batch size (tokens):", self._batch_widget())
         form.addRow("Parallel requests:", self._parallel_widget())
+        form.addRow("Requests per minute:", self._rpm_widget())
         form.addRow("", self.apply_btn)
         return box
 
@@ -667,6 +675,25 @@ class ProvidersTab(QWidget):
         row.addStretch(1)
         return box
 
+    def _rpm_widget(self) -> QWidget:
+        self.rpm_spin = QSpinBox()
+        self.rpm_spin.setRange(0, RPM_MAX)
+        self.rpm_spin.setSpecialValueText("no limit")
+        self.rpm_spin.setValue(0)
+        self.rpm_spin.setToolTip(RPM_TOOLTIP)
+        box = QWidget()
+        row = QHBoxLayout(box)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(self.rpm_spin)
+        row.addStretch(1)
+        return box
+
+    def form_rpm(self) -> int:
+        return self.rpm_spin.value()
+
+    def set_rpm(self, value) -> None:
+        self.rpm_spin.setValue(clean_rpm(value, 0))
+
     def form_parallel(self) -> int:
         return self.parallel_spin.value()
 
@@ -854,6 +881,7 @@ class ProvidersTab(QWidget):
         self._load_temperature(data)
         self.set_batch(data.get("batch_tokens"))
         self.set_parallel(data.get("parallel"))
+        self.set_rpm(data.get("rpm"))
         self._update_key_state()
         self._sync_api_state()
 
@@ -928,7 +956,7 @@ class ProvidersTab(QWidget):
                 return True                         # a started duplicate counts as unapplied
             fields = (self.name_edit, self.url_edit, self.price_in_edit, self.price_out_edit)
             return (any(f.text().strip() for f in fields) or bool(self.form_model())
-                    or bool(self.form_batch()) or self.form_parallel() != PARALLEL_MIN
+                    or bool(self.form_batch()) or self.form_parallel() != PARALLEL_MIN or self.form_rpm() != 0
                     or self._temp_touched or self._api_touched)
         try:
             name, data = self._parse_form()
@@ -951,7 +979,7 @@ class ProvidersTab(QWidget):
         return parse_provider(self.name_edit.text(), self.url_edit.text(), self.form_model(),
                               self.price_in_edit.text(), self.price_out_edit.text(), self._form_context,
                               self.form_batch(), temperature=temp, api=api,
-                              parallel=self.form_parallel())
+                              parallel=self.form_parallel(), rpm=self.form_rpm())
 
     # ------------------------------------------------------------ model
     def form_model(self) -> str:
@@ -1372,6 +1400,7 @@ class ProvidersTab(QWidget):
         self._load_temperature({"url": ""})
         self.set_batch(None)
         self.set_parallel(None)
+        self.set_rpm(None)
         self._update_key_state()
         self._sync_api_state()
         self.list.hide()
@@ -1393,6 +1422,7 @@ class ProvidersTab(QWidget):
         self._load_temperature({"url": ""})
         self.set_batch(None)
         self.set_parallel(None)
+        self.set_rpm(None)
         self.name_edit.setFocus()
         self._update_key_state()
         self._sync_api_state()
@@ -1410,6 +1440,7 @@ class ProvidersTab(QWidget):
         self._load_temperature(data)
         self.set_batch(data.get("batch_tokens"))
         self.set_parallel(data.get("parallel"))
+        self.set_rpm(data.get("rpm"))
         self._sync_api_state()
         self._auto_name = duplicate_name(source, "", self.providers)
         self.name_edit.setText(self._auto_name)

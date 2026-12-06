@@ -5,12 +5,16 @@ import http.client
 import json
 import math
 import re
+import threading
+import time
 import urllib.error
 import urllib.request
+from collections import deque
 from dataclasses import dataclass
+from typing import Callable
 from urllib.parse import SplitResult, quote, urlsplit
 
-from .config import has_url_credentials
+from .config import clean_rpm, has_url_credentials
 from .errors import CREDENTIALS_IN_URL_MSG
 
 MAX_RESPONSE_BYTES = 32 * 1024 * 1024
@@ -401,7 +405,83 @@ def _send_json(opener: urllib.request.OpenerDirector, base_url: str, path: str, 
         raise ProviderError(_redact(f"invalid response from {base_url}: {e}", api_key)) from None
 
 
-class OpenAICompatible:
+class RunStopped(ProviderError):
+    """The run was stopped while a request waited for the provider's request limit."""
+
+
+class RateLimiter:
+    """At most ``per_minute`` requests in any 60 seconds (sliding window), shared by all threads
+    and runs that use the same provider host (see ``rate_limiter``)."""
+    WINDOW = 60.0
+    ANNOUNCE_EVERY = 15.0           # one "waiting" log line per this many seconds, not one per thread
+
+    def __init__(self, per_minute: int, clock: Callable[[], float] = time.monotonic,
+                 sleep: Callable[[float], None] = time.sleep):
+        self.per_minute = max(1, int(per_minute))
+        self._clock, self._sleep = clock, sleep
+        self._times: deque[float] = deque()
+        self._lock = threading.Lock()
+        self._announced = -1e18
+
+    def acquire(self, should_stop: Callable[[], bool] | None = None,
+                on_wait: Callable[[float, int], None] | None = None) -> bool:
+        """Wait for a free slot and take it. False (no slot taken) when ``should_stop()`` turns
+        true while waiting. ``on_wait(seconds, per_minute)`` reports a wait of a second or more
+        (once per call, and once per ANNOUNCE_EVERY seconds over all threads)."""
+        told = False
+        while True:
+            with self._lock:
+                now = self._clock()
+                while self._times and now - self._times[0] >= self.WINDOW:
+                    self._times.popleft()
+                if len(self._times) < self.per_minute:
+                    self._times.append(now)
+                    return True
+                delay = self._times[0] + self.WINDOW - now
+                announce = not told and delay >= 1 and now - self._announced >= self.ANNOUNCE_EVERY
+                if announce:
+                    self._announced = now
+            if should_stop is not None and should_stop():
+                return False
+            if announce and on_wait is not None:
+                told = True
+                on_wait(delay, self.per_minute)
+            self._sleep(min(max(delay, 0.01), 0.5))
+
+
+_LIMITERS: dict[str, RateLimiter] = {}
+_LIMITERS_LOCK = threading.Lock()
+
+
+def rate_limiter(key: str, per_minute: int) -> RateLimiter:
+    """The shared limiter for ``key`` (the provider's host), set to ``per_minute``: requests sent
+    shortly before (an earlier run, a model test) still count."""
+    with _LIMITERS_LOCK:
+        lim = _LIMITERS.get(key)
+        if lim is None:
+            lim = _LIMITERS[key] = RateLimiter(per_minute)
+        else:
+            lim.per_minute = max(1, int(per_minute))
+        return lim
+
+
+class _Limited:
+    """Request limit of a client: ``limiter`` (None = no limit), and for the run that uses the
+    client ``should_stop`` (stops waiting) and ``on_wait`` (reports a wait)."""
+    limiter: RateLimiter | None = None
+    should_stop: Callable[[], bool] | None = None
+    on_wait: Callable[[float, int], None] | None = None
+
+    def _wait_turn(self) -> None:
+        if self.limiter is not None and not self.limiter.acquire(self.should_stop, self.on_wait):
+            raise RunStopped("stopped while waiting for the provider's request limit")
+
+    def _keep_limits(self, other: _Limited) -> _Limited:
+        other.limiter, other.should_stop, other.on_wait = self.limiter, self.should_stop, self.on_wait
+        return other
+
+
+class OpenAICompatible(_Limited):
     """Works with OpenAI, LiteLLM proxies, Ollama, LM Studio, koboldcpp, vLLM …"""
 
     def __init__(self, base_url: str, api_key: str = "", temperature: float | None = DEFAULT_TEMPERATURE,
@@ -414,15 +494,16 @@ class OpenAICompatible:
 
     def clone(self, extra_body: dict | None = _KEEP, prompt_suffix: str | None = _KEEP,  # type: ignore[assignment]
               timeout: int | None = _KEEP) -> OpenAICompatible:                          # type: ignore[assignment]
-        """Copy this client (keeping URL, API key and temperature), optionally replacing request options."""
-        return type(self)(
+        """Copy this client (keeping URL, API key, temperature and request limit), optionally replacing
+        request options."""
+        return self._keep_limits(type(self)(
             self.base_url,
             self.api_key,
             temperature=self.temperature,
             timeout=self.timeout if timeout is _KEEP or timeout is None else timeout,
             extra_body=self.extra_body if extra_body is _KEEP else extra_body,
             prompt_suffix=self.prompt_suffix if prompt_suffix is _KEEP or prompt_suffix is None else prompt_suffix,
-        )
+        ))
 
     def chat(self, model: str, system: str, user: str) -> tuple[str, Usage]:
         body: dict = {**self.extra_body, "model": model}
@@ -431,6 +512,7 @@ class OpenAICompatible:
         else:
             body.pop("temperature", None)
         body["stream"] = False
+        self._wait_turn()
         body["messages"] = [
             {"role": "system", "content": system},
             {"role": "user", "content": user + ("\n" + self.prompt_suffix if self.prompt_suffix else "")},
@@ -478,7 +560,7 @@ class OpenAICompatible:
         )
 
 
-class AnthropicMessages:
+class AnthropicMessages(_Limited):
     """Native Claude client (Anthropic Messages API: POST {base_url}/v1/messages)."""
 
     def __init__(self, base_url: str = "https://api.anthropic.com", api_key: str = "",
@@ -495,15 +577,16 @@ class AnthropicMessages:
 
     def clone(self, extra_body: dict | None = _KEEP, prompt_suffix: str | None = _KEEP,  # type: ignore[assignment]
               timeout: int | None = _KEEP) -> AnthropicMessages:                         # type: ignore[assignment]
-        """Copy this client (keeping URL, API key and max_tokens), optionally replacing request options."""
-        return type(self)(
+        """Copy this client (keeping URL, API key, max_tokens and request limit), optionally replacing
+        request options."""
+        return self._keep_limits(type(self)(
             self.base_url,
             self.api_key,
             max_tokens=self.max_tokens,
             timeout=self.timeout if timeout is _KEEP or timeout is None else timeout,
             extra_body=self.extra_body if extra_body is _KEEP else extra_body,
             prompt_suffix=self.prompt_suffix if prompt_suffix is _KEEP or prompt_suffix is None else prompt_suffix,
-        )
+        ))
 
     def chat(self, model: str, system: str, user: str) -> tuple[str, Usage]:
         extra = {k: v for k, v in self.extra_body.items() if k not in _ANTHROPIC_DROP_KEYS}
@@ -514,6 +597,7 @@ class AnthropicMessages:
             "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
             "messages": [{"role": "user", "content": user + ("\n" + self.prompt_suffix if self.prompt_suffix else "")}],
         }
+        self._wait_turn()
         data = self._request("/v1/messages", body, timeout=self.timeout)
         if not isinstance(data, dict):
             raise ProviderError(_redact(f"unexpected response: {_redact(str(data), self.api_key)[:200]}", self.api_key))
@@ -600,19 +684,25 @@ def make_client(provider_cfg: dict, api_key: str = "", *, extra_body: dict | Non
     else ``OpenAICompatible``)."""
     pcfg = provider_cfg if isinstance(provider_cfg, dict) else {}
     url = pcfg.get("url") if isinstance(pcfg.get("url"), str) else ""
+    client: OpenAICompatible | AnthropicMessages
     if provider_api(pcfg) == "anthropic":
-        return AnthropicMessages(
+        client = AnthropicMessages(
             url,
             api_key,
             timeout=timeout,
             extra_body=extra_body,
             prompt_suffix=prompt_suffix,
         )
-    return OpenAICompatible(
-        url,
-        api_key,
-        temperature=provider_temperature(pcfg),
-        timeout=timeout,
-        extra_body=extra_body,
-        prompt_suffix=prompt_suffix,
-    )
+    else:
+        client = OpenAICompatible(
+            url,
+            api_key,
+            temperature=provider_temperature(pcfg),
+            timeout=timeout,
+            extra_body=extra_body,
+            prompt_suffix=prompt_suffix,
+        )
+    rpm = clean_rpm(pcfg.get("rpm"), None)
+    if rpm is not None:
+        client.limiter = rate_limiter(urlsplit(client.base_url).netloc.lower(), rpm)
+    return client

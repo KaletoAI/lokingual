@@ -230,7 +230,8 @@ def remove_game(cfg: dict, game_id: str) -> dict:
 _UNSET = object()
 API_TYPES = ("openai", "anthropic")
 PARALLEL_MIN, PARALLEL_MAX = 1, 32
-PROVIDER_KEYS = ("url", "model", "price", "context", "temperature", "api", "parallel")
+RPM_MAX = 100000                 # requests per minute (provider limit); absent = no limit
+PROVIDER_KEYS = ("url", "model", "price", "context", "temperature", "api", "parallel", "rpm")
 LEGACY_KEYS = ("models", "prices", "price_per_1k")
 
 
@@ -295,27 +296,37 @@ def clean_api(value):
     return _UNSET
 
 
+def _to_int(value) -> int | None:
+    """A whole number from an int, an integral float or a numeric string; None otherwise."""
+    if value is _UNSET or value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) and value.is_integer() else None
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
 def clean_parallel(value, default=_UNSET):
     """Cleaned parallel request count: ``int`` in ``1..32``, or ``default`` when absent/invalid."""
-    if value is _UNSET or value is None or isinstance(value, bool):
-        return default
-    if isinstance(value, int):
-        n = value
-    elif isinstance(value, float):
-        if not math.isfinite(value) or not value.is_integer():
-            return default
-        n = int(value)
-    elif isinstance(value, str):
-        s = value.strip()
-        if not s:
-            return default
-        try:
-            n = int(s)
-        except ValueError:
-            return default
-    else:
+    n = _to_int(value)
+    if n is None:
         return default
     return max(PARALLEL_MIN, min(PARALLEL_MAX, n))
+
+
+def clean_rpm(value, default=_UNSET):
+    """Cleaned requests-per-minute limit: ``int`` in ``1..RPM_MAX``, or ``default`` when absent,
+    invalid or 0 (no limit)."""
+    n = _to_int(value)
+    if n is None or n <= 0:
+        return default
+    return min(RPM_MAX, n)
 
 
 def short_model(model: str) -> str:
@@ -325,8 +336,8 @@ def short_model(model: str) -> str:
 
 
 def make_provider(url: str, model: str = "", price=None, context=None, temperature=_UNSET,
-                  api=_UNSET, parallel=_UNSET, **extra) -> dict:
-    """A provider entry in the current schema (invalid price/context/temperature/api/parallel are dropped)."""
+                  api=_UNSET, parallel=_UNSET, rpm=_UNSET, **extra) -> dict:
+    """A provider entry in the current schema (invalid price/context/temperature/api/parallel/rpm are dropped)."""
     clean_url = (url or "").strip()
     if has_url_credentials(clean_url):
         raise ValueError(CREDENTIALS_IN_URL_MSG)
@@ -347,6 +358,9 @@ def make_provider(url: str, model: str = "", price=None, context=None, temperatu
     clean_p = clean_parallel(parallel)
     if clean_p is not _UNSET:
         p["parallel"] = clean_p
+    clean_r = clean_rpm(rpm)
+    if clean_r is not _UNSET:
+        p["rpm"] = clean_r
     return p
 
 
@@ -397,6 +411,7 @@ def split_legacy_provider(name: str, data: dict, taken) -> list[tuple[str, dict]
     single_temp = data["temperature"] if "temperature" in data else _UNSET
     single_api = data["api"] if "api" in data else _UNSET
     single_parallel = data["parallel"] if "parallel" in data else _UNSET
+    single_rpm = data["rpm"] if "rpm" in data else _UNSET
     out, taken = [], set(taken) - {name}
     for i, m in enumerate(models):
         price = clean_price(prices.get(m)) or (clean_price(single_price) if i == 0 else None) or flat
@@ -404,7 +419,7 @@ def split_legacy_provider(name: str, data: dict, taken) -> list[tuple[str, dict]
         new = name if i == 0 else duplicate_name(name, m, taken)
         taken.add(new)
         out.append((new, make_provider(url, m, price, ctx, temperature=single_temp, api=single_api,
-                                       parallel=single_parallel, **extra)))
+                                       parallel=single_parallel, rpm=single_rpm, **extra)))
     return out
 
 
@@ -507,12 +522,13 @@ class Config(dict):
         temp = data["temperature"] if "temperature" in data else _UNSET
         api = data["api"] if "api" in data else _UNSET
         parallel = data["parallel"] if "parallel" in data else _UNSET
+        rpm = data["rpm"] if "rpm" in data else _UNSET
         return make_provider(data.get("url", ""), data.get("model", ""), data.get("price"), data.get("context"),
-                             temperature=temp, api=api, parallel=parallel,
+                             temperature=temp, api=api, parallel=parallel, rpm=rpm,
                              **{k: v for k, v in data.items() if k not in PROVIDER_KEYS})
 
     def set_provider(self, name: str, url: str, model: str, price=None, context=None,
-                     temperature=_UNSET, api=_UNSET, parallel=_UNSET) -> dict:
+                     temperature=_UNSET, api=_UNSET, parallel=_UNSET, rpm=_UNSET) -> dict:
         """Add or replace a provider (does not save). Becomes default if there is none."""
         name = (name or "").strip()
         if not name:
@@ -520,7 +536,8 @@ class Config(dict):
         old = (self.get("providers") or {}).get(name)
         extra = {k: v for k, v in old.items() if k not in PROVIDER_KEYS and k not in LEGACY_KEYS} \
             if isinstance(old, dict) else {}
-        p = make_provider(url, model, price, context, temperature=temperature, api=api, parallel=parallel, **extra)
+        p = make_provider(url, model, price, context, temperature=temperature, api=api, parallel=parallel, rpm=rpm,
+                          **extra)
         self.setdefault("providers", {})[name] = p
         if not self.get("default_provider") or self.get("default_provider") not in self["providers"]:
             self["default_provider"] = name
@@ -528,10 +545,10 @@ class Config(dict):
 
     def duplicate_provider(self, source: str, new_name: str | None = None, model: str | None = None,
                            price=None, context=None, temperature=_UNSET, api=_UNSET,
-                           parallel=_UNSET) -> tuple[str, bool]:
+                           parallel=_UNSET, rpm=_UNSET) -> tuple[str, bool]:
         """Copy provider ``source`` (url + API key in the keyring) as ``new_name`` (default:
         "<source> · <short model>", made unique), optionally with another model/price/context.
-        Price and context are only kept when the model stays the same; temperature, api and parallel are copied.
+        Price and context are only kept when the model stays the same; temperature, api, parallel and rpm are copied.
         Does not save. Returns (new name, key_copied). If the keyring refused, the name is added to
         ``keys_to_reenter`` and key_copied is False."""
         from . import secrets
@@ -547,10 +564,12 @@ class Config(dict):
             api = src["api"]
         if parallel is _UNSET and "parallel" in src:
             parallel = src["parallel"]
+        if rpm is _UNSET and "rpm" in src:
+            rpm = src["rpm"]
         self.set_provider(name, src["url"], model,
                           price if price is not None else (src.get("price") if same else None),
                           context if context is not None else (src.get("context") if same else None),
-                          temperature=temperature, api=api, parallel=parallel)
+                          temperature=temperature, api=api, parallel=parallel, rpm=rpm)
         try:
             copied = secrets.copy_key(source, name)
             if not copied and secrets.get_key(source):

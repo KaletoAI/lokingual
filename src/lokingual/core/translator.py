@@ -13,7 +13,7 @@ from typing import Callable
 
 from . import masking, refusal
 from .length import count_chars, is_too_long
-from .llm import AuthError, BadRequest, ContentBlocked, OpenAICompatible, ProviderError, Usage
+from .llm import AuthError, BadRequest, ContentBlocked, OpenAICompatible, ProviderError, RunStopped, Usage
 from .memory import BLOCKED_PREFIX, FAILED, REFUSED, TRANSLATED, Selection, TranslationMemory
 from .rules import RuleIndex
 from .units import text_hash
@@ -73,7 +73,9 @@ _ID_PAT = r"[a-km-np-zA-KM-NP-Z][2-9][a-km-np-zA-KM-NP-Z]"
 _STRICT_LINE = re.compile(r"^\s*(" + _ID_PAT + r")\s*\t(.*)$")
 _LINE = re.compile(r"^\s*(" + _ID_PAT + r")\s*(?:\t|\s\|\s|:\s|\s{2,})(.*)$")
 _RATE_LIMIT_RE = re.compile(r"(?i)\b429\b|rate[\s_-]?limit|too many requests")
-RATE_LIMIT_HINT = "Too many parallel requests? Lower 'Parallel requests' for this provider."
+RATE_LIMIT_HINT = ("Too many parallel requests? Lower 'Parallel requests' or set 'Requests per minute' "
+                   "for this provider.")
+RATE_LIMIT_HINT_ONE = "Too many requests? Set 'Requests per minute' for this provider."
 
 
 def estimate_tokens(text: str) -> int:
@@ -184,6 +186,8 @@ def _split_blocked(batch: "Batch", error: Exception, provider, model: str, syste
                 continue
             except (AuthError, BadRequest):
                 raise
+            except RunStopped:
+                continue
             except ProviderError as e:
                 log(f"    part of the batch failed: {e} – skipped, will be retried next run")
                 continue
@@ -743,6 +747,10 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
     too_long_set: set[str] = set()
     submitted_total = 0
     rate_limit_warned = False
+    if getattr(provider, "limiter", None) is not None:      # the provider's requests-per-minute limit
+        provider.should_stop = should_stop
+        provider.on_wait = lambda sec, per_minute: log(
+            f"  waiting {math.ceil(sec)} s for the provider's request limit ({per_minute} per minute)")
 
     def finish() -> RunStats:
         stats.refused_texts = [s for s, o in outcomes.items() if o == REFUSED]
@@ -784,10 +792,14 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
     def _skip_batch(n: int, plan_len: int, batch_count: int, model: str, done_no: int,
                     err: ProviderError) -> None:
         nonlocal rate_limit_warned
+        if isinstance(err, RunStopped):      # stopped while waiting for the request limit: not sent
+            if on_batch:
+                on_batch(stats, done_no, batch_count, model)
+            return
         log(f"  batch {n}/{plan_len}: {err} – skipped, will be retried next run")
-        if workers > 1 and not rate_limit_warned and _RATE_LIMIT_RE.search(str(err)):
+        if not rate_limit_warned and _RATE_LIMIT_RE.search(str(err)):
             rate_limit_warned = True
-            log(RATE_LIMIT_HINT)
+            log(RATE_LIMIT_HINT if workers > 1 else RATE_LIMIT_HINT_ONE)
         if on_batch:                          # progress still moves on (stats unchanged)
             on_batch(stats, done_no, batch_count, model)
 
