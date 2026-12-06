@@ -36,7 +36,7 @@ from .srd import (
     update_plugins_js,
 )
 from .textstore import parse_textstore
-from .wrap import DEFAULT_ROWS, line_width, pages, wrap_lines
+from .wrap import DEFAULT_ROWS, face_width, line_width, pages, wrap_lines
 
 __all__ = [
     "LANGUAGES",
@@ -506,47 +506,84 @@ def _message_rows(root: str) -> int:
     return rows if 1 <= rows <= 20 else DEFAULT_ROWS
 
 
-def _actor_names(root: str) -> dict[int, str]:
+def _screen_width(root: str) -> int:
+    """Screen width in pixels: MZ System.json ``advanced``, YEP_CoreEngine "Screen Width", else 816."""
+    try:
+        system = json.loads((_peek_optional(root, "data/System.json") or b"{}").decode("utf-8-sig"))
+    except ValueError:
+        system = {}
+    adv = system.get("advanced") if isinstance(system, dict) else None
+    candidates = []
+    if isinstance(adv, dict):
+        candidates += [adv.get("uiAreaWidth"), adv.get("screenWidth")]
+    obj = active_plugins(_peek_optional(root, "js/plugins.js")).get("YEP_CoreEngine")
+    params = obj.get("parameters") if isinstance(obj, dict) else None
+    if isinstance(params, dict):
+        candidates.append(params.get("Screen Width"))
+    for c in candidates:
+        try:
+            n = int(str(c).strip())
+        except (TypeError, ValueError):
+            continue
+        if 200 <= n <= 8000:
+            return n
+    return 816
+
+
+def _actor_names(root: str, memory: TranslationMemory | None = None) -> dict[int, str]:
+    """Actor id -> the name the deployed game shows (the translation when there is one)."""
     try:
         actors = json.loads((_peek_optional(root, "data/Actors.json") or b"[]").decode("utf-8-sig"))
     except ValueError:
         return {}
-    return {a["id"]: a["name"] for a in actors if isinstance(a, dict) and isinstance(a.get("id"), int)
-            and isinstance(a.get("name"), str)} if isinstance(actors, list) else {}
+    out: dict[int, str] = {}
+    for a in actors if isinstance(actors, list) else []:
+        if isinstance(a, dict) and isinstance(a.get("id"), int) and isinstance(a.get("name"), str):
+            name = a["name"]
+            dst = memory.translation(encode(name)) if (memory is not None and name) else None
+            out[a["id"]] = decode(dst) if dst else name
+    return out
 
 
 class _Wrapper:
     """Line breaks of translated messages for one deploy (see ``_resolve_word_wrap``)."""
 
     def __init__(self, mode: str, width: int | None = None, rows: int = DEFAULT_ROWS,
-                 names: dict[int, str] | None = None):
+                 names: dict[int, str] | None = None, face: int | None = None):
         self.mode, self.width, self.rows, self.names = mode, width, rows, names or {}
+        self.face = face or width
 
     @classmethod
-    def for_game(cls, root: str, settings: dict, units: dict[str, list[TextUnit]]) -> tuple[_Wrapper, list[str]]:
+    def for_game(cls, root: str, settings: dict, units: dict[str, list[TextUnit]],
+                 memory: TranslationMemory | None = None) -> tuple[_Wrapper, list[str]]:
         mode, warnings = _resolve_word_wrap(root, settings)
         if mode != "lokingual":
             return cls(mode), warnings
-        names = _actor_names(root)
-        width = line_width((decode(u.source) for us in units.values() for u in us if u.kind == "message"), names)
+        names = _actor_names(root, memory)
+        msgs = [u for us in units.values() for u in us if u.kind == "message"]
+        width = line_width((decode(u.source) for u in msgs if not u.extra.get("face")), names) \
+            or line_width((decode(u.source) for u in msgs), names)
         if width is None:                    # too few messages to measure: keep the translation's breaks
             return cls("off"), warnings
-        return cls(mode, width, _message_rows(root), names), warnings
+        face = line_width((decode(u.source) for u in msgs if u.extra.get("face")), names)
+        if face is None or face > width:
+            face = face_width(width, _screen_width(root))
+        return cls(mode, width, _message_rows(root), names, face), warnings
 
-    def messages(self, dst: str) -> list[list[str]]:
+    def messages(self, dst: str, face: bool = False) -> list[list[str]]:
         """The 401 lines of each message that shows ``dst`` (more than one when it is too long)."""
         if self.mode == "plugin":
             return [[wrap_message(dst)]]
         if self.mode == "lokingual" and self.width:
-            return pages(wrap_lines(dst, self.width, self.names), self.rows)
+            return pages(wrap_lines(dst, self.face if face else self.width, self.names), self.rows)
         return [dst.split("\n")]
 
-    def text(self, dst: str) -> str:
+    def text(self, dst: str, face: bool = False) -> str:
         """``dst`` as one string (SRD translation file: a message cannot be split there)."""
         if self.mode == "plugin":
             return wrap_message(dst)
         if self.mode == "lokingual" and self.width:
-            return "\n".join(wrap_lines(dst, self.width, self.names))
+            return "\n".join(wrap_lines(dst, self.face if face else self.width, self.names))
         return dst
 
 
@@ -1213,6 +1250,8 @@ class RpgMakerPlugin(GamePlugin):
                         context_text=prev_msg_ctx,
                     )
                     if u_msg is not None:
+                        if params and isinstance(params[0], str) and params[0]:
+                            u_msg.extra["face"] = True          # less room per line (deploy wraps)
                         if mz_speaker.strip():
                             u_msg.extra["speaker"] = mz_speaker.strip()
                         prev_msg_ctx = choice_ctx = context_line(
@@ -1836,7 +1875,7 @@ class RpgMakerPlugin(GamePlugin):
             if not isinstance(trans_data.get(section), dict):
                 trans_data[section] = {}
 
-        wrapper, warnings = _Wrapper.for_game(root, settings, units)
+        wrapper, warnings = _Wrapper.for_game(root, settings, units, memory)
         srd_json_changed = False
         db_edits: dict[str, dict[int, dict[str, str]]] = {}
         ts_edits: dict[str, dict[str, str]] = {}
@@ -1860,7 +1899,7 @@ class RpgMakerPlugin(GamePlugin):
                         continue
                     entry = trans_data["msg"].setdefault(srd_key, {})
                     if isinstance(entry, dict):
-                        entry[target_name] = wrapper.text(dst) if u.kind == "message" else dst
+                        entry[target_name] = wrapper.text(dst, bool(u.extra.get("face"))) if u.kind == "message" else dst
                         srd_json_changed = True
                         if ("msg", srd_key) not in seen_srd:
                             seen_srd.add(("msg", srd_key))
@@ -2068,7 +2107,7 @@ class RpgMakerPlugin(GamePlugin):
         settings: dict,
     ) -> BuildResult:
         root = install.path
-        wrapper, warnings = _Wrapper.for_game(root, settings, units)
+        wrapper, warnings = _Wrapper.for_game(root, settings, units, memory)
         per_file: dict[str, list[tuple[str, TextUnit, str]]] = {}
 
         for mod_id, mod_units in units.items():
@@ -2335,7 +2374,9 @@ class RpgMakerPlugin(GamePlugin):
                             else cmd.get("indent", 0)
                         )
                         if wrapper is not None and u.kind == "message" and code == 101:
-                            msgs = wrapper.messages(dst)
+                            p101 = cmd.get("parameters")
+                            has_face = bool(isinstance(p101, list) and p101 and isinstance(p101[0], str) and p101[0])
+                            msgs = wrapper.messages(dst, has_face)
                         else:
                             msgs = [dst.split("\n")]
                         new_cmds = [{"code": line_code, "indent": indent, "parameters": [line]} for line in msgs[0]]

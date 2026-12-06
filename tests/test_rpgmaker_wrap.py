@@ -27,7 +27,9 @@ def test_line_width_from_the_games_lines():
     assert line_width(["kurz"] * 5) is None                               # too few lines to tell
     lines = [("x" * n) for n in range(40, 90)] + ["y" * 300]              # one outlier
     assert line_width(lines) == 89                                        # 98th percentile
-    assert line_width(["a\nbb\nccc"] * 10) == 3                           # every line of a message counts
+    assert line_width(["a" * 20 + "\n" + "b" * 30] * 10) == 30         # every line of a message counts
+    assert line_width(["a\nbb\nccc"] * 10) is None                        # implausibly narrow: no wrapping
+    assert line_width(["x" * 40] * 30 + ["y" * 200 + "<WordWrap>"] * 5) == 40   # self-wrapping ones skipped
 
 
 def test_wrap_keeps_fitting_lines_and_reflows_too_long_ones():
@@ -79,11 +81,12 @@ def test_deploy_breaks_and_splits_messages(tmp_path):
     assert res.warnings == []
     cmds = json.loads((root / "data" / "Map001.json").read_text(encoding="utf-8"))["events"][1]["pages"][0]["list"]
     head = cmds[:cmds.index(next(c for c in cmds if c["code"] == 102)) + 1]
-    assert [c["code"] for c in head] == [101, 401, 401, 401, 401, 101, 401, 401, 401, 401, 102]
+    # with a face the line has less room: 40 * (780 - 168) / 780 -> 31 characters, 4 words a line
+    assert [c["code"] for c in head] == [101] + [401] * 4 + [101] + [401] * 4 + [101] + [401] * 2 + [102]
     assert head[0]["parameters"] == head[5]["parameters"] == ["face", 3, 0, 2]     # same face, same window
     texts = [c["parameters"][0] for c in head if c["code"] == 401]
     assert texts[0].startswith(r"\n<Anna>Wort00") and texts[4].startswith(r"\n<Anna>")
-    assert all(visible_width(t) <= 40 for t in texts)
+    assert all(visible_width(t) <= 31 for t in texts)
     assert " ".join(t.replace(r"\n<Anna>", "") for t in texts) == words
 
     # a second deploy starts from the original again (no extra messages pile up)
@@ -110,4 +113,37 @@ def test_deploy_uses_yep_message_rows(tmp_path):
     p.build(inst, units, mods, mem, "de", {})
     cmds = json.loads((root / "data" / "Map001.json").read_text(encoding="utf-8"))["events"][1]["pages"][0]["list"]
     head = cmds[:cmds.index(next(c for c in cmds if c["code"] == 102)) + 1]
-    assert [c["code"] for c in head] == [101] + [401] * 6 + [101, 401, 401, 102]
+    assert [c["code"] for c in head] == [101] + [401] * 6 + [101] + [401] * 4 + [102]
+
+
+def test_review_cases():
+    # zero-width codes at the end never get a line (or a message) of their own
+    assert wrap_lines("aaaaa bbbb cccc dddd \\|\\^", 10) == ["aaaaa bbbb", "cccc dddd \\|\\^"]
+    # the colour of the name box does not leak into the next message's text
+    assert pages([r"\n<\c[6]Anna\c[0]>eins", "zwei", "drei", "vier", "fuenf"], 4)[1] == [r"\n<\c[6]Anna\c[0]>fuenf"]
+    assert pages(["\\\\C[2] eins", "zwei", "drei", "vier", "fuenf"], 4)[1] == ["fuenf"]   # escaped: no colour
+    # structured paragraphs keep their breaks, only the too long line is broken
+    assert wrap_lines("Rewards:\n- 100 Gold and a very long description here\n- Sword", 30) == [
+        "Rewards:", "- 100 Gold and a very long", "description here", "- Sword"]
+    assert wrap_lines("【Anna】\nThis is a line that is way too long for it\nshort", 30)[0] == "【Anna】"
+    # <…> after an ordinary code is text; a name box with spaces stays whole
+    assert visible_width(r"\c[2]<System>\c[0] hi") == 11
+    assert wrap_lines(r"\n<Old Man>Hello there my dear friend", 12) == [
+        r"\n<Old Man>Hello there", "my dear", "friend"]
+    # YEP text codes take room
+    assert visible_width(r"\ii[5]") == 11 and visible_width(r"\ni[5]") == 8
+    # a translation with its own <WordWrap> is left to the game
+    assert wrap_lines("x " * 50 + "<WordWrap>", 10) == ["x " * 50 + "<WordWrap>"]
+    # CJK: Latin words stay whole, closing punctuation does not start a line
+    assert wrap_lines("あいう。えおかきくけこ", 8)[1][0] != "。"
+    assert any("Hello" in ln for ln in wrap_lines("あいうえおHello世界かきくけこ", 10))
+
+
+def test_actor_names_use_the_translation(tmp_path):
+    from lokingual.plugins.rpgmaker import _actor_names
+    root, _ = _game(tmp_path)
+    _write_json(root / "data" / "Actors.json", [None, {"id": 1, "name": "Ann"}])
+    mem = TranslationMemory(str(tmp_path / "m.sqlite"), "de")
+    assert _actor_names(str(root), mem) == {1: "Ann"}
+    mem.set("Ann", "Annabella", TRANSLATED)
+    assert _actor_names(str(root), mem) == {1: "Annabella"}
