@@ -26,6 +26,7 @@ DATAS = [
 COMMON_HIDDENIMPORTS = [
     *collect_submodules("lokingual.plugins"),
     *collect_submodules("keyring.backends"),
+    "ooz",                                  # Oodle decompression (pyooz) for the Conan Exiles plugin
 ]
 if sys.platform == "win32":
     COMMON_HIDDENIMPORTS += [

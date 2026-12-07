@@ -22,6 +22,9 @@ TIMEOUT = 300.0                           # seconds for one scan
 MEMORY_LIMIT = 2 * 1024 ** 3              # bytes: address space (POSIX) / committed memory (Windows)
 MAX_ANSWER = 128 * 1024 ** 2              # bytes of JSON (real games: 10–20 MB)
 READER_FLAG = "--lokingual-renpy-reader"
+# Plugins whose ``_isolated_task`` may run in the reader (the Conan Exiles plugin reads Oodle-compressed
+# mod data with a C decompressor that can crash on damaged input).
+MODULES = ("lokingual.plugins.renpy", "lokingual.plugins.conan")
 
 
 class ScanError(ValueError):
@@ -97,14 +100,18 @@ def child_main(argv: list[str]) -> int:
         limit = int(request.get("max_answer") or MAX_ANSWER)
         _set_limits(int(request.get("memory_limit") or 0), limit, float(request.get("timeout") or TIMEOUT))
         try:
-            from . import _isolated_task
-            answer = {"ok": _isolated_task(str(request["task"]), *request["args"])}
+            module = str(request.get("module") or MODULES[0])
+            if module not in MODULES:
+                raise ValueError(f"unknown reader module {module!r}")
+            import importlib
+            task = importlib.import_module(module)._isolated_task
+            answer = {"ok": task(str(request["task"]), *request["args"])}
             _write_answer(answer_path, answer, limit)
             return 0
         except MemoryError:
-            answer = {"error": "The game's scripts need more memory than allowed."}
+            answer = {"error": "The data needs more memory than allowed."}
         except _AnswerTooLarge:
-            answer = {"error": "The game's scripts produce more text than allowed."}
+            answer = {"error": "The data produces more text than allowed."}
         except BaseException as e:            # noqa: BLE001 – report everything, the parent decides
             msg = str(e).splitlines()[0] if str(e) else ""
             answer = {"error": f"{type(e).__name__}: {msg}"[:300]}
@@ -209,13 +216,16 @@ def _crashed(code) -> bool:
 
 
 def run(task: str, *args, timeout: float = TIMEOUT, memory_limit: int = MEMORY_LIMIT,
-        max_answer: int = MAX_ANSWER):
-    """Run ``_isolated_task(task, *args)`` (in ``lokingual.plugins.renpy``) in a reader process and
-    return its JSON result. Raises :class:`ScanError` on failure, crash, timeout or a limit."""
+        max_answer: int = MAX_ANSWER, module: str = MODULES[0], what: str = "the game's scripts"):
+    """Run ``_isolated_task(task, *args)`` of ``module`` (one of :data:`MODULES`) in a reader process
+    and return its JSON result. Raises :class:`ScanError` on failure, crash, timeout or a limit.
+    ``what`` names the data in error messages."""
+    if module not in MODULES:
+        raise ValueError(f"unknown reader module {module!r}")
     with tempfile.TemporaryDirectory(prefix="lokingual-renpy-", ignore_cleanup_errors=True) as tmp:
         request, answer = os.path.join(tmp, "request.json"), os.path.join(tmp, "answer.json")
         with open(request, "w", encoding="utf-8") as f:
-            json.dump({"task": task, "args": list(args), "memory_limit": memory_limit,
+            json.dump({"task": task, "args": list(args), "module": module, "memory_limit": memory_limit,
                        "max_answer": max_answer, "timeout": timeout}, f)
         cmd = _reader_command(request, answer)
         job = None
@@ -242,14 +252,14 @@ def run(task: str, *args, timeout: float = TIMEOUT, memory_limit: int = MEMORY_L
                 except subprocess.TimeoutExpired:
                     pass
         if timed_out:
-            raise ScanError(f"Reading the game's scripts took longer than {int(timeout)} s and was stopped.")
+            raise ScanError(f"Reading {what} took longer than {int(timeout)} s and was stopped.")
         try:
             size = os.path.getsize(answer)
         except OSError:
             size = -1
         if size < 0:
             if _crashed(code):
-                raise ScanError(f"Reading the game's scripts crashed (exit code {code}). A script file may be "
+                raise ScanError(f"Reading {what} crashed (exit code {code}). A file may be "
                                 "damaged, crafted to crash readers, or need more memory than allowed.")
             raise ScanError(f"The script reader could not run (exit code {code}).")
         if size > max_answer + 16384:
@@ -262,5 +272,5 @@ def run(task: str, *args, timeout: float = TIMEOUT, memory_limit: int = MEMORY_L
     if not isinstance(msg, dict) or ("ok" not in msg and "error" not in msg):
         raise ScanError("The script reader sent an unexpected answer.")
     if "error" in msg:
-        raise ScanError(f"Reading the game's scripts failed: {msg['error']}")
+        raise ScanError(f"Reading {what} failed: {msg['error']}")
     return msg["ok"]

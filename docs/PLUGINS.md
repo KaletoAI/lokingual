@@ -4,7 +4,7 @@ A plugin teaches Lokingual one game or engine: where it is installed, how to rea
 how to write the translation back. Everything else – the translation memory, the LLM calls,
 refusal handling, the review window, the GUI and the CLI – comes from the core.
 
-Two complete plugins serve as reference:
+Complete plugins that serve as reference:
 
 - **RimWorld** (`src/lokingual/plugins/rimworld/`): one game with many mods, XML files, a separate
   translation mod.
@@ -14,6 +14,9 @@ Two complete plugins serve as reference:
 - **Ren'Py** (`src/lokingual/plugins/renpy/`): reads pickled compiled scripts safely (restricted
   unpickler in `rpyc.py`), uses the engine's own dialogue identifiers and writes the translation to
   the engine's translation folder (`game/tl/<language>/`).
+- **Conan Exiles Enhanced** (`src/lokingual/plugins/conan/`): binary Unreal Engine 5 formats (pak,
+  IoStore, locres); scans cooked packages for `FText` entries and ships the translation as an
+  extra pak that extends one of the game's localization tables.
 
 ## What a plugin does
 

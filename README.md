@@ -19,7 +19,7 @@ keeps a translation memory.
 - **API keys live in the system keyring:** Secret Service/KWallet on Linux, Credential Manager on Windows.
   They are never stored in config files.
 - **Game plugins** find the game, extract its texts and deploy the translation.
-  - Included: **RimWorld**, **RPG Maker MV/MZ** and **Ren'Py**.
+  - Included: **RimWorld**, **RPG Maker MV/MZ**, **Ren'Py** and **Conan Exiles Enhanced**.
   - RPG Maker: set the game folder with `lokingual set-path rpgmaker /path/to/game`. Games that use
     SRD_TranslationEngine get the translation as a new language in the game's options menu; other games
     get their data files replaced. Every changed file is kept in `lokingual_original/` inside the game.
@@ -29,6 +29,11 @@ keeps a translation memory.
     start, and **Shift+L** in the game switches between the translation and the original. Translations the game
     ships itself (`game/tl/…`) can be chosen as the source language. A game that has only `.rpy` files must be
     started once, so that Ren'Py compiles them.
+  - Conan Exiles Enhanced: translates the texts of the Workshop mods in `ConanSandbox/Mods/modlist.txt`. The
+    build writes `ConanSandbox/Content/Paks/Lokingual_<language>_P.pak` (with `.utoc`/`.ucas`). It replaces one of
+    the game's own text tables (`Exiles_EARhino_DLC`) with a copy that also holds the mod texts, so **build again
+    after every game update**. Only the client needs the files; texts a mod draws without Unreal's localization
+    (for example some dropdown entries) stay in English.
   - Want another game? See [docs/PLUGINS.md](docs/PLUGINS.md).
 
 ## Install (from source)
@@ -82,4 +87,5 @@ See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## License
 
-MIT
+GPL-3.0-or-later (see [LICENSE](LICENSE)). The Conan Exiles plugin reads Oodle-compressed game files
+with [pyooz](https://pypi.org/project/pyooz/), which is licensed under the GPL-3.0.
