@@ -86,7 +86,7 @@
   image API endpoint, cost per image in estimates, try enable_thinking=false, prompt with the
   already translated strings so wording matches the rest of the translation.
 
-- Engine plugins for games without mods: Ren'Py, RPG Maker MV/MZ, Unity (I2 Localization, XUnity.AutoTranslator text files)
+- Engine plugins for games without mods: Ren'Py, RPG Maker MV/MZ, Unity (done: ANToolkit games; open: I2 Localization, XUnity.AutoTranslator text files)
 - More game plugins (e.g. Kenshi)
 - Mod manager integration
 - Localized UI

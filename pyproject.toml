@@ -25,6 +25,7 @@ lokingual-gui = "lokingual.gui.app:main"
 rimworld = "lokingual.plugins.rimworld:RimWorldPlugin"
 rpgmaker = "lokingual.plugins.rpgmaker:RpgMakerPlugin"
 renpy = "lokingual.plugins.renpy:RenPyPlugin"
+antoolkit = "lokingual.plugins.antoolkit:ANToolkitPlugin"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/lokingual"]

@@ -37,4 +37,7 @@ def load_plugins() -> dict[str, GamePlugin]:
     if "renpy" not in found:
         from .renpy import RenPyPlugin
         found["renpy"] = RenPyPlugin()
+    if "antoolkit" not in found:
+        from .antoolkit import ANToolkitPlugin
+        found["antoolkit"] = ANToolkitPlugin()
     return found

@@ -19,7 +19,7 @@ keeps a translation memory.
 - **API keys live in the system keyring:** Secret Service/KWallet on Linux, Credential Manager on Windows.
   They are never stored in config files.
 - **Game plugins** find the game, extract its texts and deploy the translation.
-  - Included: **RimWorld**, **RPG Maker MV/MZ** and **Ren'Py**.
+  - Included: **RimWorld**, **RPG Maker MV/MZ**, **Ren'Py** and **ANToolkit** (Unity games such as Third Crisis).
   - RPG Maker: set the game folder with `lokingual set-path rpgmaker /path/to/game`. Games that use
     SRD_TranslationEngine get the translation as a new language in the game's options menu; other games
     get their data files replaced. Every changed file is kept in `lokingual_original/` inside the game.
@@ -29,6 +29,12 @@ keeps a translation memory.
     start, and **Shift+L** in the game switches between the translation and the original. Translations the game
     ships itself (`game/tl/…`) can be chosen as the source language. A game that has only `.rpy` files must be
     started once, so that Ren'Py compiles them.
+  - ANToolkit (Unity games by Anduo Games, e.g. Third Crisis): add a game with
+    `lokingual game add antoolkit /path/to/game`. The texts are read from a translation file the game ships
+    (`<Game>_Data/StreamingAssets/Languages/translated_*_translation.json`, which also holds the English
+    original). The build writes `customtranslated_Custom.json` next to it; in the game choose Settings → Game →
+    Language → **Custom Custom**. The game's own files are not changed. Switch the game back to English before
+    deleting that file: the game does not start its language settings when the chosen file is missing.
   - Want another game? See [docs/PLUGINS.md](docs/PLUGINS.md).
 
 ## Install (from source)

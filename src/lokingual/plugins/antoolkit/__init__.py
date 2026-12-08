@@ -1,0 +1,515 @@
+"""ANToolkit plugin: Unity games built on Anduo Games' ANToolkit (e.g. Third Crisis).
+
+These games load translations from ``<Game>_Data/StreamingAssets/Languages``. Next to the
+translations they ship (``translated_<code>_translation.json``) the game also loads every
+``customtranslated_<name>.json`` and offers it in Settings → Game → Language as "Custom <name>".
+
+A shipped translation file lists every text of the game together with its English original
+(``originalText``), so it serves as the template: the scan reads the originals from it, and the
+build writes a copy with Lokingual's translations in place of the shipped ones. Texts without a
+translation get their English original – the game shows an empty text (or fails) when an entry is
+missing or empty.
+
+The file is called ``customtranslated_Custom.json`` on purpose: parts of the game's interface
+convert the language name to the game's ``Language`` enum on every frame, and only ``Custom`` is
+a member of it. Any other name throws an exception per frame and component.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import time
+
+from ...core.fsutil import atomic_write_text, long_path
+from ...core.memory import TranslationMemory
+from ...core.units import ModInfo, TextUnit, is_translatable as _core_is_translatable
+from ..base import BuildResult, GameInstall, GamePlugin, free_path, inside
+
+__all__ = ["ANToolkitPlugin", "LANGUAGES", "OUTPUT_NAME", "decode", "encode", "is_translatable"]
+
+LANGUAGES_DIR = ("StreamingAssets", "Languages")
+OUTPUT_NAME = "customtranslated_Custom.json"
+MENU_NAME = "Custom Custom"                  # how the game lists OUTPUT_NAME ("Custom " + name)
+MARKER = "Lokingual"                         # top-level key of our file (the game ignores unknown keys)
+MAX_TEMPLATE_BYTES = 256 * 1024 * 1024
+_TEMPLATE_RE = re.compile(r"translated_([A-Za-z0-9_-]+)_translation\.json")
+_CODE_MARKER_UTF16 = "customtranslated_".encode("utf-16-le")
+_CODE_MARKER_UTF8 = b"customtranslated_"
+_SAFE_CODE_RE = re.compile(r"[A-Za-z0-9_-]+")
+_SCAN_SKIP_DIRS = frozenset({"node_modules", "__pycache__", "MonoBleedingEdge"})
+
+# Lokingual language code -> English name (the game itself knows only "Custom"). Latin script only:
+# the game switches to its Cyrillic/CJK fonts only for its own Russian/Chinese/Japanese, never for
+# a custom language.
+LANGUAGES: dict[str, str] = {
+    "de": "German",
+    "en": "English",
+    "fr": "French",
+    "es": "Spanish",
+    "it": "Italian",
+    "pl": "Polish",
+    "pt-br": "Brazilian Portuguese",
+    "nl": "Dutch",
+    "cs": "Czech",
+    "tr": "Turkish",
+    "sv": "Swedish",
+}
+
+# ------------------------------------------------------------------ text codes
+# The dialogue parser replaces ``#Name#`` (dialogue variables, ``#SaveKey_x#``, ``#Syn_Word#``,
+# ``#Syn_Word<nocap>#``). They become ``{#Name}`` placeholders, which the core protects.
+_CODE = r"[A-Za-z_][A-Za-z0-9_]*(?:=[^#{}<>\r\n]*)?(?:<[A-Za-z]+>)?"   # Name, SaveKey_k=v, Syn_X<nocap>
+_VAR_RE = re.compile(r"#(" + _CODE + r")#")
+_TOKEN_RE = re.compile(r"\{#(" + _CODE + r")\}")
+_TAG_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9-]*(?:=[^<>]*)?>")      # rich-text tags, not "<:: text ::>"
+
+
+def _encodable(original: str) -> bool:
+    return bool(original) and "#" in original and "{#" not in original
+
+
+def encode(text: str) -> str:
+    """``#Name#`` -> ``{#Name}``. A text that already contains ``{#`` stays as it is."""
+    if not _encodable(text):
+        return text
+    return _VAR_RE.sub(lambda m: "{#" + m.group(1) + "}", text)
+
+
+def decode(text: str, original: str) -> str:
+    """Inverse of :func:`encode` for ``text`` (the encoded original or its translation);
+    ``original`` is the game's text, so ``decode(encode(s), s) == s`` for every string."""
+    if not text or "{#" not in text or not _encodable(original):
+        return text
+    return _TOKEN_RE.sub(lambda m: "#" + m.group(1) + "#", text)
+
+
+def is_translatable(source: str) -> bool:
+    """Natural language left after removing rich-text tags and ``{#…}`` codes."""
+    if not source:
+        return False
+    rest = _TAG_RE.sub(" ", _TOKEN_RE.sub(" ", source))
+    return _core_is_translatable(rest)
+
+
+# ------------------------------------------------------------------ the template
+# section -> (id field, [(source field, translation field)], kind)
+_RECORDS = {
+    "Missions": ("Id", [("Name", "TranslatedName"), ("Description", "TranslatedDescription")], "mission"),
+    "JournalEntries": ("Id", [("Name", "TranslatedName"), ("Contents", "TranslatedContents")], "journal"),
+    "Items": ("Id", [("Name", "TranslatedName"), ("Description", "TranslatedDescription")], "item"),
+    "SceneNames": ("Id", [("Name", "TranslatedName")], "scene"),
+    "Abilities": ("Id", [("Name", "TranslatedName"), ("Tooltip", "TranslatedToolTip")], "ability"),
+}
+_TASKS = ("Tasks", "Id", "DisplayName", "TranslatedDisplayName")
+_SECTIONS = ("Dialogues", "UILocalizations", "LocalizedStrings", *_RECORDS)
+
+MOD_DIALOGUE, MOD_INTERFACE, MOD_CONTENT = "dialogue", "interface", "content"
+
+
+def _str(v) -> str:
+    return v if isinstance(v, str) else ""
+
+
+def _list(v) -> list:
+    return v if isinstance(v, list) else []
+
+
+def _dicts(v) -> list[dict]:
+    return [x for x in _list(v) if isinstance(x, dict)]
+
+
+def _data_dirs(root: str) -> list[str]:
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return []
+    return [os.path.join(root, n) for n in names
+            if n.endswith("_Data") and os.path.isdir(os.path.join(root, n))]
+
+
+def _languages_dir(data_dir: str) -> str:
+    return os.path.join(data_dir, *LANGUAGES_DIR)
+
+
+def _templates(lang_dir: str) -> list[str]:
+    """Shipped translation files, sorted by name (``translated_es_…`` before ``translated_ja_…``)."""
+    try:
+        names = sorted(os.listdir(lang_dir))
+    except OSError:
+        return []
+    out = []
+    for n in names:
+        p = os.path.join(lang_dir, n)
+        if _TEMPLATE_RE.fullmatch(n) and os.path.isfile(p) and not os.path.islink(p):
+            out.append(p)
+    return out
+
+
+def _has_custom_languages(data_dir: str) -> bool:
+    """The game's code knows ``customtranslated_*.json`` (Mono: Assembly-CSharp.dll, IL2CPP: metadata)."""
+    for rel, marker in ((("Managed", "Assembly-CSharp.dll"), _CODE_MARKER_UTF16),
+                        (("il2cpp_data", "Metadata", "global-metadata.dat"), _CODE_MARKER_UTF8)):
+        p = os.path.join(data_dir, *rel)
+        try:
+            if os.path.getsize(p) > 512 * 1024 * 1024:
+                continue
+            with open(long_path(p), "rb") as f:
+                if marker in f.read():
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def _find(root: str) -> tuple[str, str] | None:
+    """(data folder, languages folder) of the ANToolkit game in ``root``."""
+    for data_dir in _data_dirs(root):
+        lang_dir = _languages_dir(data_dir)
+        if _templates(lang_dir) and _has_custom_languages(data_dir):
+            return data_dir, lang_dir
+    return None
+
+
+def _read_json(path: str):
+    if os.path.getsize(path) > MAX_TEMPLATE_BYTES:
+        raise ValueError(f"{path} is larger than {MAX_TEMPLATE_BYTES // (1024 * 1024)} MB")
+    with open(long_path(path), encoding="utf-8-sig") as f:
+        return json.load(f)
+
+
+def _load_template(lang_dir: str) -> tuple[dict, str]:
+    """The first shipped translation file that parses: (data, path)."""
+    errors = []
+    for p in _templates(lang_dir):
+        try:
+            data = _read_json(p)
+        except (OSError, ValueError, RecursionError) as e:
+            errors.append(f"{os.path.basename(p)}: {e}")
+            continue
+        if isinstance(data, dict) and isinstance(data.get("Dialogues"), list):
+            return data, p
+        errors.append(f"{os.path.basename(p)}: not a translation file")
+    detail = ("; ".join(errors[:3])) if errors else "no translated_*_translation.json"
+    raise ValueError(f"No usable translation file in {lang_dir} ({detail}).")
+
+
+def _is_ours(path: str) -> bool:
+    try:
+        data = _read_json(path)
+    except (OSError, ValueError, RecursionError):
+        return False
+    return isinstance(data, dict) and isinstance(data.get(MARKER), dict)
+
+
+def _plain(text: str, limit: int = 160) -> str:
+    t = " ".join(_TAG_RE.sub("", text).split())
+    return t if len(t) <= limit else t[:limit - 1] + "…"
+
+
+# ------------------------------------------------------------------ units
+def _unit(mod: str, kind: str, key: str, raw: str, context: str, extra: dict | None = None) -> TextUnit:
+    src = encode(raw)
+    return TextUnit(mod, kind, key, src, context=context, extra=dict(extra or {}),
+                    translatable=is_translatable(src))
+
+
+def _ambiguous_choices(line: dict) -> set[str]:
+    """Choice ids of a line that several choices with different texts share. The game looks a
+    translation up by id and takes the first match; for these the build writes an empty text, so
+    each choice shows its own English text."""
+    texts: dict[str, set[str]] = {}
+    for ch in _dicts(line.get("Choices")):
+        texts.setdefault(_str(ch.get("choiceId")), set()).add(_str(ch.get("originalText")))
+    return {cid for cid, t in texts.items() if len(t) > 1}
+
+
+def units_from_template(data: dict) -> dict[str, list[TextUnit]]:
+    """All texts of a translation file, grouped into the three packages."""
+    found: dict[str, dict[tuple[str, str], TextUnit]] = {MOD_DIALOGUE: {}, MOD_INTERFACE: {}, MOD_CONTENT: {}}
+
+    def add(mod: str, u: TextUnit) -> None:
+        # The game fills dictionaries in file order, so of several entries with one id the last one counts.
+        k = (u.kind, u.key)
+        if u.source:
+            found[mod][k] = u                   # keeps the position of the first entry
+        else:
+            found[mod].pop(k, None)
+
+    for dlg in _dicts(data.get("Dialogues")):
+        guid = _str(dlg.get("guid"))
+        if not guid:
+            continue
+        name = _str(dlg.get("name"))
+        prev = ""
+        for line in _dicts(dlg.get("Lines")):
+            lid = _str(line.get("LineId"))
+            text = _str(line.get("originalText"))
+            if not lid:
+                continue
+            extra = {"dialogue": name}
+            if prev:
+                extra["context"] = prev
+            add(MOD_DIALOGUE, _unit(MOD_DIALOGUE, "line", f"{guid}/{lid}", text, "dialogue", extra))
+            ambiguous = _ambiguous_choices(line)
+            for ch in _dicts(line.get("Choices")):
+                cid = _str(ch.get("choiceId"))
+                ctext = _str(ch.get("originalText"))
+                if cid in ambiguous:
+                    continue
+                cextra = {"dialogue": name}
+                if text.strip():
+                    cextra["context"] = _plain(text)
+                add(MOD_DIALOGUE, _unit(MOD_DIALOGUE, "choice", f"{guid}/{lid}/{cid}", ctext, "choice", cextra))
+            if text.strip():
+                prev = _plain(text)
+
+    for x in _dicts(data.get("UILocalizations")):
+        guid = _str(x.get("guid"))
+        if guid:
+            add(MOD_INTERFACE, _unit(MOD_INTERFACE, "ui", guid, _str(x.get("originalText")), "interface"))
+    for x in _dicts(data.get("LocalizedStrings")):
+        ident = _str(x.get("Identifier"))
+        if ident:
+            add(MOD_INTERFACE, _unit(MOD_INTERFACE, "string", ident, _str(x.get("originalText")), "interface",
+                                     {"id": ident}))
+
+    for section, (id_field, fields, kind) in _RECORDS.items():
+        for x in _dicts(data.get(section)):
+            rid = _str(x.get(id_field))
+            if not rid:
+                continue
+            name = _str(x.get("Name"))
+            for src_field, _dst in fields:
+                extra = {"id": rid}
+                if src_field != "Name" and name.strip():
+                    extra["context"] = _plain(name)
+                ctx = f"{kind} {src_field.lower()}"
+                add(MOD_CONTENT, _unit(MOD_CONTENT, f"{kind}.{src_field}", rid, _str(x.get(src_field)), ctx, extra))
+            if section == "Missions":
+                _key, tid_field, tsrc, _tdst = _TASKS
+                for t in _dicts(x.get(_key)):
+                    tid = _str(t.get(tid_field))
+                    if tid:
+                        extra = {"id": tid}
+                        if name.strip():
+                            extra["context"] = _plain(name)
+                        add(MOD_CONTENT, _unit(MOD_CONTENT, "mission.Task", f"{rid}/{tid}", _str(t.get(tsrc)),
+                                               "mission task", extra))
+    return {mod: list(units.values()) for mod, units in found.items()}
+
+
+def translate_template(data: dict, lookup) -> tuple[dict, int]:
+    """A copy of ``data`` with every translation field set to ``lookup(raw original)`` or, when that
+    returns None, to the original. Returns (new data, number of translated texts)."""
+    count = 0
+
+    def tr(raw: str) -> str:
+        nonlocal count
+        if not raw:
+            return raw
+        dst = lookup(raw)
+        if dst is None:
+            return raw
+        count += 1
+        return dst
+
+    out = json.loads(json.dumps(data))           # deep copy, plain JSON types only
+    for dlg in _dicts(out.get("Dialogues")):
+        if not isinstance(dlg.get("Lines"), list):
+            dlg["Lines"] = []
+        for line in _dicts(dlg.get("Lines")):
+            line["text"] = tr(_str(line.get("originalText")))
+            if not isinstance(line.get("Choices"), list):
+                line["Choices"] = []
+            ambiguous = _ambiguous_choices(line)
+            for ch in _dicts(line.get("Choices")):
+                cid = _str(ch.get("choiceId"))
+                ch["text"] = "" if cid in ambiguous else tr(_str(ch.get("originalText")))
+    for section in ("UILocalizations", "LocalizedStrings"):
+        for x in _dicts(out.get(section)):
+            x["text"] = tr(_str(x.get("originalText")))
+    for section, (_id, fields, _kind) in _RECORDS.items():
+        for x in _dicts(out.get(section)):
+            for src_field, dst_field in fields:
+                x[dst_field] = tr(_str(x.get(src_field)))
+            if section == "Missions":
+                key, _tid, tsrc, tdst = _TASKS
+                if not isinstance(x.get(key), list):
+                    x[key] = []
+                for t in _dicts(x.get(key)):
+                    t[tdst] = tr(_str(t.get(tsrc)))
+    for section in _SECTIONS:                     # the game iterates every list: never leave one out
+        if not isinstance(out.get(section), list):
+            out[section] = []
+    return out, count
+
+
+# ------------------------------------------------------------------ plugin
+class ANToolkitPlugin(GamePlugin):
+    id = "antoolkit"
+    name = "ANToolkit (Unity)"
+    languages = LANGUAGES
+    multi_instance = True
+
+    def __init__(self) -> None:
+        self._cache: dict[str, tuple[tuple, dict, str]] = {}   # languages dir -> (signature, data, path)
+
+    # ------------------------------------------------------------- template cache
+    @staticmethod
+    def _signature(lang_dir: str) -> tuple:
+        sig = []
+        for p in _templates(lang_dir):
+            try:
+                st = os.stat(p)
+                sig.append((os.path.basename(p), st.st_size, st.st_mtime_ns))
+            except OSError:
+                continue
+        return tuple(sig)
+
+    def _template(self, install: GameInstall) -> tuple[dict, str]:
+        found = _find(install.path)
+        if found is None:
+            raise ValueError(f"No ANToolkit game with translation files in {install.path}")
+        lang_dir = found[1]
+        sig = self._signature(lang_dir)
+        hit = self._cache.get(lang_dir)
+        if hit and hit[0] == sig:
+            return hit[1], hit[2]
+        data, path = _load_template(lang_dir)
+        self._cache[lang_dir] = (sig, data, path)
+        return data, path
+
+    # ------------------------------------------------------------- detect
+    def detect(self, settings: dict) -> list[GameInstall]:
+        raw = settings.get("game_path") if isinstance(settings, dict) else ""
+        inst = self.probe(raw) if isinstance(raw, str) else None
+        return [inst] if inst is not None else []
+
+    def probe(self, path: str) -> GameInstall | None:
+        if not isinstance(path, str) or not path.strip():
+            return None
+        try:
+            base = os.path.realpath(os.path.expanduser(path.strip()))
+            if not os.path.isdir(base):
+                return None
+            root = base
+            if base.endswith("_Data") and _find(base) is None:     # the user picked <Game>_Data itself
+                root = os.path.dirname(base)
+            found = _find(root)
+        except (OSError, ValueError):
+            return None
+        if found is None:
+            return None
+        title = os.path.basename(found[0])[:-len("_Data")] or os.path.basename(root)
+        return GameInstall(self.id, root, "", {"title": title})
+
+    def find_installs(self, folder: str, max_depth: int = 3) -> list[GameInstall]:
+        if not isinstance(folder, str) or not folder.strip():
+            return []
+        start = os.path.realpath(os.path.expanduser(folder.strip()))
+        if not os.path.isdir(start):
+            return []
+        found: dict[str, GameInstall] = {}
+
+        def walk(path: str, depth: int) -> None:
+            inst = self.probe(path)
+            if inst is not None:
+                found.setdefault(inst.path, inst)
+                return
+            if depth >= max_depth:
+                return
+            try:
+                entries = sorted(os.scandir(path), key=lambda e: e.name)
+            except OSError:
+                return
+            for e in entries:
+                if e.name.startswith(".") or e.name in _SCAN_SKIP_DIRS or e.name.endswith("_Data"):
+                    continue
+                try:
+                    if e.is_symlink() or not e.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                walk(e.path, depth + 1)
+
+        walk(start, 0)
+        return sorted(found.values(), key=lambda i: (str(i.extra.get("title", "")).casefold(), i.path))
+
+    def source_language(self, install: GameInstall, settings: dict | None) -> str:
+        return "English"
+
+    # ------------------------------------------------------------- scan
+    def _title(self, install: GameInstall) -> str:
+        return str(install.extra.get("title") or "") or os.path.basename(install.path) or self.name
+
+    def list_mods(self, install: GameInstall, settings: dict) -> list[ModInfo]:
+        data, _path = self._template(install)
+        units = units_from_template(data)
+        title = self._title(install)
+        names = {MOD_DIALOGUE: "Dialogue", MOD_INTERFACE: "Interface",
+                 MOD_CONTENT: "Missions, items, journal and abilities"}
+        return [ModInfo(mid, f"{title} – {label}", install.path) for mid, label in names.items() if units[mid]]
+
+    def extract(self, install: GameInstall, mod: ModInfo) -> list[TextUnit]:
+        data, _path = self._template(install)
+        return units_from_template(data).get(mod.mod_id, [])
+
+    # ------------------------------------------------------------- build
+    def build(self, install: GameInstall, units: dict[str, list[TextUnit]], mods: dict[str, ModInfo],
+              memory: TranslationMemory, lang: str, settings: dict, backup_dir: str = "") -> BuildResult:
+        if not isinstance(lang, str) or not _SAFE_CODE_RE.fullmatch(lang):
+            raise ValueError(f"Invalid language code: {lang!r}")
+        if lang not in self.languages:
+            raise ValueError(f"{self.name} has no language {lang!r}")
+        found = _find(install.path)
+        if found is None:
+            raise ValueError(f"No ANToolkit game with translation files in {install.path}")
+        _data_dir, lang_dir = found
+        data, template_path = self._template(install)
+
+        # Only texts of the packages that were scanned (and selected) get a translation.
+        wanted: dict[str, str] = {}                 # encoded source -> package id
+        for mid, mod_units in units.items():
+            for u in mod_units:
+                if u.translatable:
+                    wanted.setdefault(u.source, mid)
+        cache: dict[str, str | None] = {}           # raw original -> translation (decoded)
+
+        def lookup(raw: str) -> str | None:
+            if raw not in cache:
+                src = encode(raw)
+                dst = memory.translation(src) if src in wanted else None
+                cache[raw] = decode(dst, raw) if dst is not None else None
+            return cache[raw]
+
+        out_data, _entries = translate_template(data, lookup)
+        counts: dict[str, int] = {}                 # package -> translated texts (each distinct text once)
+        for raw, dst in cache.items():
+            if dst is not None:
+                mid = wanted[encode(raw)]
+                counts[mid] = counts.get(mid, 0) + 1
+        total = sum(counts.values())
+        out_data[MARKER] = {"language": lang, "template": os.path.basename(template_path),
+                            "built": time.strftime("%Y-%m-%d %H:%M:%S")}
+
+        out = os.path.join(lang_dir, OUTPUT_NAME)
+        if not inside(out, install.path) or os.path.islink(out):
+            raise ValueError(f"Refusing to write outside the game folder: {out}")
+        backup_path = ""
+        if os.path.exists(out):
+            if not _is_ours(out):
+                raise ValueError(f"{out} exists and was not written by Lokingual – not overwriting it.")
+            if backup_dir:
+                os.makedirs(long_path(backup_dir), exist_ok=True)
+                stamp = time.strftime("%Y%m%d-%H%M%S")
+                backup_path = free_path(os.path.join(backup_dir, f"{stamp}-{OUTPUT_NAME}"), lambda _p: False)
+                shutil.copy2(long_path(out), long_path(backup_path))
+        atomic_write_text(out, json.dumps(out_data, ensure_ascii=False, separators=(",", ":")))
+
+        warnings = [f"In the game choose Settings → Game → Language → '{MENU_NAME}'. Switch the game back to "
+                    f"English before you delete {OUTPUT_NAME}: the game does not start its language "
+                    "settings when the chosen file is missing."]
+        written = [(mods[m].name if m in mods else m, n) for m, n in counts.items()]
+        return BuildResult(out, total, written, backup_path=backup_path, warnings=warnings)
