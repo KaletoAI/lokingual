@@ -204,8 +204,12 @@ def test_duplicates_follow_the_game(tmp_path):
         {"choiceId": "Same", "originalText": "Give him the supplies.", "text": ""},
         {"choiceId": "", "originalText": "How are you?", "text": ""},
     ]
-    t["UILocalizations"] = [{"guid": "u1", "originalText": "Old label", "text": ""},
-                            {"guid": "u1", "originalText": "History", "text": ""}]
+    t["UILocalizations"] = [{"guid": "u1", "originalText": "History", "text": ""},
+                            {"guid": "u1", "originalText": "History", "text": ""},
+                            {"guid": "u9", "originalText": "Auto", "text": ""},
+                            {"guid": "u9", "originalText": "History", "text": ""},
+                            {"guid": "box", "originalText": "Lorem ipsum dolor sit amet.", "text": ""},
+                            {"guid": "tag", "originalText": "CharacterName", "text": ""}]
     t["Items"].append({"Id": "I1", "Name": "Pear", "Description": "A green pear.",
                        "TranslatedName": "", "TranslatedDescription": ""})
     t["Dialogues"][0]["Lines"][2]["originalText"] = "<:: Attention citizens. ::>"
@@ -217,7 +221,8 @@ def test_duplicates_follow_the_game(tmp_path):
     assert ("choice", "g1/line_0/Same") not in dia          # ambiguous id: not translatable in the game
     assert dia[("choice", "g1/line_0/")].source == "How are you?"
     assert dia[("line", "g1/line_2")].translatable          # "<:: … ::>" is no tag
-    assert [u.source for u in units["interface"] if u.kind == "ui"] == ["History"]      # last one wins
+    # u9: one id for two labels; box/tag: texts the game fills in at runtime -> left out
+    assert [u.key for u in units["interface"] if u.kind == "ui"] == ["u1"]
     assert {u.source for u in units["content"] if u.key == "I1"} == {"Pear", "A green pear."}
     mem = _memory(tmp_path, {"Talk to him.": "Rede mit ihm.", "How are you?": "Wie geht's?", "History": "Verlauf",
                              "Pear": "Birne"})
@@ -225,7 +230,7 @@ def test_duplicates_follow_the_game(tmp_path):
     data = json.loads((langs / OUTPUT_NAME).read_text(encoding="utf-8"))
     choices = data["Dialogues"][0]["Lines"][0]["Choices"]
     assert [c["text"] for c in choices] == ["", "", "Wie geht's?"]   # "" -> the game shows each own English text
-    assert data["UILocalizations"][1]["text"] == "Verlauf"
+    assert [(x["guid"], x["text"]) for x in data["UILocalizations"]] == [("u1", "Verlauf"), ("u1", "Verlauf")]
     assert data["Items"][1]["TranslatedName"] == "Birne"
 
 

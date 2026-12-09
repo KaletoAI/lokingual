@@ -225,6 +225,24 @@ def _ambiguous_choices(line: dict) -> set[str]:
     return {cid for cid, t in texts.items() if len(t) > 1}
 
 
+_RUNTIME_PLACEHOLDER_RE = re.compile(r"\s*(?:Lorem ipsum\b|CharacterName\s*$|New Text\s*$)", re.I)
+
+
+def _skipped_ui_guids(data: dict) -> set[str]:
+    """Interface entries the build leaves out of the file.
+
+    The game sets the text of every element with an interface id from the file whenever the
+    element appears. Some ids belong to texts the game fills in at runtime (the dialogue text box
+    holds "Lorem ipsum", name tags "CharacterName"), and some ids are shared by elements with
+    different texts (the Auto and History buttons). Writing them would replace the dialogue line or
+    label each time. For a missing id the game keeps the element's own text (it logs an error)."""
+    texts: dict[str, set[str]] = {}
+    for x in _dicts(data.get("UILocalizations")):
+        texts.setdefault(_str(x.get("guid")), set()).add(_str(x.get("originalText")))
+    return {g for g, t in texts.items()
+            if g and (len(t) > 1 or any(_RUNTIME_PLACEHOLDER_RE.match(v) for v in t))}
+
+
 def units_from_template(data: dict) -> dict[str, list[TextUnit]]:
     """All texts of a translation file, grouped into the three packages."""
     found: dict[str, dict[tuple[str, str], TextUnit]] = {MOD_DIALOGUE: {}, MOD_INTERFACE: {}, MOD_CONTENT: {}}
@@ -265,9 +283,10 @@ def units_from_template(data: dict) -> dict[str, list[TextUnit]]:
             if text.strip():
                 prev = _plain(text)
 
+    skipped_ui = _skipped_ui_guids(data)
     for x in _dicts(data.get("UILocalizations")):
         guid = _str(x.get("guid"))
-        if guid:
+        if guid and guid not in skipped_ui:
             add(MOD_INTERFACE, _unit(MOD_INTERFACE, "ui", guid, _str(x.get("originalText")), "interface"))
     for x in _dicts(data.get("LocalizedStrings")):
         ident = _str(x.get("Identifier"))
@@ -327,6 +346,10 @@ def translate_template(data: dict, lookup) -> tuple[dict, int]:
             for ch in _dicts(line.get("Choices")):
                 cid = _str(ch.get("choiceId"))
                 ch["text"] = "" if cid in ambiguous else tr(_str(ch.get("originalText")))
+    skipped_ui = _skipped_ui_guids(out)
+    if isinstance(out.get("UILocalizations"), list):
+        out["UILocalizations"] = [x for x in out["UILocalizations"]
+                                  if not (isinstance(x, dict) and _str(x.get("guid")) in skipped_ui)]
     for section in ("UILocalizations", "LocalizedStrings"):
         for x in _dicts(out.get(section)):
             x["text"] = tr(_str(x.get("originalText")))
