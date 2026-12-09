@@ -262,6 +262,22 @@ def fit_label(source: str, translation: str) -> str:
     return f"<size={percent}%>{translation}"
 
 
+def _shared_record_ids(section: str, records) -> set[str]:
+    """Record ids that the game's file gives to several different records (Third Crisis: 19 outfits
+    share one item id). The game keeps the last of them, so every one of those items would show the
+    same name. Such records are left out of the file: for a missing record the game looks the id up
+    safely and shows the record's own English texts."""
+    id_field, fields, _kind = _RECORDS[section]
+    seen: dict[str, set[str]] = {}
+    for x in _dicts(records):
+        rid = _str(x.get(id_field))
+        src = [_str(x.get(f)) for f, _dst in fields]
+        if section == "Missions":
+            src += [(_str(t.get(_TASKS[1])), _str(t.get(_TASKS[2]))) for t in _dicts(x.get(_TASKS[0]))]
+        seen.setdefault(rid, set()).add(json.dumps(src))
+    return {rid for rid, v in seen.items() if len(v) > 1}
+
+
 def _placeholder_ui_guids(data: dict) -> set[str]:
     """Interface ids whose text is a designer's placeholder ("Lorem ipsum", "CharacterName") that the
     game replaces at runtime. They are written with an empty text and never translated: the game
@@ -328,9 +344,10 @@ def units_from_template(data: dict) -> dict[str, list[TextUnit]]:
                                      {"id": ident}))
 
     for section, (id_field, fields, kind) in _RECORDS.items():
+        shared = _shared_record_ids(section, data.get(section))
         for x in _dicts(data.get(section)):
             rid = _str(x.get(id_field))
-            if not rid:
+            if not rid or rid in shared:
                 continue
             name = _str(x.get("Name"))
             for src_field, _dst in fields:
@@ -388,7 +405,10 @@ def translate_template(data: dict, lookup) -> tuple[dict, int]:
             x["text"] = fit_label(src, x["text"])
     for x in _dicts(out.get("LocalizedStrings")):
         x["text"] = tr(_str(x.get("originalText")))
-    for section, (_id, fields, _kind) in _RECORDS.items():
+    for section, (id_field, fields, _kind) in _RECORDS.items():
+        shared = _shared_record_ids(section, out.get(section))
+        if shared and isinstance(out.get(section), list):
+            out[section] = [x for x in out[section] if not (isinstance(x, dict) and _str(x.get(id_field)) in shared)]
         for x in _dicts(out.get(section)):
             for src_field, dst_field in fields:
                 x[dst_field] = tr(_str(x.get(src_field)))

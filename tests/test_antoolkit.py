@@ -225,7 +225,7 @@ def test_duplicates_follow_the_game(tmp_path):
     assert dia[("line", "g1/line_2")].translatable          # "<:: … ::>" is no tag
     # u9: one id for two labels, the last one counts; box/tag: placeholders, not translated
     assert [(u.key, u.source) for u in units["interface"] if u.kind == "ui"] == [("u1", "History"), ("u9", "History")]
-    assert {u.source for u in units["content"] if u.key == "I1"} == {"Pear", "A green pear."}
+    assert "I1" not in {u.key for u in units["content"]}     # two different items with one id: left out
     mem = _memory(tmp_path, {"Talk to him.": "Rede mit ihm.", "How are you?": "Wie geht's?", "History": "Verlauf",
                              "Pear": "Birne"})
     p.build(inst, units, mods, mem, "de", {}, "")
@@ -236,7 +236,7 @@ def test_duplicates_follow_the_game(tmp_path):
     assert [(x["guid"], x["text"]) for x in data["UILocalizations"]] == [
         ("u1", "Verlauf"), ("u1", "Verlauf"), ("u9", "Auto"), ("u9", "Verlauf"),
         ("box", ""), ("tag", "")]
-    assert data["Items"][1]["TranslatedName"] == "Birne"
+    assert data["Items"] == []
 
 
 def test_more_codes():
@@ -317,3 +317,22 @@ def test_empty_translation_keeps_the_original():
     out, n = antoolkit.translate_template(_template(), lambda raw: "")
     assert out["UILocalizations"][0]["text"] == out["UILocalizations"][0]["originalText"]
     assert n == 0
+
+
+def test_items_sharing_one_id_are_left_out(tmp_path):
+    t = _template()
+    t["Items"] += [{"Id": "S", "Name": "Holy Armor", "Description": "", "TranslatedName": "", "TranslatedDescription": ""},
+                   {"Id": "S", "Name": "Sheer Swimsuit", "Description": "", "TranslatedName": "", "TranslatedDescription": ""},
+                   {"Id": "D", "Name": "Pear", "Description": "", "TranslatedName": "", "TranslatedDescription": ""},
+                   {"Id": "D", "Name": "Pear", "Description": "", "TranslatedName": "", "TranslatedDescription": ""}]
+    root, langs = _game(tmp_path, template=t)
+    p = ANToolkitPlugin()
+    inst = p.probe(str(root))
+    mods, units = _scan(p, inst)
+    keys = {u.key for u in units["content"]}
+    assert "S" not in keys and "D" in keys
+    p.build(inst, units, mods, _memory(tmp_path, {"Sheer Swimsuit": "Badeanzug", "Pear": "Birne"}), "de", {}, "")
+    items = json.loads((langs / OUTPUT_NAME).read_text(encoding="utf-8"))["Items"]
+    # the game would show the last name for every item with id S; without the entry each shows its own
+    assert [x["Id"] for x in items if x["Id"] in ("S", "D")] == ["D", "D"]
+    assert {x["TranslatedName"] for x in items if x["Id"] == "D"} == {"Birne"}
