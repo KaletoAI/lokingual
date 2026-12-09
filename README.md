@@ -35,6 +35,8 @@ keeps a translation memory.
     original). The build writes `customtranslated_Custom.json` next to it; in the game choose Settings → Game →
     Language → **Custom Custom**. The game's own files are not changed. Switch the game back to English before
     deleting that file: the game does not start its language settings when the chosen file is missing.
+    Interface texts that the game fills in itself (item menus, names, values) keep the game's text, and
+    translated button labels that are longer than the original are set in a smaller font.
   - Want another game? See [docs/PLUGINS.md](docs/PLUGINS.md).
 
 ## Install (from source)

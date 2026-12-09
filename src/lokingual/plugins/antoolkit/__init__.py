@@ -228,6 +228,40 @@ def _ambiguous_choices(line: dict) -> set[str]:
 _RUNTIME_PLACEHOLDER_RE = re.compile(r"\s*(?:Lorem ipsum\b|CharacterName\s*$|New Text\s*$)", re.I)
 
 
+_KNOWN_UI_FILE = os.path.join(os.path.dirname(__file__), "known_ui.json")
+_known_ui_cache: tuple[frozenset[str], frozenset[str]] | None = None
+FIT_MAX_CHARS = 25                           # interface texts up to this length are shrunk to fit
+FIT_MIN_PERCENT = 70
+
+
+def _known_ui() -> tuple[frozenset[str], frozenset[str]]:
+    """(ids of texts the game fills in at runtime, ids of TextMeshPro elements), read from the
+    games' assets once and shipped with the plugin (known_ui.json; ids are random UUIDs, so they
+    only ever match the game they were read from)."""
+    global _known_ui_cache
+    if _known_ui_cache is None:
+        try:
+            with open(_KNOWN_UI_FILE, encoding="utf-8") as f:
+                raw = json.load(f)
+            _known_ui_cache = (frozenset(raw.get("runtime") or ()), frozenset(raw.get("textmeshpro") or ()))
+        except (OSError, ValueError):
+            _known_ui_cache = (frozenset(), frozenset())
+    return _known_ui_cache
+
+
+def fit_label(source: str, translation: str) -> str:
+    """A translation of a short TextMeshPro label that is longer than the original gets a smaller
+    font (``<size=NN%>``), so it fits the space the original was laid out for."""
+    if "<size" in translation or "\n" in source.strip() or "\n" in translation.strip():
+        return translation
+    n_src = len(_TAG_RE.sub("", source).strip())
+    n_dst = len(_TAG_RE.sub("", translation).strip())
+    if not n_src or n_src > FIT_MAX_CHARS or n_dst <= n_src:
+        return translation
+    percent = max(FIT_MIN_PERCENT, (100 * n_src) // n_dst)
+    return f"<size={percent}%>{translation}"
+
+
 def _skipped_ui_guids(data: dict) -> set[str]:
     """Interface entries the build leaves out of the file.
 
@@ -235,12 +269,15 @@ def _skipped_ui_guids(data: dict) -> set[str]:
     element appears. Some ids belong to texts the game fills in at runtime (the dialogue text box
     holds "Lorem ipsum", name tags "CharacterName"), and some ids are shared by elements with
     different texts (the Auto and History buttons). Writing them would replace the dialogue line or
-    label each time. For a missing id the game keeps the element's own text (it logs an error)."""
+    label each time. Texts without words (numbers, key names) are values too. For a missing id the
+    game keeps the element's own text (it logs an error)."""
     texts: dict[str, set[str]] = {}
     for x in _dicts(data.get("UILocalizations")):
         texts.setdefault(_str(x.get("guid")), set()).add(_str(x.get("originalText")))
+    runtime, _tmp = _known_ui()
     return {g for g, t in texts.items()
-            if g and (len(t) > 1 or any(_RUNTIME_PLACEHOLDER_RE.match(v) for v in t))}
+            if g and (g in runtime or len(t) > 1
+                      or any(_RUNTIME_PLACEHOLDER_RE.match(v) or not is_translatable(encode(v)) for v in t))}
 
 
 def units_from_template(data: dict) -> dict[str, list[TextUnit]]:
@@ -350,9 +387,14 @@ def translate_template(data: dict, lookup) -> tuple[dict, int]:
     if isinstance(out.get("UILocalizations"), list):
         out["UILocalizations"] = [x for x in out["UILocalizations"]
                                   if not (isinstance(x, dict) and _str(x.get("guid")) in skipped_ui)]
-    for section in ("UILocalizations", "LocalizedStrings"):
-        for x in _dicts(out.get(section)):
-            x["text"] = tr(_str(x.get("originalText")))
+    _runtime, textmeshpro = _known_ui()
+    for x in _dicts(out.get("UILocalizations")):
+        src = _str(x.get("originalText"))
+        x["text"] = tr(src)
+        if x["text"] != src and _str(x.get("guid")) in textmeshpro:
+            x["text"] = fit_label(src, x["text"])
+    for x in _dicts(out.get("LocalizedStrings")):
+        x["text"] = tr(_str(x.get("originalText")))
     for section, (_id, fields, _kind) in _RECORDS.items():
         for x in _dicts(out.get(section)):
             for src_field, dst_field in fields:

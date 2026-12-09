@@ -7,12 +7,14 @@ import os
 import pytest
 
 from lokingual.core.memory import TRANSLATED, TranslationMemory
+from lokingual.plugins import antoolkit
 from lokingual.plugins.antoolkit import (
     MARKER,
     OUTPUT_NAME,
     ANToolkitPlugin,
     decode,
     encode,
+    fit_label,
     is_translatable,
 )
 
@@ -115,8 +117,7 @@ def test_extract(tmp_path):
     assert choice.extra["context"] == "You found #ItemName#!"
     assert ("line", "g1/line_2") not in dia                     # empty lines are not texts
     ui = [u for u in units["interface"] if u.kind == "ui"]
-    assert [u.key for u in ui] == ["u1", "u2"]                  # duplicate guid once
-    assert not next(u for u in ui if u.key == "u2").translatable
+    assert [u.key for u in ui] == ["u1"]                        # duplicate guid once; "555" is a value
     content = {(u.kind, u.key): u.source for u in units["content"]}
     assert content[("mission.Task", "M1/M1.T1")] == "Open the door"
     assert content[("ability.Tooltip", "A1")] == "Hits hard."
@@ -139,7 +140,7 @@ def test_build_writes_complete_file(tmp_path):
     assert lines[0]["text"] == "Hallo."
     assert lines[1]["text"] == "Du hast #ItemName# gefunden!"
     assert lines[1]["Choices"][0]["text"] == "<color=perversion>Of course.</color>"   # untranslated: original
-    assert [x["text"] for x in data["UILocalizations"]] == ["Weiter", "555", "Weiter"]
+    assert [x["text"] for x in data["UILocalizations"]] == ["Weiter", "Weiter"]     # "555": a value, left out
     assert data["LocalizedStrings"][0]["text"] == "Game"
     m = data["Missions"][0]
     assert (m["TranslatedName"], m["Tasks"][0]["TranslatedDisplayName"]) == ("Find the key", "Öffne die Tür")
@@ -270,3 +271,38 @@ def test_build_refuses_symlinked_output(tmp_path):
     with pytest.raises(ValueError):
         p.build(inst, units, mods, _memory(tmp_path, {}), "de", {}, "")
     assert target.read_text(encoding="utf-8") == "{}"
+
+
+def test_fit_label():
+    assert fit_label("Back", "Zurück") == "<size=70%>Zurück"
+    assert fit_label("Settings", "Einstellungen") == "<size=70%>Einstellungen"
+    assert fit_label("History", "Verlauf") == "Verlauf"                    # not longer
+    assert fit_label("Continue", "Weiter") == "Weiter"
+    assert fit_label("Back", "<size=90%>Zurück") == "<size=90%>Zurück"
+    long = "This is a much longer sentence of text"
+    assert fit_label(long, long + " und mehr") == long + " und mehr"
+
+
+def test_known_runtime_ids_and_textmeshpro(tmp_path, monkeypatch):
+    monkeypatch.setattr(antoolkit, "_known_ui_cache", (frozenset({"u2x"}), frozenset({"u1"})))
+    t = _template()
+    t["UILocalizations"].append({"guid": "u2x", "originalText": "Use", "text": ""})
+    t["UILocalizations"].append({"guid": "u3", "originalText": "Back", "text": ""})
+    root, langs = _game(tmp_path, template=t)
+    p = ANToolkitPlugin()
+    inst = p.probe(str(root))
+    mods, units = _scan(p, inst)
+    assert "u2x" not in {u.key for u in units["interface"]}
+    mem = _memory(tmp_path, {"Continue": "Fortsetzen", "Back": "Zurück"})
+    p.build(inst, units, mods, mem, "de", {}, "")
+    data = json.loads((langs / OUTPUT_NAME).read_text(encoding="utf-8"))
+    ui = {x["guid"]: x["text"] for x in data["UILocalizations"]}
+    assert "u2x" not in ui
+    assert ui["u1"] == "<size=80%>Fortsetzen"                  # TextMeshPro: shrunk
+    assert ui["u3"] == "Zurück"                                # unknown/legacy Text: unchanged
+
+
+def test_shipped_known_ui_file():
+    runtime, tmp = antoolkit._known_ui()
+    assert "fa183eac-ac36-40f0-8904-2742ac91fcf8" in runtime   # item menu template ("Use")
+    assert len(tmp) > 100
