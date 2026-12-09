@@ -586,8 +586,8 @@ class ANToolkitPlugin(GamePlugin):
                 shutil.copy2(long_path(out), long_path(backup_path))
         atomic_write_text(out, json.dumps(out_data, ensure_ascii=False, separators=(",", ":")))
 
-        warnings = [f"In the game choose Settings → Game → Language → '{MENU_NAME}'. "
-                    "Switch the game back to "
+        warnings = [f"In the game choose Settings → Game → Language → '{MENU_NAME}'. The game reads the file "
+                    "only when it starts: restart a running game after each build. Switch the game back to "
                     f"English before you delete {OUTPUT_NAME}: the game does not start its language "
                     "settings when the chosen file is missing."]
         written = [(mods[m].name if m in mods else m, n) for m, n in counts.items()]

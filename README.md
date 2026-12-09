@@ -33,7 +33,8 @@ keeps a translation memory.
     `lokingual game add antoolkit /path/to/game`. The texts are read from a translation file the game ships
     (`<Game>_Data/StreamingAssets/Languages/translated_*_translation.json`, which also holds the English
     original). The build writes `customtranslated_Custom.json` next to it; in the game choose Settings → Game →
-    Language → **Custom Custom**. The game's own files are not changed. Switch the game back to English before
+    Language → **Custom Custom**. The game reads the file only when it starts, so restart a running game
+    after each build. The game's own files are not changed. Switch the game back to English before
     deleting that file: the game does not start its language settings when the chosen file is missing.
     A few interface labels share one id in the game (Auto and History), so both show the same text, as in
     the game's own translations. Items that share one id in the game's file keep their English name, because the game
