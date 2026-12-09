@@ -229,23 +229,23 @@ _RUNTIME_PLACEHOLDER_RE = re.compile(r"\s*(?:Lorem ipsum\b|CharacterName\s*$|New
 
 
 _KNOWN_UI_FILE = os.path.join(os.path.dirname(__file__), "known_ui.json")
-_known_ui_cache: tuple[frozenset[str], frozenset[str]] | None = None
+_known_ui_cache: frozenset[str] | None = None
 FIT_MAX_CHARS = 25                           # interface texts up to this length are shrunk to fit
 FIT_MIN_PERCENT = 70
 
 
-def _known_ui() -> tuple[frozenset[str], frozenset[str]]:
-    """(ids of texts the game fills in at runtime, ids of TextMeshPro elements), read from the
-    games' assets once and shipped with the plugin (known_ui.json; ids are random UUIDs, so they
-    only ever match the game they were read from)."""
+def _known_ui() -> frozenset[str]:
+    """Ids of the interface elements drawn with TextMeshPro, read from the games' assets once and
+    shipped with the plugin (known_ui.json; ids are random UUIDs, so they only ever match the game
+    they were read from)."""
     global _known_ui_cache
     if _known_ui_cache is None:
         try:
             with open(_KNOWN_UI_FILE, encoding="utf-8") as f:
                 raw = json.load(f)
-            _known_ui_cache = (frozenset(raw.get("runtime") or ()), frozenset(raw.get("textmeshpro") or ()))
+            _known_ui_cache = frozenset(raw.get("textmeshpro") or ())
         except (OSError, ValueError):
-            _known_ui_cache = (frozenset(), frozenset())
+            _known_ui_cache = frozenset()
     return _known_ui_cache
 
 
@@ -262,23 +262,18 @@ def fit_label(source: str, translation: str) -> str:
     return f"<size={percent}%>{translation}"
 
 
-def _skipped_ui_guids(data: dict) -> set[str]:
-    """Interface entries the build leaves out of the file.
+def _placeholder_ui_guids(data: dict) -> set[str]:
+    """Interface ids whose text is a designer's placeholder ("Lorem ipsum", "CharacterName") that the
+    game replaces at runtime. They are written with an empty text and never translated: the game
+    applies the file's text whenever the element appears, also after it filled the element itself
+    (the dialogue box is cleared for the choices and then shown, which put "Lorem ipsum" next to
+    them).
 
-    The game sets the text of every element with an interface id from the file whenever the
-    element appears. Some ids belong to texts the game fills in at runtime (the dialogue text box
-    holds "Lorem ipsum", name tags "CharacterName"), and some ids are shared by elements with
-    different texts (the Auto and History buttons). Writing them would replace the dialogue line or
-    label each time. For a missing id the game keeps the element's own text but logs an error, and
-    an error while the language is switched in the options stops the switch for the elements after
-    it – so only these ids are left out (values without words keep their original, as in the
-    game's own translations), and the game should be restarted after choosing the language."""
-    texts: dict[str, set[str]] = {}
-    for x in _dicts(data.get("UILocalizations")):
-        texts.setdefault(_str(x.get("guid")), set()).add(_str(x.get("originalText")))
-    runtime, _tmp = _known_ui()
-    return {g for g, t in texts.items()
-            if g and (g in runtime or len(t) > 1 or any(_RUNTIME_PLACEHOLDER_RE.match(v) for v in t))}
+    Every id of the template must stay in the file: for a missing id the game throws while the
+    element appears, and that aborts whatever code showed it (starting a dialogue, filling in its
+    name tags and choices, the item menu), which leaves the game stuck."""
+    return {_str(x.get("guid")) for x in _dicts(data.get("UILocalizations"))
+            if _RUNTIME_PLACEHOLDER_RE.match(_str(x.get("originalText")))}
 
 
 def units_from_template(data: dict) -> dict[str, list[TextUnit]]:
@@ -321,10 +316,10 @@ def units_from_template(data: dict) -> dict[str, list[TextUnit]]:
             if text.strip():
                 prev = _plain(text)
 
-    skipped_ui = _skipped_ui_guids(data)
+    placeholders = _placeholder_ui_guids(data)
     for x in _dicts(data.get("UILocalizations")):
         guid = _str(x.get("guid"))
-        if guid and guid not in skipped_ui:
+        if guid and guid not in placeholders:
             add(MOD_INTERFACE, _unit(MOD_INTERFACE, "ui", guid, _str(x.get("originalText")), "interface"))
     for x in _dicts(data.get("LocalizedStrings")):
         ident = _str(x.get("Identifier"))
@@ -367,7 +362,7 @@ def translate_template(data: dict, lookup) -> tuple[dict, int]:
         if not raw:
             return raw
         dst = lookup(raw)
-        if dst is None:
+        if not dst:                               # the game shows an empty text as it is
             return raw
         count += 1
         return dst
@@ -384,14 +379,11 @@ def translate_template(data: dict, lookup) -> tuple[dict, int]:
             for ch in _dicts(line.get("Choices")):
                 cid = _str(ch.get("choiceId"))
                 ch["text"] = "" if cid in ambiguous else tr(_str(ch.get("originalText")))
-    skipped_ui = _skipped_ui_guids(out)
-    if isinstance(out.get("UILocalizations"), list):
-        out["UILocalizations"] = [x for x in out["UILocalizations"]
-                                  if not (isinstance(x, dict) and _str(x.get("guid")) in skipped_ui)]
-    _runtime, textmeshpro = _known_ui()
+    placeholders = _placeholder_ui_guids(out)
+    textmeshpro = _known_ui()
     for x in _dicts(out.get("UILocalizations")):
         src = _str(x.get("originalText"))
-        x["text"] = tr(src)
+        x["text"] = "" if _str(x.get("guid")) in placeholders else tr(src)
         if x["text"] != src and _str(x.get("guid")) in textmeshpro:
             x["text"] = fit_label(src, x["text"])
     for x in _dicts(out.get("LocalizedStrings")):
@@ -574,7 +566,7 @@ class ANToolkitPlugin(GamePlugin):
                 shutil.copy2(long_path(out), long_path(backup_path))
         atomic_write_text(out, json.dumps(out_data, ensure_ascii=False, separators=(",", ":")))
 
-        warnings = [f"In the game choose Settings → Game → Language → '{MENU_NAME}', then restart the game. "
+        warnings = [f"In the game choose Settings → Game → Language → '{MENU_NAME}'. "
                     "Switch the game back to "
                     f"English before you delete {OUTPUT_NAME}: the game does not start its language "
                     "settings when the chosen file is missing."]

@@ -223,8 +223,8 @@ def test_duplicates_follow_the_game(tmp_path):
     assert ("choice", "g1/line_0/Same") not in dia          # ambiguous id: not translatable in the game
     assert dia[("choice", "g1/line_0/")].source == "How are you?"
     assert dia[("line", "g1/line_2")].translatable          # "<:: … ::>" is no tag
-    # u9: one id for two labels; box/tag: texts the game fills in at runtime -> left out
-    assert [u.key for u in units["interface"] if u.kind == "ui"] == ["u1"]
+    # u9: one id for two labels, the last one counts; box/tag: placeholders, not translated
+    assert [(u.key, u.source) for u in units["interface"] if u.kind == "ui"] == [("u1", "History"), ("u9", "History")]
     assert {u.source for u in units["content"] if u.key == "I1"} == {"Pear", "A green pear."}
     mem = _memory(tmp_path, {"Talk to him.": "Rede mit ihm.", "How are you?": "Wie geht's?", "History": "Verlauf",
                              "Pear": "Birne"})
@@ -232,7 +232,10 @@ def test_duplicates_follow_the_game(tmp_path):
     data = json.loads((langs / OUTPUT_NAME).read_text(encoding="utf-8"))
     choices = data["Dialogues"][0]["Lines"][0]["Choices"]
     assert [c["text"] for c in choices] == ["", "", "Wie geht's?"]   # "" -> the game shows each own English text
-    assert [(x["guid"], x["text"]) for x in data["UILocalizations"]] == [("u1", "Verlauf"), ("u1", "Verlauf")]
+    # every id stays in the file: the game throws for a missing one and gets stuck
+    assert [(x["guid"], x["text"]) for x in data["UILocalizations"]] == [
+        ("u1", "Verlauf"), ("u1", "Verlauf"), ("u9", "Auto"), ("u9", "Verlauf"),
+        ("box", ""), ("tag", "")]
     assert data["Items"][1]["TranslatedName"] == "Birne"
 
 
@@ -288,8 +291,8 @@ def test_fit_label():
     assert fit_label(long, long + " und mehr") == long + " und mehr"
 
 
-def test_known_runtime_ids_and_textmeshpro(tmp_path, monkeypatch):
-    monkeypatch.setattr(antoolkit, "_known_ui_cache", (frozenset({"u2x"}), frozenset({"u1"})))
+def test_textmeshpro_labels_shrink(tmp_path, monkeypatch):
+    monkeypatch.setattr(antoolkit, "_known_ui_cache", frozenset({"u1"}))
     t = _template()
     t["UILocalizations"].append({"guid": "u2x", "originalText": "Use", "text": ""})
     t["UILocalizations"].append({"guid": "u3", "originalText": "Back", "text": ""})
@@ -297,17 +300,20 @@ def test_known_runtime_ids_and_textmeshpro(tmp_path, monkeypatch):
     p = ANToolkitPlugin()
     inst = p.probe(str(root))
     mods, units = _scan(p, inst)
-    assert "u2x" not in {u.key for u in units["interface"]}
-    mem = _memory(tmp_path, {"Continue": "Fortsetzen", "Back": "Zurück"})
+    mem = _memory(tmp_path, {"Continue": "Fortsetzen", "Back": "Zurück", "Use": "Nutzen"})
     p.build(inst, units, mods, mem, "de", {}, "")
     data = json.loads((langs / OUTPUT_NAME).read_text(encoding="utf-8"))
     ui = {x["guid"]: x["text"] for x in data["UILocalizations"]}
-    assert "u2x" not in ui
+    assert ui["u2x"] == "Nutzen"
     assert ui["u1"] == "<size=80%>Fortsetzen"                  # TextMeshPro: shrunk
     assert ui["u3"] == "Zurück"                                # unknown/legacy Text: unchanged
 
 
 def test_shipped_known_ui_file():
-    runtime, tmp = antoolkit._known_ui()
-    assert "fa183eac-ac36-40f0-8904-2742ac91fcf8" in runtime   # item menu template ("Use")
-    assert len(tmp) > 100
+    assert len(antoolkit._known_ui()) > 100
+
+
+def test_empty_translation_keeps_the_original():
+    out, n = antoolkit.translate_template(_template(), lambda raw: "")
+    assert out["UILocalizations"][0]["text"] == out["UILocalizations"][0]["originalText"]
+    assert n == 0
