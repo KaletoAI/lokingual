@@ -117,7 +117,8 @@ def test_extract(tmp_path):
     assert choice.extra["context"] == "You found #ItemName#!"
     assert ("line", "g1/line_2") not in dia                     # empty lines are not texts
     ui = [u for u in units["interface"] if u.kind == "ui"]
-    assert [u.key for u in ui] == ["u1"]                        # duplicate guid once; "555" is a value
+    assert [u.key for u in ui] == ["u1", "u2"]                  # duplicate guid once
+    assert not next(u for u in ui if u.key == "u2").translatable
     content = {(u.kind, u.key): u.source for u in units["content"]}
     assert content[("mission.Task", "M1/M1.T1")] == "Open the door"
     assert content[("ability.Tooltip", "A1")] == "Hits hard."
@@ -140,7 +141,7 @@ def test_build_writes_complete_file(tmp_path):
     assert lines[0]["text"] == "Hallo."
     assert lines[1]["text"] == "Du hast #ItemName# gefunden!"
     assert lines[1]["Choices"][0]["text"] == "<color=perversion>Of course.</color>"   # untranslated: original
-    assert [x["text"] for x in data["UILocalizations"]] == ["Weiter", "Weiter"]     # "555": a value, left out
+    assert [x["text"] for x in data["UILocalizations"]] == ["Weiter", "555", "Weiter"]
     assert data["LocalizedStrings"][0]["text"] == "Game"
     m = data["Missions"][0]
     assert (m["TranslatedName"], m["Tasks"][0]["TranslatedDisplayName"]) == ("Find the key", "Öffne die Tür")
@@ -279,6 +280,10 @@ def test_fit_label():
     assert fit_label("History", "Verlauf") == "Verlauf"                    # not longer
     assert fit_label("Continue", "Weiter") == "Weiter"
     assert fit_label("Back", "<size=90%>Zurück") == "<size=90%>Zurück"
+    assert fit_label("<b>Back</b>", "<b>Zurück</b>") == "<size=70%><b>Zurück</b>"     # tags do not count
+    assert fit_label("<color=red>Back</color>", "<color=red>Zurück</color>").startswith("<size=70%>")
+    assert fit_label("Autoplay\n", "Automatische Wiedergabe\n").startswith("<size=")    # trailing newline
+    assert fit_label("Two\nlines", "Zwei\nZeilen") == "Zwei\nZeilen"
     long = "This is a much longer sentence of text"
     assert fit_label(long, long + " und mehr") == long + " und mehr"
 

@@ -269,15 +269,16 @@ def _skipped_ui_guids(data: dict) -> set[str]:
     element appears. Some ids belong to texts the game fills in at runtime (the dialogue text box
     holds "Lorem ipsum", name tags "CharacterName"), and some ids are shared by elements with
     different texts (the Auto and History buttons). Writing them would replace the dialogue line or
-    label each time. Texts without words (numbers, key names) are values too. For a missing id the
-    game keeps the element's own text (it logs an error)."""
+    label each time. For a missing id the game keeps the element's own text but logs an error, and
+    an error while the language is switched in the options stops the switch for the elements after
+    it – so only these ids are left out (values without words keep their original, as in the
+    game's own translations), and the game should be restarted after choosing the language."""
     texts: dict[str, set[str]] = {}
     for x in _dicts(data.get("UILocalizations")):
         texts.setdefault(_str(x.get("guid")), set()).add(_str(x.get("originalText")))
     runtime, _tmp = _known_ui()
     return {g for g, t in texts.items()
-            if g and (g in runtime or len(t) > 1
-                      or any(_RUNTIME_PLACEHOLDER_RE.match(v) or not is_translatable(encode(v)) for v in t))}
+            if g and (g in runtime or len(t) > 1 or any(_RUNTIME_PLACEHOLDER_RE.match(v) for v in t))}
 
 
 def units_from_template(data: dict) -> dict[str, list[TextUnit]]:
@@ -573,7 +574,8 @@ class ANToolkitPlugin(GamePlugin):
                 shutil.copy2(long_path(out), long_path(backup_path))
         atomic_write_text(out, json.dumps(out_data, ensure_ascii=False, separators=(",", ":")))
 
-        warnings = [f"In the game choose Settings → Game → Language → '{MENU_NAME}'. Switch the game back to "
+        warnings = [f"In the game choose Settings → Game → Language → '{MENU_NAME}', then restart the game. "
+                    "Switch the game back to "
                     f"English before you delete {OUTPUT_NAME}: the game does not start its language "
                     "settings when the chosen file is missing."]
         written = [(mods[m].name if m in mods else m, n) for m, n in counts.items()]
