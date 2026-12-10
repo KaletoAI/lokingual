@@ -91,7 +91,7 @@ lokingual provider add hub http://192.168.1.10:4000/v1
 lokingual key set hub                             # prompts for the key, stores it in the keyring
 lokingual scan rimworld
 lokingual status rimworld
-lokingual translate rimworld --model MODEL --fallback OTHER_MODEL --mods "Dirty Talk" --max 1
+lokingual translate rimworld --model MODEL --fallback OTHER_MODEL --mods "Vanilla Expanded Framework" --max 1
 lokingual build rimworld                          # writes the translation mod, backs up the old one
 ```
 
