@@ -7,9 +7,9 @@ name = "lokingual"
 version = "0.1.0"
 description = "Translate game mods with LLMs – token-efficient, plugin-based, with translation memory."
 readme = "README.md"
-license = "MIT"
+license = "GPL-3.0-or-later"
 requires-python = ">=3.10"
-dependencies = ["keyring>=24"]
+dependencies = ["keyring>=24", "pyooz>=0.0.8"]
 
 [project.optional-dependencies]
 gui = ["PySide6>=6.6"]
@@ -26,6 +26,7 @@ rimworld = "lokingual.plugins.rimworld:RimWorldPlugin"
 rpgmaker = "lokingual.plugins.rpgmaker:RpgMakerPlugin"
 renpy = "lokingual.plugins.renpy:RenPyPlugin"
 antoolkit = "lokingual.plugins.antoolkit:ANToolkitPlugin"
+conan = "lokingual.plugins.conan:ConanPlugin"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/lokingual"]

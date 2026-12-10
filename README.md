@@ -26,7 +26,8 @@ keeps a translation memory.
 - **API keys live in the system keyring:** Secret Service/KWallet on Linux, Credential Manager on Windows.
   They are never stored in config files.
 - **Game plugins** find the game, extract its texts and deploy the translation.
-  - Included: **RimWorld**, **RPG Maker MV/MZ**, **Ren'Py** and **ANToolkit** (Unity games such as Third Crisis).
+  - Included: **RimWorld**, **RPG Maker MV/MZ**, **Ren'Py**, **ANToolkit** (Unity games such as Third Crisis)
+    and **Conan Exiles Enhanced**.
   - RPG Maker: set the game folder with `lokingual set-path rpgmaker /path/to/game`. Games that use
     SRD_TranslationEngine get the translation as a new language in the game's options menu; other games
     get their data files replaced. Every changed file is kept in `lokingual_original/` inside the game.
@@ -57,6 +58,11 @@ keeps a translation memory.
     Interface texts that the game fills in itself (item menus, names, values) keep the game's text. Items that
     share one id in the game's file keep their English name, because the game would show the same name for
     all of them. Translated button labels that are longer than the original are set in a smaller font.
+  - Conan Exiles Enhanced: translates the texts of the Workshop mods in `ConanSandbox/Mods/modlist.txt`. The
+    build writes `ConanSandbox/Content/Paks/Lokingual_<language>_P.pak` (with `.utoc`/`.ucas`). It replaces one of
+    the game's own text tables (`Exiles_EARhino_DLC`) with a copy that also holds the mod texts, so **build again
+    after every game update**. Only the client needs the files; texts a mod draws without Unreal's localization
+    (for example some dropdown entries) stay in English.
   - Want another game? See [docs/PLUGINS.md](docs/PLUGINS.md).
 
 ## Install (from source)
@@ -110,4 +116,5 @@ See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## License
 
-MIT
+GPL-3.0-or-later (see [LICENSE](LICENSE)). The Conan Exiles plugin reads Oodle-compressed game files
+with [pyooz](https://pypi.org/project/pyooz/), which is licensed under the GPL-3.0.

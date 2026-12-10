@@ -21,7 +21,7 @@
 
 ## M1 – Core and CLI (done)
 
-- [x] Package layout, `pyproject`, MIT license
+- [x] Package layout, `pyproject`, license (MIT, GPL-3.0-or-later since the Conan Exiles plugin)
 - [x] Core: string units with source hashes, translation memory with status, stale detection
 - [x] LLM client (OpenAI-compatible), batching, placeholder masking, rule-string splitting
 - [x] Refusal detection (per batch and per line) and fallback model chain
