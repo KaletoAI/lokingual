@@ -34,6 +34,16 @@ if sys.platform == "win32":
         *collect_submodules("win32ctypes"),
     ]
 
+# ooz.pyd (pyooz) links MSVCP140.dll, which PyInstaller does not pick up for it: without it, a PC
+# without the Visual C++ runtime cannot read Oodle-compressed mods. Bundle it next to ooz.pyd.
+EXTRA_BINARIES = []
+if sys.platform == "win32":
+    import os
+    _msvcp = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "msvcp140.dll"
+    if not _msvcp.is_file():
+        raise SystemExit(f"{_msvcp} is missing: install the Visual C++ 2015-2022 runtime on the build machine")
+    EXTRA_BINARIES.append((str(_msvcp), "."))
+
 GUI_HIDDENIMPORTS = [
     *COMMON_HIDDENIMPORTS,
     "PySide6.QtSvg",
@@ -42,7 +52,7 @@ GUI_HIDDENIMPORTS = [
 gui_a = Analysis(
     [str(SPEC_DIR / "entry_gui.py")],
     pathex=[str(SRC_DIR)],
-    binaries=[],
+    binaries=EXTRA_BINARIES,
     datas=DATAS,
     hiddenimports=GUI_HIDDENIMPORTS,
     hookspath=[],
@@ -78,7 +88,7 @@ gui_exe = EXE(
 cli_a = Analysis(
     [str(SPEC_DIR / "entry_cli.py")],
     pathex=[str(SRC_DIR)],
-    binaries=[],
+    binaries=EXTRA_BINARIES,
     datas=DATAS,
     hiddenimports=COMMON_HIDDENIMPORTS,
     hookspath=[],
