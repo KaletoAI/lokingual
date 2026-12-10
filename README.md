@@ -36,10 +36,9 @@ keeps a translation memory.
     Language → **Custom Custom**. The game reads the file only when it starts, so restart a running game
     after each build. The game's own files are not changed. Switch the game back to English before
     deleting that file: the game does not start its language settings when the chosen file is missing.
-    A few interface labels share one id in the game (Auto and History), so both show the same text, as in
-    the game's own translations. Items that share one id in the game's file keep their English name, because the game
-    would show the same name for all of them. Translated button labels that are longer than the original are set in a
-    smaller font.
+    Interface texts that the game fills in itself (item menus, names, values) keep the game's text. Items that
+    share one id in the game's file keep their English name, because the game would show the same name for
+    all of them. Translated button labels that are longer than the original are set in a smaller font.
   - Want another game? See [docs/PLUGINS.md](docs/PLUGINS.md).
 
 ## Install (from source)

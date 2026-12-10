@@ -229,23 +229,23 @@ _RUNTIME_PLACEHOLDER_RE = re.compile(r"\s*(?:Lorem ipsum\b|CharacterName\s*$|New
 
 
 _KNOWN_UI_FILE = os.path.join(os.path.dirname(__file__), "known_ui.json")
-_known_ui_cache: frozenset[str] | None = None
+_known_ui_cache: tuple[frozenset[str], frozenset[str]] | None = None
 FIT_MAX_CHARS = 25                           # interface texts up to this length are shrunk to fit
 FIT_MIN_PERCENT = 70
 
 
-def _known_ui() -> frozenset[str]:
-    """Ids of the interface elements drawn with TextMeshPro, read from the games' assets once and
-    shipped with the plugin (known_ui.json; ids are random UUIDs, so they only ever match the game
-    they were read from)."""
+def _known_ui() -> tuple[frozenset[str], frozenset[str]]:
+    """(ids of texts the game fills in at runtime, ids of TextMeshPro elements), read from the
+    games' assets once and shipped with the plugin (known_ui.json; ids are random UUIDs, so they
+    only ever match the game they were read from)."""
     global _known_ui_cache
     if _known_ui_cache is None:
         try:
             with open(_KNOWN_UI_FILE, encoding="utf-8") as f:
                 raw = json.load(f)
-            _known_ui_cache = frozenset(raw.get("textmeshpro") or ())
+            _known_ui_cache = (frozenset(raw.get("runtime") or ()), frozenset(raw.get("textmeshpro") or ()))
         except (OSError, ValueError):
-            _known_ui_cache = frozenset()
+            _known_ui_cache = (frozenset(), frozenset())
     return _known_ui_cache
 
 
@@ -278,18 +278,29 @@ def _shared_record_ids(section: str, records) -> set[str]:
     return {rid for rid, v in seen.items() if len(v) > 1}
 
 
-def _placeholder_ui_guids(data: dict) -> set[str]:
-    """Interface ids whose text is a designer's placeholder ("Lorem ipsum", "CharacterName") that the
-    game replaces at runtime. They are written with an empty text and never translated: the game
-    applies the file's text whenever the element appears, also after it filled the element itself
-    (the dialogue box is cleared for the choices and then shown, which put "Lorem ipsum" next to
-    them).
+def _skipped_ui_guids(data: dict) -> set[str]:
+    """Interface entries the build leaves out of the file.
 
-    Every id of the template must stay in the file: for a missing id the game throws while the
-    element appears, and that aborts whatever code showed it (starting a dialogue, filling in its
-    name tags and choices, the item menu), which leaves the game stuck."""
-    return {_str(x.get("guid")) for x in _dicts(data.get("UILocalizations"))
-            if _RUNTIME_PLACEHOLDER_RE.match(_str(x.get("originalText")))}
+    The game sets the text of every element with an interface id from the file whenever the
+    element appears. Some ids belong to texts the game fills in at runtime (the dialogue text box
+    holds "Lorem ipsum", name tags "CharacterName"), and some ids are shared by elements with
+    different texts (the Auto and History buttons). Writing them would replace the dialogue line or
+    label each time (the item menu showed "Use" on every entry). For a missing id the game keeps the
+    element's own text and only logs an error: Unity catches it in OnEnable, so the code that showed
+    the element goes on (checked in the game's log). Only while the language is switched in the
+    options does such an error stop the switch for the elements after it - so only these ids are left
+    out (values without words keep their original, as in the game's own translations), and the game
+    should be restarted after choosing the language.
+
+    Writing every id instead was tried: it does not prevent the game's own hang after some dialogue
+    choices (DialogueHistory reads choice.Owner.Parent, which is null for choices the game builds at
+    runtime, whenever a translation is active), and it brings the wrong labels back."""
+    texts: dict[str, set[str]] = {}
+    for x in _dicts(data.get("UILocalizations")):
+        texts.setdefault(_str(x.get("guid")), set()).add(_str(x.get("originalText")))
+    runtime, _tmp = _known_ui()
+    return {g for g, t in texts.items()
+            if g and (g in runtime or len(t) > 1 or any(_RUNTIME_PLACEHOLDER_RE.match(v) for v in t))}
 
 
 def units_from_template(data: dict) -> dict[str, list[TextUnit]]:
@@ -332,10 +343,10 @@ def units_from_template(data: dict) -> dict[str, list[TextUnit]]:
             if text.strip():
                 prev = _plain(text)
 
-    placeholders = _placeholder_ui_guids(data)
+    skipped_ui = _skipped_ui_guids(data)
     for x in _dicts(data.get("UILocalizations")):
         guid = _str(x.get("guid"))
-        if guid and guid not in placeholders:
+        if guid and guid not in skipped_ui:
             add(MOD_INTERFACE, _unit(MOD_INTERFACE, "ui", guid, _str(x.get("originalText")), "interface"))
     for x in _dicts(data.get("LocalizedStrings")):
         ident = _str(x.get("Identifier"))
@@ -396,11 +407,14 @@ def translate_template(data: dict, lookup) -> tuple[dict, int]:
             for ch in _dicts(line.get("Choices")):
                 cid = _str(ch.get("choiceId"))
                 ch["text"] = "" if cid in ambiguous else tr(_str(ch.get("originalText")))
-    placeholders = _placeholder_ui_guids(out)
-    textmeshpro = _known_ui()
+    skipped_ui = _skipped_ui_guids(out)
+    if isinstance(out.get("UILocalizations"), list):
+        out["UILocalizations"] = [x for x in out["UILocalizations"]
+                                  if not (isinstance(x, dict) and _str(x.get("guid")) in skipped_ui)]
+    _runtime, textmeshpro = _known_ui()
     for x in _dicts(out.get("UILocalizations")):
         src = _str(x.get("originalText"))
-        x["text"] = "" if _str(x.get("guid")) in placeholders else tr(src)
+        x["text"] = tr(src)
         if x["text"] != src and _str(x.get("guid")) in textmeshpro:
             x["text"] = fit_label(src, x["text"])
     for x in _dicts(out.get("LocalizedStrings")):
