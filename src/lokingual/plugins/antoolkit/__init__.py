@@ -20,12 +20,14 @@ import json
 import os
 import re
 import shutil
+import stat
 import time
 
-from ...core.fsutil import atomic_write_text, long_path
+from ...core.fsutil import atomic_write_bytes, atomic_write_text, long_path
 from ...core.memory import TranslationMemory
 from ...core.units import ModInfo, TextUnit, is_translatable as _core_is_translatable
 from ..base import BuildResult, GameInstall, GamePlugin, free_path, inside
+from . import historyfix
 
 __all__ = ["ANToolkitPlugin", "LANGUAGES", "OUTPUT_NAME", "decode", "encode", "is_translatable"]
 
@@ -438,6 +440,42 @@ def translate_template(data: dict, lookup) -> tuple[dict, int]:
     return out, count
 
 
+HISTORY_FIX_BACKUP = "Assembly-CSharp.dll.lokingual_original"
+
+
+def _apply_history_fix(data_dir: str, root: str) -> list[str]:
+    """Patch the game's dialogue history so that choices made at runtime do not hang a translated
+    game (see historyfix). The unpatched DLL is kept next to it as HISTORY_FIX_BACKUP. Never fails
+    the build: problems come back as warnings."""
+    managed = os.path.join(data_dir, "Managed")
+    dll = os.path.join(managed, "Assembly-CSharp.dll")
+    backup = os.path.join(managed, HISTORY_FIX_BACKUP)
+    if not os.path.isfile(dll):
+        return []                                  # IL2CPP build: no managed code to patch
+    failed = "The fix for dialogues that stop at some choices while a translation is active was not applied"
+    try:
+        if (not inside(dll, root) or os.path.islink(dll) or os.path.islink(managed)
+                or os.path.islink(backup)):
+            return [f"{failed}: {managed} is a link."]
+        with open(long_path(dll), "rb") as f:
+            original = f.read()
+        patched, state = historyfix.patch(original)
+        if state == "unknown":
+            warning = f"{failed}: this game's code differs from the version the fix was made for."
+            if os.path.isfile(backup):             # e.g. a game update replaced the patched DLL
+                warning += (f" {HISTORY_FIX_BACKUP} is from an earlier build of the game: do not copy it "
+                            "back over this one.")
+            return [warning]
+        if state == "patched":
+            mode = os.stat(long_path(dll)).st_mode
+            atomic_write_bytes(backup, original)
+            atomic_write_bytes(dll, patched)
+            os.chmod(long_path(dll), stat.S_IMODE(mode))
+    except OSError as e:                           # Windows: the running game holds the DLL
+        return [f"{failed} ({e}). Close the game and build again."]
+    return []
+
+
 # ------------------------------------------------------------------ plugin
 class ANToolkitPlugin(GamePlugin):
     id = "antoolkit"
@@ -558,7 +596,7 @@ class ANToolkitPlugin(GamePlugin):
         found = _find(install.path)
         if found is None:
             raise ValueError(f"No ANToolkit game with translation files in {install.path}")
-        _data_dir, lang_dir = found
+        data_dir, lang_dir = found
         data, template_path = self._template(install)
 
         # Only texts of the packages that were scanned (and selected) get a translation.
@@ -600,7 +638,8 @@ class ANToolkitPlugin(GamePlugin):
                 shutil.copy2(long_path(out), long_path(backup_path))
         atomic_write_text(out, json.dumps(out_data, ensure_ascii=False, separators=(",", ":")))
 
-        warnings = [f"In the game choose Settings → Game → Language → '{MENU_NAME}'. The game reads the file "
+        warnings = _apply_history_fix(data_dir, install.path)
+        warnings += [f"In the game choose Settings → Game → Language → '{MENU_NAME}'. The game reads the file "
                     "only when it starts: restart a running game after each build. Switch the game back to "
                     f"English before you delete {OUTPUT_NAME}: the game does not start its language "
                     "settings when the chosen file is missing."]

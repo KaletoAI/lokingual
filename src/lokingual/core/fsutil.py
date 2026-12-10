@@ -28,13 +28,14 @@ def extended_path(absolute: str) -> str:
     return _EXTENDED + absolute
 
 
-def _atomic_write(path: str, write_fn) -> None:
+def _atomic_write(path: str, write_fn, *, binary: bool = False) -> None:
     path = long_path(path)
     parent = os.path.dirname(path) or "."
     basename = os.path.basename(path)
     os.makedirs(parent, exist_ok=True)
     fd = tempfile.NamedTemporaryFile(
-        "w", encoding="utf-8", dir=parent, prefix="." + basename + ".", suffix=".tmp", delete=False
+        "wb" if binary else "w", encoding=None if binary else "utf-8", dir=parent,
+        prefix="." + basename + ".", suffix=".tmp", delete=False
     )
     tmp = fd.name
     try:
@@ -51,6 +52,10 @@ def _atomic_write(path: str, write_fn) -> None:
         except OSError:
             pass
         raise
+
+
+def atomic_write_bytes(path: str, data: bytes) -> None:
+    _atomic_write(path, lambda f: f.write(data), binary=True)
 
 
 def atomic_write_text(path: str, text: str) -> None:

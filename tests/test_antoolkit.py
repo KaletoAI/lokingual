@@ -336,3 +336,95 @@ def test_items_sharing_one_id_are_left_out(tmp_path):
     # the game would show the last name for every item with id S; without the entry each shows its own
     assert [x["Id"] for x in items if x["Id"] in ("S", "D")] == ["D", "D"]
     assert {x["TranslatedName"] for x in items if x["Id"] == "D"} == {"Birne"}
+
+
+# IL of DialogueHistory's OnChoiceSelected lambda (Third Crisis 1.1.0, offsets 0x07..0x41), tokens made up
+def _tok(n: int, table: int) -> bytes:
+    return n.to_bytes(3, "little") + bytes([table])
+
+
+HISTORY_IL = (b"\x28" + _tok(1, 0x0A) + b"\x2C\x34"
+              + b"\x03\x7B" + _tok(2, 4) + b"\x7B" + _tok(3, 4) + b"\x7B" + _tok(4, 4)
+              + b"\x03\x7B" + _tok(2, 4) + b"\x7B" + _tok(5, 4)
+              + b"\x03\x7B" + _tok(6, 4)
+              + b"\x28" + _tok(7, 0x06) + b"\x0C"
+              + b"\x08\x28" + _tok(8, 0x0A) + b"\x2C\x03\x06\x2B\x01\x08\x0A")
+
+
+def test_history_fix_patch():
+    from lokingual.plugins.antoolkit import historyfix
+    data = b"\x00" * 50 + b"\x03\x7B" + _tok(9, 4) + b"\x0A" + HISTORY_IL + b"\x28" + b"\x00" * 50
+    new, state = historyfix.patch(data)
+    assert state == "patched" and len(new) == len(data) and new != data
+    start = data.index(HISTORY_IL)
+    body = new[start:start + len(HISTORY_IL)]
+    assert body.startswith(HISTORY_IL[:7])                               # RequiresTranslation check kept
+    assert body[7:14] == b"\x03\x7B" + _tok(2, 4) + b"\x25"              # then choice.Owner is checked
+    assert body.endswith(b"\x0A\x2B\x01\x26")
+    assert new[:start] == data[:start] and new[start + len(HISTORY_IL):] == data[start + len(HISTORY_IL):]
+    assert historyfix.patch(new) == (new, "already")
+    assert historyfix.patch(data + HISTORY_IL)[1] == "unknown"          # two matches: leave it alone
+    assert historyfix.patch(b"nothing")[1] == "unknown"
+
+
+def test_build_applies_history_fix_once(tmp_path):
+    root, langs = _game(tmp_path)
+    dll = root / "My Game_Data" / "Managed" / "Assembly-CSharp.dll"
+    original = dll.read_bytes() + HISTORY_IL
+    dll.write_bytes(original)
+    p = ANToolkitPlugin()
+    inst = p.probe(str(root))
+    mods, units = _scan(p, inst)
+    res = p.build(inst, units, mods, _memory(tmp_path, {}), "de", {}, "")
+    assert not any("fix" in w for w in res.warnings)
+    backup = dll.parent / antoolkit.HISTORY_FIX_BACKUP
+    assert backup.read_bytes() == original and dll.read_bytes() != original
+    patched = dll.read_bytes()
+    p.build(inst, units, mods, _memory(tmp_path, {}), "de", {}, "")
+    assert dll.read_bytes() == patched and backup.read_bytes() == original
+
+
+def test_build_warns_when_the_code_is_unknown(tmp_path):
+    root, langs = _game(tmp_path)
+    p = ANToolkitPlugin()
+    inst = p.probe(str(root))
+    mods, units = _scan(p, inst)
+    res = p.build(inst, units, mods, _memory(tmp_path, {}), "de", {}, "")
+    assert any("not applied" in w for w in res.warnings)
+    assert not (root / "My Game_Data" / "Managed" / antoolkit.HISTORY_FIX_BACKUP).exists()
+
+
+def test_history_fix_token_tables_must_fit():
+    from lokingual.plugins.antoolkit import historyfix
+    bad = HISTORY_IL.replace(_tok(2, 4), _tok(2, 0x0A))                 # Owner is no field token
+    assert historyfix.patch(b"\x00" * 9 + bad)[1] == "unknown"
+
+
+def test_history_fix_problems_are_warnings(tmp_path, monkeypatch):
+    root, langs = _game(tmp_path)
+    managed = root / "My Game_Data" / "Managed"
+    dll = managed / "Assembly-CSharp.dll"
+    original = dll.read_bytes() + HISTORY_IL
+    dll.write_bytes(original)
+    p = ANToolkitPlugin()
+    inst = p.probe(str(root))
+    mods, units = _scan(p, inst)
+
+    def locked(*_a, **_k):
+        raise PermissionError("in use")
+    monkeypatch.setattr(antoolkit, "atomic_write_bytes", locked)
+    res = p.build(inst, units, mods, _memory(tmp_path, {}), "de", {}, "")
+    assert any("Close the game" in w for w in res.warnings)
+    assert dll.read_bytes() == original and (langs / OUTPUT_NAME).exists()
+    assert [f.name for f in managed.iterdir()] == ["Assembly-CSharp.dll"]   # nothing left behind
+
+
+def test_history_fix_after_an_unknown_update(tmp_path):
+    root, langs = _game(tmp_path)
+    managed = root / "My Game_Data" / "Managed"
+    (managed / antoolkit.HISTORY_FIX_BACKUP).write_bytes(b"old version")
+    p = ANToolkitPlugin()
+    inst = p.probe(str(root))
+    mods, units = _scan(p, inst)
+    res = p.build(inst, units, mods, _memory(tmp_path, {}), "de", {}, "")
+    assert any("do not copy it back" in w for w in res.warnings)

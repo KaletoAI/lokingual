@@ -34,8 +34,12 @@ keeps a translation memory.
     (`<Game>_Data/StreamingAssets/Languages/translated_*_translation.json`, which also holds the English
     original). The build writes `customtranslated_Custom.json` next to it; in the game choose Settings → Game →
     Language → **Custom Custom**. The game reads the file only when it starts, so restart a running game
-    after each build. The game's own files are not changed. Switch the game back to English before
-    deleting that file: the game does not start its language settings when the chosen file is missing.
+    after each build. The build also fixes a bug of the game that stops dialogues at some choices (shops,
+    repairs) while any translation is active: it patches one method in `<Game>_Data/Managed/Assembly-CSharp.dll`
+    and keeps the unpatched file next to it as `Assembly-CSharp.dll.lokingual_original` (copy it back to undo
+    the fix, but only onto the same game version; a game update replaces the patched file, build again then).
+    The English game runs the same code as before. Switch the game back to English before
+    deleting `customtranslated_Custom.json`: the game does not start its language settings when the chosen file is missing.
     Interface texts that the game fills in itself (item menus, names, values) keep the game's text. Items that
     share one id in the game's file keep their English name, because the game would show the same name for
     all of them. Translated button labels that are longer than the original are set in a smaller font.
