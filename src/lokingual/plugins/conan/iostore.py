@@ -30,7 +30,7 @@ class Toc:
             raise ValueError(f"{what}: TOC version {self.version} is not supported")
         (header_size, entries, blocks, block_entry, n_methods, method_len, self.block_size,
          dir_size, _partitions) = struct.unpack_from("<9I", data, 20)
-        if header_size != TOC_HEADER or block_entry != 12 or method_len > 256:
+        if header_size != TOC_HEADER or block_entry != 12 or method_len > 256 or n_methods > 64:
             raise ValueError(f"{what}: unexpected TOC header")
         flags = data[80]
         if flags & FLAG_ENCRYPTED:
@@ -125,7 +125,11 @@ class Container:
         raw = self.f.read(csize)
         if len(raw) != csize:
             raise ValueError(f"{self.what}: unexpected end of file")
+        if usize > self.toc.block_size:
+            raise ValueError(f"{self.what}: block larger than the block size")
         if m == 0:
+            if len(raw) < usize:
+                raise ValueError(f"{self.what}: stored block too short")
             data = raw[:usize]
         else:
             if m > len(self.toc.methods):

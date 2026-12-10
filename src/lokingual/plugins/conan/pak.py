@@ -20,6 +20,7 @@ _FOOTER_TAIL = 4 + 4 + 8 + 8 + 20          # magic, version, index offset, index
 _METHOD_NAME = 32
 MAX_INDEX = 256 << 20                      # bytes; the game's own index is ~1 MB
 MAX_ENTRY = 512 << 20                      # bytes read into memory at once
+MAX_ENTRIES = 500_000                      # files in one pak (the game's biggest has ~150 000)
 
 
 @dataclass
@@ -149,6 +150,8 @@ class PakFile:
             for _ in range(_count(d)):
                 name = d.fstring()
                 at = d.i32()
+                if len(self.entries) + len(self.unreadable) >= MAX_ENTRIES:
+                    raise ValueError(f"{self.path}: implausibly many files")
                 path = normalise(self.mount + "/" + (directory if directory != "/" else "") + "/" + name)
                 try:
                     self.entries[path] = self._decode_entry(encoded, at, path)

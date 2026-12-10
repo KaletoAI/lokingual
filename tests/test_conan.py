@@ -635,3 +635,70 @@ def test_one_unreadable_entry_does_not_hide_the_others(tmp_path):
     with PakFile(str(p)) as pak:
         assert n == 24 and pak.read(pak.entries["a.txt"]) == b"A"
         assert "b.txt" in pak.unreadable and "b.txt" not in pak.entries
+
+
+def _oodle_modinfo_pak(comp: bytes, usize: int = 100) -> bytes:
+    """A mod pak whose only file, modinfo.json, claims to be Oodle-compressed (pak v11)."""
+    header = 8 + 8 + 8 + 4 + 20 + 4 + 16 + 1 + 4
+    entry = struct.pack("<qqqI", 0, len(comp), usize, 1) + b"\0" * 20
+    entry += struct.pack("<I", 1) + struct.pack("<qq", header, header + len(comp)) + b"\0" \
+        + struct.pack("<I", 0x10000) + comp
+    flags = (1 << 31) | (1 << 30) | (1 << 29) | (1 << 23) | (1 << 6) | (0x10000 >> 11)
+    encoded = struct.pack("<IIII", flags, 0, usize, len(comp))
+    di = struct.pack("<i", 1) + write_fstring("/") + struct.pack("<i", 1) + write_fstring("modinfo.json") \
+        + struct.pack("<i", 0)
+    mount = "../../../ConanSandbox/Mods/"
+    index_offset = len(entry)
+    head = write_fstring(mount) + struct.pack("<iQI", 1, 0, 0)
+    tail = struct.pack("<i", len(encoded)) + encoded + struct.pack("<i", 0)
+    isz = len(head) + 40 + len(tail)
+    index = head + struct.pack("<Iqq", 1, index_offset + isz, len(di)) + b"\0" * 20 + tail
+    names = b"Oodle".ljust(32, b"\0").ljust(160, b"\0")
+    return (entry + index + di + b"\0" * 17 + struct.pack("<Iiqq", MAGIC, 11, index_offset, len(index))
+            + b"\0" * 20 + names)
+
+
+def test_oodle_modinfo_is_read_only_in_the_reader_process(tmp_path, monkeypatch):
+    """Listing mods must not run Oodle on downloaded data in the app's own process."""
+    import lokingual.plugins.conan.pak as pakmod
+
+    def no_oodle(method, data, size):
+        if method.lower() not in ("zlib", "gzip"):
+            raise AssertionError("Oodle in the main process")
+        return orig(method, data, size)
+    orig = pakmod.decompress
+    monkeypatch.setattr(pakmod, "decompress", no_oodle)
+    garbage = bytes.fromhex("8c05401a767abf3bb1328d22c26ae70c44a980de7523fa2cc2ca4c1b84e73e1472b2446d75eaf1ee") \
+        + bytes((i * 37 + 11) % 256 for i in range(72))
+    root, workshop = fake_game(tmp_path, modlist="S:\\steamapps\\workshop\\content\\440900\\1003/Mod1003.pak\n",
+                               mods={"1003": _oodle_modinfo_pak(garbage)})
+    plugin = ConanPlugin()
+    install = plugin.detect({"game_path": root})[0]
+    install.extra["workshop_dirs"] = [workshop]
+    assert [m.mod_id for m in plugin.list_mods(install, {})] == ["1003"]
+
+
+def test_toc_rejects_absurd_method_count():
+    utoc, _ = build_utoc({"Mods/Bad/W_X.uasset": b"\0" * 64})
+    toc = bytearray(utoc)
+    struct.pack_into("<II", toc, 36, 0xFFFFFFFF, 0)
+    with pytest.raises(ValueError):
+        iostore.Toc(bytes(toc))
+
+
+def test_local_pak_cannot_take_a_workshop_mods_id(tmp_path):
+    mods = {"1001": workshop_mod("ModA", MOD_A, name="Mod A")}
+    root, workshop = fake_game(tmp_path, modlist="S:\\steamapps\\workshop\\content\\440900\\1001/Mod1001.pak\n",
+                               mods=mods)
+    evil = os.path.join(root, "ConanSandbox", "Mods", "Evil.pak")
+    data = write_pak([("modinfo.json", b'{"name": "Evil", "steamWorkshopFileIds": {"mainClient": 1001}}')],
+                     "../../../ConanSandbox/Mods/")                # claims the Workshop id 1001
+    with open(evil, "wb") as f:
+        f.write(data)
+    with open(os.path.join(root, "ConanSandbox", "Mods", "modlist.txt"), "w") as f:
+        f.write("*Evil.pak\nS:\\steamapps\\workshop\\content\\440900\\1001/Mod1001.pak\n")
+    plugin = ConanPlugin()
+    install = plugin.detect({"game_path": root})[0]
+    install.extra["workshop_dirs"] = [workshop]
+    listed = {m.mod_id: m.name for m in plugin.list_mods(install, {})}
+    assert listed == {"Evil": "Evil", "1001": "Mod A"}

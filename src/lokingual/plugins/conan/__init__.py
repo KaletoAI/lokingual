@@ -148,9 +148,13 @@ def _client_parts(pak: PakFile):
     return [(v["utoc"], v["ucas"]) for _, v in sorted(by_stem.items()) if "utoc" in v and "ucas" in v]
 
 
-def read_modinfo(pak: PakFile) -> dict:
+def read_modinfo(pak: PakFile, oodle: bool = False) -> dict | None:
+    """The mod's ``modinfo.json``; None when it is Oodle-compressed and ``oodle`` is False (Oodle on
+    downloaded data runs only in the reader process)."""
     for path, e in pak.entries.items():
         if path.rsplit("/", 1)[-1].lower() == "modinfo.json" and e.usize <= 4 << 20:
+            if e.method and e.method.lower() not in ("zlib", "gzip") and not oodle:
+                return None
             try:
                 data = json.loads(pak.read(e).decode("utf-8-sig"))
             except (ValueError, UnicodeDecodeError, RecursionError):
@@ -213,6 +217,9 @@ def _isolated_task(task: str, *args):
         return [list(t) for t in mod_texts(args[0])]
     if task == "game_keys":
         return [list(k) for k in game_keys(args[0])]
+    if task == "modinfo":
+        with PakFile(args[0]) as pak:
+            return read_modinfo(pak, oodle=True) or {}
     raise ValueError(f"unknown task {task!r}")
 
 
@@ -262,8 +269,10 @@ class ConanPlugin(GamePlugin):
             try:
                 rows = isolate.run("game_keys", install.path, module=__name__, what="the game's text tables")
                 self._game_keys[install.path] = {(r[0], r[1]) for r in rows if _strings(r, 2)}
-            except ValueError:
+            except ValueError as e:
                 self._game_keys[install.path] = set()
+                self._errors["The game's own text tables"] = (
+                    f"{e} – texts the game translates itself are translated again")
         return self._game_keys[install.path]
 
     # ------------------------------------------------------------- detection
@@ -321,18 +330,24 @@ class ConanPlugin(GamePlugin):
         if path not in self._info:
             try:
                 with PakFile(path) as pak:
-                    self._info[path] = read_modinfo(pak)
+                    info = read_modinfo(pak)
+                if info is None:
+                    info = isolate.run("modinfo", path, module=__name__, what=os.path.basename(path))
+                self._info[path] = info if isinstance(info, dict) else {}
             except (OSError, ValueError):
                 self._info[path] = {}
         return self._info[path]
 
     def list_mods(self, install: GameInstall, settings: dict) -> list[ModInfo]:
         out, seen = [], set()
-        for path in self._mod_paths(install):
+        paths = self._mod_paths(install)
+        real = {_workshop_id(p) for p in paths} - {""}   # a local pak must not take a Workshop mod's id
+        for path in paths:
             info = self._modinfo(path)
             stem = os.path.splitext(os.path.basename(path))[0]
             ids = info.get("steamWorkshopFileIds")
-            wid = _workshop_id(path) or (str(ids.get("mainClient") or "") if isinstance(ids, dict) else "")
+            claimed = str(ids.get("mainClient") or "") if isinstance(ids, dict) else ""
+            wid = _workshop_id(path) or ("" if claimed in real else claimed)
             mod_id = wid if wid.isdigit() else stem
             if mod_id in seen:
                 continue
@@ -436,9 +451,16 @@ class ConanPlugin(GamePlugin):
         pak_data = write_pak([(rel, locres)], OUTPUT_MOUNT)
         toc, cas = iostore.empty_container(iostore.container_id(os.path.basename(paths[0])))
         os.makedirs(long_path(paks), exist_ok=True)
-        _write_bytes(paths[2], cas)
-        _write_bytes(paths[1], toc)
-        _write_bytes(paths[0], pak_data)
+        fresh = [p for p in paths if not os.path.isfile(long_path(p))]
+        try:
+            _write_bytes(paths[2], cas)
+            _write_bytes(paths[1], toc)
+            _write_bytes(paths[0], pak_data)
+        except OSError:
+            for p in fresh:                          # no container files without their pak
+                if os.path.isfile(long_path(p)):
+                    os.remove(long_path(p))
+            raise
         warnings.append(f"The translation replaces the game's {TARGET} text table. Build again after every "
                         "game update, otherwise new texts of that table stay missing.")
         written = [(mods[m].name if m in mods else m, n) for m, n in counts.items()]
