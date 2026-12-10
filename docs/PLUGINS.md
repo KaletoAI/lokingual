@@ -138,7 +138,7 @@ The core looks for these with `getattr`, so a plugin only implements what it nee
 | `find_installs(folder, max_depth=3) -> list[GameInstall]` | Search a folder for games. |
 | `source_languages(install) -> list[str]` | Languages the game ships with; the user picks one to translate from (default: the original). |
 | `source_language(install, settings) -> str` | English name of the chosen source language (e.g. `"Russian"`), used in the prompt. |
-| `word_wrap_info(install) -> str` | Name of the game's word-wrap plugin (`""` if none); enables the per-game word-wrap setting `auto` / `wordwrap` / `off`. |
+| `word_wrap_info(install) -> str` | Name of the game's word-wrap plugin (`""` if none); enables the per-game word-wrap setting `auto` (the plugin breaks the lines itself, see `rpgmaker/wrap.py`) / `wordwrap` (leave it to the game's plugin) / `off`. |
 
 ## Placeholders
 

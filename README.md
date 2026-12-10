@@ -15,7 +15,14 @@ keeps a translation memory.
     `refused` instead of saving the refusal text. The next model in the fallback chain picks it up.
   - When a mod changes a string, the old translation becomes a suggestion and only that string is
     translated again.
-- **Any OpenAI-compatible endpoint:** LiteLLM proxy, OpenAI, Ollama, LM Studio, koboldcpp, vLLM and others.
+- **Any OpenAI-compatible endpoint:** LiteLLM proxy, OpenAI, Ollama, LM Studio, koboldcpp, vLLM and others,
+  and the Anthropic API.
+  - Per provider: parallel requests (1–32) and a limit of requests per minute (`--rpm`, for providers such
+    as infermatic.ai that allow only so many). The limit is shared by every provider entry on the same host;
+    requests wait for their turn, and the log says how long.
+- **Quality tools:** a glossary per game (required terms, names to keep, characters with their gender), the
+  speaker of a line in the prompt, length limits that keep translations fitting the game's UI, a font check
+  (can the game's fonts show the translation?), and search & replace over the translations with preview and undo.
 - **API keys live in the system keyring:** Secret Service/KWallet on Linux, Credential Manager on Windows.
   They are never stored in config files.
 - **Game plugins** find the game, extract its texts and deploy the translation.
@@ -23,6 +30,13 @@ keeps a translation memory.
   - RPG Maker: set the game folder with `lokingual set-path rpgmaker /path/to/game`. Games that use
     SRD_TranslationEngine get the translation as a new language in the game's options menu; other games
     get their data files replaced. Every changed file is kept in `lokingual_original/` inside the game.
+    - Line breaks: by default Lokingual breaks message lines itself at the width of the game's own lines
+      (messages with a face portrait get less room) and splits a message that gets longer than the message
+      window into several messages, so no line runs off the window. Settings → game → Word wrap can leave this
+      to the game's word-wrap plugin (YEP_MessageCore `<WordWrap>`) or turn it off.
+    - Texts the game puts into variables by script and shows with `\V[n]` (status screens, name boxes, quest
+      titles) are translated too, unless a script reads the variable (it might compare the text).
+    - Text that is part of a picture (status screens drawn as images) cannot be translated.
   - Ren'Py: add a game with `lokingual game add renpy /path/to/game` (or "New …" in the GUI). The texts are
     read from the compiled scripts (`.rpyc`, also inside `.rpa` archives) without running any game code. The
     build writes one file, `game/tl/<language>/lokingual.rpy`. The game switches to the translation on its next

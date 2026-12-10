@@ -43,23 +43,23 @@
 
 ## M3 – Quality
 
-- [ ] Context per string (label, description, dialogue, rule) in the prompt
-- [ ] Glossary per game and target language
+- [x] Context per string (label, description, dialogue, rule, speaker) in the prompt
+- [x] Glossary per game and for all games (required terms, names to keep, characters)
 - [ ] Gendered languages: strategy for rule-based text (e.g. German articles depending on the inserted word)
 - [ ] QA checks: length ratio, untranslated lines, XML validity, report
 - [ ] Multiple target languages
 
 ## M4 – Providers and cost
 
-- [ ] Additional providers (Anthropic, OpenRouter) besides OpenAI-compatible
-- [ ] Parallel requests, rate-limit handling
+- [x] Anthropic API besides OpenAI-compatible endpoints (OpenRouter works as OpenAI-compatible)
+- [x] Parallel requests, requests-per-minute limit per host, rate-limit handling
 - [ ] Cost tracking per mod from real usage, price table per model
 
 ## M5 – Packaging and release
 
 - [ ] GitHub Actions: tests on Linux and Windows
-- [ ] AppImage (Linux) and .exe (Windows) via PyInstaller
-- [ ] Settings in platform locations (`~/.config`, `%APPDATA%`)
+- [ ] AppImage (Linux) and .exe (Windows) via PyInstaller (Windows .exe done, v0.1.0)
+- [x] Settings in platform locations (`~/.config`, `%APPDATA%`)
 - [ ] Encrypted file fallback for keys where no keyring exists (master password)
 
 ## M6 – Export (nothing is ever published automatically)
