@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "lokingual"
-version = "0.1.0"
+version = "0.2.0"
 description = "Translate game mods with LLMs – token-efficient, plugin-based, with translation memory."
 readme = "README.md"
 license = "GPL-3.0-or-later"
