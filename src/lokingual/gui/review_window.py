@@ -847,7 +847,7 @@ class ReviewWindow(QWidget):
         )
         self.package_combo = QComboBox(self)
         self.package_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.package_combo.setMinimumContentsLength(len(ALL_PACKAGES))   # "All packages" never cut
+        self.package_combo.setMinimumContentsLength(6)     # it stretches; fits 700 px also with Windows fonts
         self.package_combo.currentIndexChanged.connect(
             lambda _i: self._on_filter_package(self.package_combo.currentData()))
         self.model_combo = QComboBox(self)
@@ -882,7 +882,7 @@ class ReviewWindow(QWidget):
         for label, w in (("Status:", self.status_combo), ("Model:", self.model_combo),
                          ("Package:", self.package_combo)):
             row.addWidget(QLabel(label, self))
-            row.addWidget(w, 1 if w is self.model_combo else 0)
+            row.addWidget(w, 1 if w in (self.model_combo, self.package_combo) else 0)
         row.addWidget(QLabel("Length:", self))
         row.addWidget(self.src_min_spin)
         row.addWidget(QLabel("to", self))
