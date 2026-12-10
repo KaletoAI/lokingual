@@ -39,9 +39,14 @@ if sys.platform == "win32":
 EXTRA_BINARIES = []
 if sys.platform == "win32":
     import os
-    _msvcp = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "msvcp140.dll"
-    if not _msvcp.is_file():
-        raise SystemExit(f"{_msvcp} is missing: install the Visual C++ 2015-2022 runtime on the build machine")
+
+    import PySide6                          # ships the Visual C++ runtime DLLs itself
+
+    _candidates = [Path(PySide6.__file__).parent / "MSVCP140.dll",
+                   Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "msvcp140.dll"]
+    _msvcp = next((c for c in _candidates if c.is_file()), None)
+    if _msvcp is None:
+        raise SystemExit("MSVCP140.dll not found (PySide6 folder, System32): needed by ooz.pyd")
     EXTRA_BINARIES.append((str(_msvcp), "."))
 
 GUI_HIDDENIMPORTS = [
