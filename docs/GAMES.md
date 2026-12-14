@@ -1,0 +1,59 @@
+# Game plugins in detail
+
+How to add each game, where the translation goes and what to keep in mind.
+Status and tested games: see the [README](../README.md#plugins).
+
+## RimWorld
+
+Found automatically (Steam). Translates the game and the active mods; the build writes a translation mod
+and backs up the previous one.
+
+## RPG Maker MV/MZ
+
+Set the game folder with `lokingual set-path rpgmaker /path/to/game`.
+
+- Games that use SRD_TranslationEngine get the translation as a new language in the game's options menu;
+  other games get their data files replaced. Every changed file is kept in `lokingual_original/` inside the game.
+- Line breaks: Lokingual breaks message lines itself at the width of the game's own lines (less room next
+  to a face portrait) and splits messages that get too long for the window. Settings → game → Word wrap can
+  leave this to the game's word-wrap plugin (YEP_MessageCore `<WordWrap>`) or turn it off.
+- Texts the game puts into variables by script and shows with `\V[n]` (status screens, name boxes, quest
+  titles) are translated too, unless a script reads the variable.
+- Text that is part of a picture cannot be translated.
+
+## Ren'Py
+
+Add a game with `lokingual game add renpy /path/to/game` (or "New …" in the GUI).
+
+- The texts are read from the compiled scripts (`.rpyc`, also inside `.rpa` archives) without running game code.
+  A game that has only `.rpy` files must be started once, so that Ren'Py compiles them.
+- The build writes `game/tl/<language>/lokingual.rpy`. The game uses it from its next start; **Shift+L** in the
+  game switches between translation and original.
+- Translations the game ships itself (`game/tl/…`) can be chosen as the source language.
+
+## ANToolkit (Unity games by Anduo Games)
+
+Add a game with `lokingual game add antoolkit /path/to/game`.
+
+- The texts come from a translation file the game ships
+  (`<Game>_Data/StreamingAssets/Languages/translated_*_translation.json`, which holds the English original too).
+- The build writes `customtranslated_Custom.json` next to it; in the game choose Settings → Game → Language →
+  **Custom Custom**. The game reads the file only at start: restart it after each build.
+- The build fixes a game bug that stops dialogues at some choices (shops, repairs) while a translation is active.
+  It patches one method in `<Game>_Data/Managed/Assembly-CSharp.dll` and keeps the original as
+  `Assembly-CSharp.dll.lokingual_original` (copy it back to undo, only onto the same game version; after a game
+  update, build again). The English game runs unchanged code.
+- Switch the game back to English before deleting `customtranslated_Custom.json`, or its language settings
+  do not start.
+- Interface texts the game fills in itself (item menus, names, values) stay as the game sets them. Items that
+  share one id keep their English name. Translated button labels longer than the original get a smaller font.
+
+## Conan Exiles Enhanced
+
+Translates the Workshop mods in `ConanSandbox/Mods/modlist.txt`.
+
+- The build writes `ConanSandbox/Content/Paks/Lokingual_<language>_P.pak` (with `.utoc`/`.ucas`). It replaces one
+  of the game's text tables (`Exiles_EARhino_DLC`) with a copy that also holds the mod texts, so **build again
+  after every game update**.
+- Only the client needs the files. Texts a mod draws without Unreal's localization (some dropdown entries)
+  stay in English.
