@@ -813,7 +813,9 @@ def test_neon_nights_scan_readonly(monkeypatch, tmp_path):
     # End-to-end build in tmp_path using a copy of the real Assembly-CSharp.dll (never touching game_dir).
     found = antoolkit._find(inst.path)
     assert found is not None and found[2] == "fixed"
-    real_dll = os.path.join(found[0], "Managed", "Assembly-CSharp.dll")
+    real_dll = os.path.join(found[0], "Managed", HISTORY_FIX_BACKUP)   # the game's own DLL, if
+    if not os.path.isfile(real_dll):                                      # a build patched it already
+        real_dll = os.path.join(found[0], "Managed", "Assembly-CSharp.dll")
     fake_root = tmp_path / "NeonCopy"
     fake_data = fake_root / "Third Crisis Neon Nights_Data"
     (fake_data / "StreamingAssets").mkdir(parents=True)

@@ -45,6 +45,8 @@ Add a game with `lokingual game add antoolkit /path/to/game`. There are two kind
   It patches one method in `<Game>_Data/Managed/Assembly-CSharp.dll` and keeps the original as
   `Assembly-CSharp.dll.lokingual_original` (copy it back to undo, only onto the same game version; after a game
   update, build again). The English game runs unchanged code.
+- The same patch makes item lists in dialogues show the translated item names (the game reads the English
+  names there).
 - Switch the game back to English before deleting `customtranslated_Custom.json`, or its language settings
   do not start.
 - Interface texts the game fills in itself (item menus, names, values) stay as the game sets them. Items that
@@ -60,6 +62,9 @@ Add a game with `lokingual game add antoolkit /path/to/game`. There are two kind
 - In the game choose Settings → Game → Language → *<language> (Lokingual)*. Restart a running game after each build.
 - To undo: delete `es_translation.tjson` and copy `Assembly-CSharp.dll.lokingual_original` back over
   `Assembly-CSharp.dll` (only onto the same game version). After a game update, build again.
+- The build also fixes the item popup (the window when you receive an item) and the item notifications, which
+  the game fills with the English item names and descriptions even when a translation is active. Words fixed
+  in the game's code (e.g. "obtained") stay English.
 - Texts missing from the file stay English. Text drawn into pictures cannot be translated.
 
 ## Conan Exiles Enhanced
