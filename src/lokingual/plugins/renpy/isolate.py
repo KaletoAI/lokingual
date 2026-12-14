@@ -22,9 +22,9 @@ TIMEOUT = 300.0                           # seconds for one scan
 MEMORY_LIMIT = 2 * 1024 ** 3              # bytes: address space (POSIX) / committed memory (Windows)
 MAX_ANSWER = 128 * 1024 ** 2              # bytes of JSON (real games: 10–20 MB)
 READER_FLAG = "--lokingual-renpy-reader"
-# Plugins whose ``_isolated_task`` may run in the reader (the Conan Exiles plugin reads Oodle-compressed
-# mod data with a C decompressor that can crash on damaged input).
-MODULES = ("lokingual.plugins.renpy", "lokingual.plugins.conan")
+# Plugins whose ``_isolated_task`` may run in the reader (Conan Exiles decompresses Workshop mod data
+# with a C Oodle library; ANToolkit runs TypeTreeGenerator's native library and reads Unity assets).
+MODULES = ("lokingual.plugins.renpy", "lokingual.plugins.conan", "lokingual.plugins.antoolkit")
 
 
 class ScanError(ValueError):

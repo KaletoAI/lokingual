@@ -4,7 +4,7 @@
 import sys
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules, copy_metadata
+from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, collect_submodules, copy_metadata
 
 SPEC_DIR = Path(SPECPATH).resolve()
 ROOT_DIR = SPEC_DIR.parent.parent
@@ -20,6 +20,7 @@ DATAS = [
     *copy_metadata("lokingual"),
     *copy_metadata("keyring"),
     *collect_data_files("lokingual"),
+    *collect_data_files("UnityPy"),         # type tree archive (lzma.tpk) for reading Unity assets
 ]
 
 # Plugins are loaded through entry points at run time, which PyInstaller cannot see: bundle them all.
@@ -27,6 +28,9 @@ COMMON_HIDDENIMPORTS = [
     *collect_submodules("lokingual.plugins"),
     *collect_submodules("keyring.backends"),
     "ooz",                                  # Oodle decompression (pyooz) for the Conan Exiles plugin
+    # Unity assets (ANToolkit games without a translation template); imported inside functions
+    *collect_submodules("UnityPy"),
+    "TypeTreeGeneratorAPI",
 ]
 if sys.platform == "win32":
     COMMON_HIDDENIMPORTS += [
@@ -36,7 +40,10 @@ if sys.platform == "win32":
 
 # ooz.pyd (pyooz) links MSVCP140.dll, which PyInstaller does not pick up for it: without it, a PC
 # without the Visual C++ runtime cannot read Oodle-compressed mods. Bundle it next to ooz.pyd.
-EXTRA_BINARIES = []
+EXTRA_BINARIES = [
+    # TypeTreeGeneratorAPI loads its native library (and capstone) from its own package folder
+    *collect_dynamic_libs("TypeTreeGeneratorAPI", destdir="TypeTreeGeneratorAPI"),
+]
 if sys.platform == "win32":
     import os
 

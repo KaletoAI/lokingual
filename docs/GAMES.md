@@ -33,7 +33,9 @@ Add a game with `lokingual game add renpy /path/to/game` (or "New …" in the GU
 
 ## ANToolkit (Unity games by Anduo Games)
 
-Add a game with `lokingual game add antoolkit /path/to/game`.
+Add a game with `lokingual game add antoolkit /path/to/game`. There are two kinds of ANToolkit games.
+
+### Games that ship a translation file (Third Crisis)
 
 - The texts come from a translation file the game ships
   (`<Game>_Data/StreamingAssets/Languages/translated_*_translation.json`, which holds the English original too).
@@ -47,6 +49,18 @@ Add a game with `lokingual game add antoolkit /path/to/game`.
   do not start.
 - Interface texts the game fills in itself (item menus, names, values) stay as the game sets them. Items that
   share one id keep their English name. Translated button labels longer than the original get a smaller font.
+
+### Games with fixed languages only (Third Crisis: Neon Nights)
+
+- These games know only their four own language files (Spanish, Japanese, Russian, Chinese) and ship none of
+  them. Lokingual reads the English texts from the game's Unity files (a scan takes about 20 seconds).
+- The build writes `<Game>_Data/StreamingAssets/Languages/es_translation.tjson`, the file of the Spanish slot, and
+  renames that entry in the game's menu, e.g. to **Deutsch (Lokingual)**. For the name it changes one text in
+  `<Game>_Data/Managed/Assembly-CSharp.dll` and keeps the original as `Assembly-CSharp.dll.lokingual_original`.
+- In the game choose Settings → Game → Language → *<language> (Lokingual)*. Restart a running game after each build.
+- To undo: delete `es_translation.tjson` and copy `Assembly-CSharp.dll.lokingual_original` back over
+  `Assembly-CSharp.dll` (only onto the same game version). After a game update, build again.
+- Texts missing from the file stay English. Text drawn into pictures cannot be translated.
 
 ## Conan Exiles Enhanced
 

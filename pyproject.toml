@@ -9,7 +9,7 @@ description = "Translate game mods with LLMs – token-efficient, plugin-based, 
 readme = "README.md"
 license = "GPL-3.0-or-later"
 requires-python = ">=3.10"
-dependencies = ["keyring>=24", "pyooz>=0.0.8"]
+dependencies = ["keyring>=24", "pyooz>=0.0.8", "UnityPy>=1.25,<2", "TypeTreeGeneratorAPI>=0.0.10"]
 
 [project.optional-dependencies]
 gui = ["PySide6>=6.6"]

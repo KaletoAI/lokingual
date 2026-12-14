@@ -21,7 +21,7 @@ keeps a translation memory.
 | RimWorld | stable | RimWorld with Workshop mods | a translation mod |
 | RPG Maker MV/MZ | stable (MV tested, MZ untested) | Dilmur, Defenestration 0.5k, Ambrosia 1.07, The Gloomy Busty Half-Elf 1.0.0 | the game's data files (originals kept), or a new language with SRD_TranslationEngine |
 | Ren'Py | stable | Inside Jennifer | `game/tl/<language>/lokingual.rpy` |
-| ANToolkit (Unity, Anduo Games) | in test | Third Crisis 1.1.0 | `customtranslated_Custom.json` + a fix in the game's DLL |
+| ANToolkit (Unity, Anduo Games) | in test | Third Crisis 1.1.0, Third Crisis: Neon Nights 0.5.8 | Third Crisis: `customtranslated_Custom.json` + a fix in the game's DLL; Neon Nights: `es_translation.tjson` + the menu name in the game's DLL |
 | Conan Exiles Enhanced | in test | Conan Exiles Enhanced with Workshop mods | a pak in `ConanSandbox/Content/Paks` |
 
 The games were translated for personal use only; no translation is published.
