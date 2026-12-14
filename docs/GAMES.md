@@ -53,7 +53,7 @@ Add a game with `lokingual game add antoolkit /path/to/game`. There are two kind
 ### Games with fixed languages only (Third Crisis: Neon Nights)
 
 - These games know only their four own language files (Spanish, Japanese, Russian, Chinese) and ship none of
-  them. Lokingual reads the English texts from the game's Unity files (a scan takes about 20 seconds).
+  them. Lokingual reads the English texts from the game's Unity files (a scan takes about half a minute).
 - The build writes `<Game>_Data/StreamingAssets/Languages/es_translation.tjson`, the file of the Spanish slot, and
   renames that entry in the game's menu, e.g. to **Deutsch (Lokingual)**. For the name it changes one text in
   `<Game>_Data/Managed/Assembly-CSharp.dll` and keeps the original as `Assembly-CSharp.dll.lokingual_original`.
