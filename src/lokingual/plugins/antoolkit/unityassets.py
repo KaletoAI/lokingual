@@ -29,9 +29,40 @@ WANTED: dict[str, tuple[str, str]] = {
     "SceneList": ("Assembly-CSharp.dll", "ANToolkit.Level.SceneList"),
     "TextMeshProUGUI": ("Unity.TextMeshPro.dll", "TMPro.TextMeshProUGUI"),
     "Text": ("UnityEngine.UI.dll", "UnityEngine.UI.Text"),
+    "PlayMakerFSM": ("PlayMaker.dll", "PlayMakerFSM"),
+    "BarkCollection": ("Assembly-CSharp.dll", "BarkWithSoundCollection"),
 }
 _FULL_TO_KEY: dict[str, str] = {full: key for key, (_asm, full) in WANTED.items()}
 _ITEM_FIELDS = frozenset({"TranslationGuid", "Name", "Description"})
+# PlayMaker actions that show their "Text" parameter as a bark (speech bubble).
+BARK_ACTIONS = frozenset({"Asuna.Dialogues.BarkCharacter", "PMA_BarkAtTransform"})
+# Actions that put a fixed text into a string variable a bark may show.
+FEEDER_ACTIONS = frozenset({"HutongGames.PlayMaker.Actions.SelectRandomString",
+                            "HutongGames.PlayMaker.Actions.SetStringValue"})
+_FSM_STRING = 18                                  # PlayMaker ParamDataType.FsmString
+BARK_KEY = "LokingualBark"                        # marks bark entries in the template's LocalizedStrings
+# Barks written into the game's code (Bark.Create / CharacterHandler.Bark with a literal, the bark
+# lists of NNAI_BunnyChaserBehaviour); used only when the literal is found in Assembly-CSharp.dll.
+CODE_BARKS = (
+    "You must be new around here~",
+    "Hey there bunny babe~",
+    "Look how sexy you are~",
+    "Hop on over here~",
+    "How much for a good time, lil bunny~?",
+    "Come here, babe. Lemme get a feel.",
+    "Oh you look so squeezable. Come here.",
+    "Come here, darling.",
+    "Bounce on over here, baby.",
+    "Come over here, babe.",
+    "Unable to enter from this side.",
+    "Squirrel!",
+    "Great googily moogily!",
+    "Better luck next time...",
+    "They're masturbating!",
+    "Money shot!",
+    "Hold that pose!",
+    "SPEEEEED!",
+)
 _SKIP_EXTS = (".ress", ".resource", ".json", ".config", ".bin")
 _MONOSCRIPT_CLASS_ID = 115
 
@@ -171,6 +202,73 @@ def is_item_tree(tree: Node | list[dict]) -> bool:
         tree = build_tree(tree)
     top_strings = {c.m_Name for c in tree.m_Children if _is_string_node(c)}
     return _ITEM_FIELDS.issubset(top_strings)
+
+
+def _fsm_value(fs) -> str | None:
+    """The plain text of an FsmString parameter; None when it reads an FSM variable (PlayMaker decides
+    by the variable name, Lokingual also by ``useVariable``)."""
+    if not isinstance(fs, dict) or fs.get("useVariable") or _str(fs.get("name")):
+        return None
+    return _str(fs.get("value"))
+
+
+def fsm_barks(fsm_obj: dict) -> list[str]:
+    """Texts of the bark actions in a PlayMakerFSM object. When a bark takes its text from an FSM
+    variable, the texts that can end up in it are collected too: the fixed strings of the actions
+    that pick or set a string (FEEDER_ACTIONS) and the FSM's string arrays."""
+    out: list[str] = []
+    feeders: list[str] = []
+    variable_fed = False
+    fsm = fsm_obj.get("fsm") if isinstance(fsm_obj.get("fsm"), dict) else {}
+    for st in _dicts(fsm.get("states")):
+        ad = st.get("actionData") if isinstance(st.get("actionData"), dict) else {}
+        names = _list(ad.get("actionNames"))
+        starts = _list(ad.get("actionStartIndex"))
+        p_names = _list(ad.get("paramName"))
+        p_types = _list(ad.get("paramDataType"))
+        p_pos = _list(ad.get("paramDataPos"))
+        strings = _list(ad.get("fsmStringParams"))
+        for i, name in enumerate(names):
+            action = _str(name).split(",")[0].strip()
+            is_bark = action in BARK_ACTIONS
+            if not (is_bark or action in FEEDER_ACTIONS) or i >= len(starts):
+                continue
+            first = starts[i] if isinstance(starts[i], int) else -1
+            last = starts[i + 1] if i + 1 < len(starts) and isinstance(starts[i + 1], int) else len(p_names)
+            for j in range(max(first, 0), min(last, len(p_names), len(p_types), len(p_pos))):
+                if p_types[j] != _FSM_STRING or (is_bark and p_names[j] != "Text"):
+                    continue
+                k = p_pos[j]
+                fs = strings[k] if isinstance(k, int) and 0 <= k < len(strings) else None
+                value = _fsm_value(fs)
+                if value is None:
+                    variable_fed = variable_fed or is_bark
+                elif value.strip():
+                    (out if is_bark else feeders).append(value)
+    if variable_fed:
+        out.extend(feeders)
+        variables = fsm.get("variables") if isinstance(fsm.get("variables"), dict) else {}
+        for arr in _dicts(variables.get("arrayVariables")):
+            out.extend(v for v in (_str(x) for x in _list(arr.get("stringValues"))) if v.strip())
+    return out
+
+
+def code_barks(managed_dir: str) -> list[str]:
+    """The CODE_BARKS literals present in ``Assembly-CSharp.dll`` (as #US strings)."""
+    path = os.path.join(managed_dir, "Assembly-CSharp.dll")
+    try:
+        with open(long_path(path), "rb") as f:
+            data = f.read()
+    except OSError:
+        return []
+    out = []
+    for text in CODE_BARKS:
+        raw = text.encode("utf-16-le")
+        n = len(raw) + 1                          # a #US entry: compressed length, UTF-16 text, flag byte
+        head = bytes([n]) if n < 0x80 else bytes([0x80 | n >> 8, n & 0xFF])
+        if head + raw in data:
+            out.append(text)
+    return out
 
 
 def read_object(tree: Node | list[dict], raw: bytes) -> dict:
@@ -547,6 +645,10 @@ def _read_single_file(path: str, compiled: dict[str, Node], kinds: dict[str, str
                 "Name": _str(obj.get("Name")),
                 "Description": _str(obj.get("Description")),
             })
+        elif kind == "PlayMakerFSM":
+            out["barks"].extend(fsm_barks(obj))
+        elif kind == "BarkCollection":
+            out["barks"].extend(_str(b.get("Text")) for b in _dicts(obj.get("BarkTypes")))
         elif kind == "SceneList":
             for info in _dicts(obj.get("Infos")):
                 out["scenes"].append({
@@ -584,12 +686,14 @@ def read_texts(data_dir: str, types: dict, kinds: dict[str, str] | None = None) 
         "journal": [],
         "items": [],
         "scenes": [],
+        "barks": [],
         "errors": errors,
     }
     counter = [0]
     for path in asset_files(data_dir):
         _read_single_file(path, compiled, kind_map, out, errors, counter)
         gc.collect()
+    out["barks"].extend(code_barks(os.path.join(data_dir, "Managed")))
     return out
 
 
@@ -645,6 +749,13 @@ def template_from_texts(texts: dict) -> tuple[dict, set[str]]:
         if not ident:
             continue
         strings.append({"Identifier": ident, "originalText": _str(s.get("originalText")), "text": ""})
+    # Barks: looked up by their English text (see barkfix), so the text is the identifier.
+    known = {x["Identifier"] for x in strings}
+    for b in _list(texts.get("barks")):
+        b = _str(b)
+        if b.strip() and b not in known:
+            known.add(b)
+            strings.append({"Identifier": b, "originalText": b, "text": "", BARK_KEY: True})
 
     raw_tasks = texts.get("tasks") if isinstance(texts.get("tasks"), dict) else {}
     tasks_lower = {str(k).lower(): v for k, v in raw_tasks.items() if isinstance(v, dict)}

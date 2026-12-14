@@ -63,8 +63,10 @@ Add a game with `lokingual game add antoolkit /path/to/game`. There are two kind
 - To undo: delete `es_translation.tjson` and copy `Assembly-CSharp.dll.lokingual_original` back over
   `Assembly-CSharp.dll` (only onto the same game version). After a game update, build again.
 - The build also fixes the item popup (the window when you receive an item) and the item notifications, which
-  the game fills with the English item names and descriptions even when a translation is active. Words fixed
-  in the game's code (e.g. "obtained") stay English.
+  the game fills with the English item names and descriptions even when a translation is active.
+- Speech bubbles outside of dialogues ("barks") have no translation in the game at all. Lokingual reads them
+  from the scenes and adds them to the file, and the build changes the method that shows them so that it looks
+  the text up there. Words fixed in the game's code (e.g. "obtained") stay English.
 - Texts missing from the file stay English. Text drawn into pictures cannot be translated.
 
 ## Conan Exiles Enhanced

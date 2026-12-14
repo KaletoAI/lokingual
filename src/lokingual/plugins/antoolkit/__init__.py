@@ -28,7 +28,7 @@ from ...core.memory import TranslationMemory
 from ...core.units import ModInfo, TextUnit, is_translatable as _core_is_translatable
 from ..base import BuildResult, GameInstall, GamePlugin, free_path, inside
 from ..renpy import isolate
-from . import historyfix, itemfix, menuname, unityassets
+from . import barkfix, historyfix, itemfix, menuname, unityassets
 
 __all__ = [
     "ANToolkitPlugin",
@@ -410,7 +410,9 @@ def units_from_template(data: dict) -> dict[str, list[TextUnit]]:
             add(MOD_INTERFACE, _unit(MOD_INTERFACE, "ui", guid, _str(x.get("originalText")), "interface"))
     for x in _dicts(data.get("LocalizedStrings")):
         ident = _str(x.get("Identifier"))
-        if ident:
+        if ident and x.get(unityassets.BARK_KEY):
+            add(MOD_DIALOGUE, _unit(MOD_DIALOGUE, "bark", ident, _str(x.get("originalText")), "speech bubble"))
+        elif ident:
             add(MOD_INTERFACE, _unit(MOD_INTERFACE, "string", ident, _str(x.get("originalText")), "interface",
                                      {"id": ident}))
 
@@ -481,6 +483,7 @@ def translate_template(data: dict, lookup,
             x["text"] = fit_label(src, x["text"])
     for x in _dicts(out.get("LocalizedStrings")):
         x["text"] = tr(_str(x.get("originalText")))
+        x.pop(unityassets.BARK_KEY, None)
     for section, (id_field, fields, _kind) in _RECORDS.items():
         shared = _shared_record_ids(section, out.get(section))
         if shared and isinstance(out.get(section), list):
@@ -503,22 +506,25 @@ def translate_template(data: dict, lookup,
 HISTORY_FIX_BACKUP = "Assembly-CSharp.dll.lokingual_original"
 
 
-ITEM_FIX_FAILED = "Some item names and descriptions stay English: the item text fix was not applied"
+ITEM_FIX_FAILED = ("Some item names and speech bubbles stay English: the fixes in Assembly-CSharp.dll "
+                   "were not applied")
 
 
-def _pristine(main_state: str, item_state: str) -> bool:
+def _pristine(main_state: str, *extra_states: str) -> bool:
     """Whether the DLL read before this build is the game's own (and so belongs in the backup).
-    The main fix (history or menu) decides; only when it does not know the code does the item fix."""
+    The main fix (history or menu) decides; only when it does not know the code do the extra fixes
+    (item texts, barks): one of them patched the original and none found an earlier patch."""
     if main_state == "patched":
         return True
     if main_state == "unknown":
-        return item_state == "patched"
+        return "patched" in extra_states and not any(s in ("already", "updated") for s in extra_states)
     return False
 
 
-def _stale_backup(main_state: str, item_state: str, has_backup: bool) -> bool:
+def _stale_backup(main_state: str, extra_states: tuple[str, ...], has_backup: bool) -> bool:
     """A backup that no fix of this DLL can account for: from a build of the game before an update."""
-    return has_backup and main_state == "unknown" and item_state not in ("patched", "updated", "already")
+    return (has_backup and main_state == "unknown"
+            and not any(s in ("patched", "updated", "already") for s in extra_states))
 
 
 def _write_dll(dll: str, backup: str, current: bytes, final: bytes, pristine: bool) -> None:
@@ -566,7 +572,7 @@ def _apply_history_fix(data_dir: str, root: str) -> list[str]:
         final, item_state = itemfix.patch(patched)  # best effort: no warning when it does not fit
         if state == "unknown":
             warning = f"{failed}: this game's code differs from the version the fix was made for."
-            if _stale_backup(state, item_state, os.path.isfile(backup)):
+            if _stale_backup(state, (item_state,), os.path.isfile(backup)):
                 warning += (f" {HISTORY_FIX_BACKUP} is from an earlier build of the game: do not copy it "
                             "back over this one.")
             warnings.append(warning)
@@ -580,7 +586,7 @@ def _apply_history_fix(data_dir: str, root: str) -> list[str]:
 
 def _apply_menu_name(data_dir: str, root: str, new_name: str) -> tuple[str, list[str], bool]:
     """Rename the Spanish language entry in ``Managed/Assembly-CSharp.dll`` to ``new_name`` and
-    apply the item text fix (see itemfix). Writes ``HISTORY_FIX_BACKUP`` only when patching the
+    apply the item text and bark fixes (see itemfix, barkfix). Writes ``HISTORY_FIX_BACKUP`` only when patching the
     unmodified original. Returns ``(menu state, warnings, wrote the DLL)``; never fails the build."""
     managed = os.path.join(data_dir, "Managed")
     dll = os.path.join(managed, "Assembly-CSharp.dll")
@@ -597,16 +603,21 @@ def _apply_menu_name(data_dir: str, root: str, new_name: str) -> tuple[str, list
         with open(long_path(dll), "rb") as f:
             current = f.read()
         patched, state = menuname.patch(current, new_name)
-        final, item_state = itemfix.patch(patched)  # best effort: no warning when it does not fit
+        final, item_state = itemfix.patch(patched)  # best effort: no warning when they do not fit
+        final, bark_state = barkfix.patch(final)
+        extra = (item_state, bark_state)
         if state == "unknown":
             warning = f"{failed}: this game's code differs from the expected Spanish menu entry."
-            if _stale_backup(state, item_state, os.path.isfile(long_path(backup))):
+            if _stale_backup(state, extra, os.path.isfile(long_path(backup))):
                 warning += (f" {HISTORY_FIX_BACKUP} is from an earlier build of the game: do not copy it "
                             "back over this one.")
             warnings.append(warning)
+        if bark_state == "unknown":
+            warnings.append("Speech bubbles (barks) stay English: this game's code differs from the version "
+                            "the bark fix was made for.")
         if final == current:
             return state, warnings, False
-        _write_dll(dll, backup, current, final, _pristine(state, item_state))
+        _write_dll(dll, backup, current, final, _pristine(state, *extra))
         return state, warnings, True
     except OSError as e:                           # Windows: the running game holds the DLL
         if state in ("patched", "renamed"):
