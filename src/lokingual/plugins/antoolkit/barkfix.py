@@ -25,7 +25,7 @@ from __future__ import annotations
 import re
 import struct
 
-from .ilmeta import Assembly, Bad
+from .ilmeta import Assembly, Bad, MethodBody, branch_targets, instructions, u16, uses_local
 
 BARK = ("Asuna.Dialogues", "Bark")
 TRANSLATION = ("ANToolkit.Localization", "Translation")
@@ -64,8 +64,18 @@ def _patched(tmp: bytes, text: bytes, strings: bytes, try_get: bytes, s_text: by
     return code
 
 
-def _locals(asm: Assembly, token: int) -> bytes:
-    return asm.local_sig(token)
+def _rest_fits(data: bytes, populate: MethodBody) -> bool:
+    """Whether the new code may replace the first SIZE bytes: enough stack (maxstack >= 5), no
+    exception clauses, the rest of the method neither jumps into the replaced part nor uses local 0
+    (which becomes a LocalizedString)."""
+    flags = u16(data, populate.header)
+    if u16(data, populate.header + 2) < 5 or flags & 0x08:      # MoreSects: exception clauses
+        return False
+    ins = instructions(data[populate.start:populate.end])
+    if not any(off == SIZE for off, _op, _arg in ins):
+        return False
+    rest = [i for i in ins if i[0] >= SIZE]
+    return all(t >= SIZE for t in branch_targets(rest)) and not uses_local(rest, 0)
 
 
 def _two_same_class_locals(sig: bytes) -> bool:
@@ -99,7 +109,7 @@ def patch(data: bytes) -> tuple[bytes, str]:
                 or s_text_tok >> 24 != 0x04 or not 0 < (s_text_tok & 0xFFFFFF) <= len(asm.fields)
                 or asm.fields[(s_text_tok & 0xFFFFFF) - 1] != "text"):
             return data, "unknown"
-        if not _two_same_class_locals(_locals(asm, get.locals_token)):
+        if not _two_same_class_locals(asm.local_sig(get.locals_token)):
             return data, "unknown"                 # (LocalizedString, LocalizedString)
         code = data[populate.start:populate.start + SIZE]
         m = _ORIGINAL.match(code)
@@ -111,7 +121,9 @@ def patch(data: bytes) -> tuple[bytes, str]:
                 return data, "already"
             return data, "unknown"
         tmp, _op_implicit, text, _use_quotes, _empty, set_text = m.groups()
-        if _locals(asm, populate.locals_token) != b"\x07\x01\x0E":   # exactly one local: string
+        if asm.local_sig(populate.locals_token) != b"\x07\x01\x0E":   # exactly one local: string
+            return data, "unknown"
+        if not _rest_fits(data, populate):
             return data, "unknown"
         new = _patched(tmp, text, strings, try_get, s_text, set_text)
         out = bytearray(data)

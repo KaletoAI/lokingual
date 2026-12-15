@@ -8,7 +8,7 @@ import struct
 import pytest
 
 from lokingual.plugins import antoolkit
-from lokingual.plugins.antoolkit import HISTORY_FIX_BACKUP, ANToolkitPlugin, itemfix, menuname
+from lokingual.plugins.antoolkit import HISTORY_FIX_BACKUP, ANToolkitPlugin, ilmeta, itemfix, menuname
 
 from test_antoolkit import HISTORY_IL, _game, _memory as _memory_custom, _scan
 from test_antoolkit_unity import _fixed_game, _memory as _memory_fixed, _mock_isolate
@@ -23,12 +23,15 @@ DESC_NEW = b"\x6F" + struct.pack("<I", 0x06000021)
 def test_tiny_and_fat_method_headers():
     code = b"\x02" + NAME_OLD + b"\x2A"               # ldarg.0; ldfld; ret
     tiny = b"\xFF" * 3 + bytes([(len(code) << 2) | 2]) + code + b"\xEE"
-    assert itemfix._method_code_range(tiny, 3) == (4, 4 + len(code))
+    def method_code_range(d, off):
+        body = ilmeta.method_body(d, off)
+        return None if body is None else (body.start, body.end)
+    assert method_code_range(tiny, 3) == (4, 4 + len(code))
     fat = (b"\x00" * 5 + struct.pack("<HHI", 0x3013, 8, len(code)) + b"\x00" * 4 + code)
-    assert itemfix._method_code_range(fat, 5) == (17, 17 + len(code))
-    assert itemfix._method_code_range(fat[:-1], 5) is None           # code runs past the end
-    assert itemfix._method_code_range(b"\x00\x01", 0) is None        # neither tiny nor fat
-    assert itemfix._method_code_range(b"\x06", 5) is None            # offset outside
+    assert method_code_range(fat, 5) == (17, 17 + len(code))
+    assert method_code_range(fat[:-1], 5) is None           # code runs past the end
+    assert method_code_range(b"\x00\x01", 0) is None        # neither tiny nor fat
+    assert method_code_range(b"\x06", 5) is None            # offset outside
 
 
 # ------------------------------------------------------------------ replacement
@@ -383,6 +386,15 @@ def test_backup_written_by_the_item_fix_is_not_called_stale(tmp_path, monkeypatc
     res2 = build()                                 # the backup is ours now
     assert backup.read_bytes() == original
     assert not any("earlier build of the game" in w for w in res2.warnings)
+    assert any(f"copy {HISTORY_FIX_BACKUP} back over" in w for w in res2.warnings)  # nothing written now
+
+
+def test_unreadable_dll_is_reported_as_such(tmp_path, monkeypatch):
+    dll, build = _fixed_setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(antoolkit, "_read_dll", lambda _p: None)
+    res = build()
+    assert antoolkit.DLL_UNREADABLE in res.warnings
+    assert not any(antoolkit.ITEM_FIX_FAILED in w for w in res.warnings)
 
 
 def test_stale_backup_is_still_reported_when_nothing_fits(tmp_path, monkeypatch):
@@ -391,6 +403,7 @@ def test_stale_backup_is_still_reported_when_nothing_fits(tmp_path, monkeypatch)
     backup.write_bytes(b"stale")
     res = build()
     assert any("earlier build of the game" in w for w in res.warnings)
+    assert not any(f"copy {HISTORY_FIX_BACKUP} back over" in w for w in res.warnings)   # it is stale
     assert backup.read_bytes() == b"stale"
 
 
@@ -424,3 +437,26 @@ def test_locked_dll_with_only_the_item_fix_pending_blames_the_item_fix(tmp_path,
     res = p.build(inst, units, mods, _memory_custom(tmp_path, {}), "de", {}, "")
     assert any(antoolkit.ITEM_FIX_FAILED in w for w in res.warnings)
     assert not any("dialogues that stop" in w for w in res.warnings)
+
+
+def test_locked_dll_keeps_the_other_warnings(tmp_path, monkeypatch):
+    dll, build = _fixed_setup(tmp_path, monkeypatch)
+    from lokingual.plugins.antoolkit import barkfix
+    monkeypatch.setattr(barkfix, "patch", lambda d: (d, "unknown"))
+    _fail_on_dll(monkeypatch)
+    res = build()
+    assert any("could not be changed" in w for w in res.warnings)
+    assert any(w.startswith("Speech bubbles (barks) stay English") for w in res.warnings)
+
+
+def test_unreadable_dll_in_custom_mode(tmp_path, monkeypatch):
+    root, _langs = _game(tmp_path / "custom")
+    cdll = root / "My Game_Data" / "Managed" / "Assembly-CSharp.dll"
+    cdll.write_bytes(cdll.read_bytes() + HISTORY_IL)
+    p = ANToolkitPlugin()
+    inst = p.probe(str(root))
+    mods, units = _scan(p, inst)
+    monkeypatch.setattr(antoolkit, "_read_dll", lambda _p: None)
+    res = p.build(inst, units, mods, _memory_custom(tmp_path, {}), "de", {}, "")
+    assert antoolkit.DLL_UNREADABLE in res.warnings
+    assert not any(antoolkit.ITEM_FIX_FAILED in w for w in res.warnings)

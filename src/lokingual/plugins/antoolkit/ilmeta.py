@@ -41,6 +41,43 @@ _HAS_DECL_SECURITY = ((0x02, 0x06, 0x20), 2)
 _UNSUPPORTED = (0x03, 0x05, 0x07)                 # FieldPtr, MethodPtr, ParamPtr ("#-" style)
 
 
+def _coded(rows: list[int], group: tuple[tuple[int, ...], int]) -> int:
+    tables, bits = group
+    return 2 if max(rows[x] for x in tables) < (1 << (16 - bits)) else 4
+
+
+def row_sizes(rows: list[int], heaps: int) -> dict[int, int]:
+    """Row size in bytes of the tables 0x00..0x11 (without the unsupported pointer tables) for the
+    row counts ``rows`` (64 entries) and the HeapSizes flags. ECMA-335 II.22."""
+    s = 4 if heaps & 1 else 2
+    g = 4 if heaps & 2 else 2
+    b = 4 if heaps & 4 else 2
+
+    def idx(table: int) -> int:
+        return 2 if rows[table] < 0x10000 else 4
+
+    def coded(group: tuple[tuple[int, ...], int]) -> int:
+        return _coded(rows, group)
+
+    return {
+        0x00: 2 + s + 3 * g,                                        # Module
+        0x01: coded(_RESOLUTION_SCOPE) + 2 * s,                     # TypeRef
+        0x02: 4 + 2 * s + coded(_TYPE_DEF_OR_REF) + idx(0x04) + idx(0x06),  # TypeDef
+        0x04: 2 + s + b,                                            # Field
+        0x06: 8 + s + b + idx(0x08),                                # MethodDef
+        0x08: 4 + s,                                                # Param
+        0x09: idx(0x02) + coded(_TYPE_DEF_OR_REF),                  # InterfaceImpl
+        0x0A: coded(_MEMBER_REF_PARENT) + s + b,                    # MemberRef
+        0x0B: 2 + coded(_HAS_CONSTANT) + b,                         # Constant
+        0x0C: coded(_HAS_CUSTOM_ATTRIBUTE) + coded(_CUSTOM_ATTRIBUTE_TYPE) + b,  # CustomAttribute
+        0x0D: coded(_HAS_FIELD_MARSHAL) + b,                        # FieldMarshal
+        0x0E: 2 + coded(_HAS_DECL_SECURITY) + b,                    # DeclSecurity
+        0x0F: 6 + idx(0x02),                                        # ClassLayout
+        0x10: 4 + idx(0x04),                                        # FieldLayout
+        0x11: b,                                                    # StandAloneSig
+    }
+
+
 class Assembly:
     def __init__(self, d: bytes) -> None:
         self.d = d
@@ -138,33 +175,15 @@ class Assembly:
         if any(rows[i] for i in _UNSUPPORTED):
             raise Bad
         s = 4 if heaps & 1 else 2
-        g = 4 if heaps & 2 else 2
         b = 4 if heaps & 4 else 2
+        sizes = row_sizes(rows, heaps)
 
         def idx(table: int) -> int:
             return 2 if rows[table] < 0x10000 else 4
 
         def coded(group: tuple[tuple[int, ...], int]) -> int:
-            tables, bits = group
-            return 2 if max(rows[x] for x in tables) < (1 << (16 - bits)) else 4
+            return _coded(rows, group)
 
-        sizes = {
-            0x00: 2 + s + 3 * g,                                        # Module
-            0x01: coded(_RESOLUTION_SCOPE) + 2 * s,                     # TypeRef
-            0x02: 4 + 2 * s + coded(_TYPE_DEF_OR_REF) + idx(0x04) + idx(0x06),  # TypeDef
-            0x04: 2 + s + b,                                            # Field
-            0x06: 8 + s + b + idx(0x08),                                # MethodDef
-            0x08: 4 + s,                                                # Param
-            0x09: idx(0x02) + coded(_TYPE_DEF_OR_REF),                  # InterfaceImpl
-            0x0A: coded(_MEMBER_REF_PARENT) + s + b,                    # MemberRef
-            0x0B: 2 + coded(_HAS_CONSTANT) + b,                         # Constant
-            0x0C: coded(_HAS_CUSTOM_ATTRIBUTE) + coded(_CUSTOM_ATTRIBUTE_TYPE) + b,  # CustomAttribute
-            0x0D: coded(_HAS_FIELD_MARSHAL) + b,                        # FieldMarshal
-            0x0E: 2 + coded(_HAS_DECL_SECURITY) + b,                    # DeclSecurity
-            0x0F: 6 + idx(0x02),                                        # ClassLayout
-            0x10: 4 + idx(0x04),                                        # FieldLayout
-            0x11: b,                                                    # StandAloneSig
-        }
         start = {}
         for i in sorted(sizes):
             start[i] = p
@@ -267,7 +286,71 @@ def method_body(d: bytes, off: int) -> MethodBody | None:
     return MethodBody(off, start, start + size, fat, tok)
 
 
-def method_code_range(d: bytes, off: int) -> tuple[int, int] | None:
-    """(start, end) of the IL code of the method body at file offset ``off``."""
-    body = method_body(d, off)
-    return None if body is None else (body.start, body.end)
+
+# ------------------------------------------------------------------ IL instructions
+# Operand size of each one-byte opcode (ECMA-335 III); missing opcodes are invalid. -1: switch.
+_OPERAND = {op: 0 for op in [*range(0x00, 0x0E), *range(0x14, 0x1F), 0x25, 0x26, 0x2A, *range(0x46, 0x6F),
+                             0x76, 0x7A, *range(0x82, 0x8C), 0x8E, *range(0x90, 0xA3), *range(0xB3, 0xBB),
+                             0xC3, *range(0xD1, 0xDD), 0xDF, 0xE0]}
+_OPERAND.update({op: 1 for op in [*range(0x0E, 0x14), 0x1F, *range(0x2B, 0x38), 0xDE]})
+_OPERAND.update({op: 4 for op in [0x20, 0x22, 0x27, 0x28, 0x29, *range(0x38, 0x45), *range(0x6F, 0x76), 0x79,
+                                  *range(0x7B, 0x82), 0x8C, 0x8D, 0x8F, 0xA3, 0xA4, 0xA5, 0xC2, 0xC6, 0xD0, 0xDD]})
+_OPERAND.update({0x21: 8, 0x23: 8, 0x45: -1})
+# Two-byte opcodes FE xx.
+_OPERAND_FE = {op: 0 for op in [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x0F, 0x11, 0x13, 0x14, 0x17, 0x18, 0x1A,
+                                0x1D, 0x1E]}
+_OPERAND_FE.update({0x06: 4, 0x07: 4, 0x09: 2, 0x0A: 2, 0x0B: 2, 0x0C: 2, 0x0D: 2, 0x0E: 2, 0x12: 1, 0x15: 4,
+                    0x16: 4, 0x19: 1, 0x1C: 4})
+
+
+def instructions(code: bytes) -> list[tuple[int, int, bytes]]:
+    """Decode IL into ``(offset, opcode, operand)``; two-byte opcodes are ``0xFExx``. Raises Bad on an
+    unknown opcode or a truncated instruction."""
+    out = []
+    i = 0
+    while i < len(code):
+        at = code[i]
+        if at == 0xFE:
+            if i + 1 >= len(code) or code[i + 1] not in _OPERAND_FE:
+                raise Bad
+            op, n, i = 0xFE00 | code[i + 1], _OPERAND_FE[code[i + 1]], i + 2
+        else:
+            if at not in _OPERAND:
+                raise Bad
+            op, n, i = at, _OPERAND[at], i + 1
+        if n == -1:                                # switch: count, then that many int32 targets
+            n = 4 + 4 * u32(code, i)
+        if i + n > len(code):
+            raise Bad
+        out.append((i - (2 if op > 0xFF else 1), op, bytes(code[i:i + n])))
+        i += n
+    return out
+
+
+def branch_targets(ins: list[tuple[int, int, bytes]]) -> list[int]:
+    """All branch and switch targets (offsets into the code) of decoded instructions."""
+    targets = []
+    for k, (off, op, arg) in enumerate(ins):
+        nxt = ins[k + 1][0] if k + 1 < len(ins) else off + (2 if op > 0xFF else 1) + len(arg)
+        if 0x2B <= op <= 0x37 or op == 0xDE:
+            targets.append(nxt + struct.unpack("<b", arg)[0])
+        elif 0x38 <= op <= 0x44 or op == 0xDD:
+            targets.append(nxt + struct.unpack("<i", arg)[0])
+        elif op == 0x45:
+            count = struct.unpack_from("<I", arg)[0]
+            targets.extend(nxt + struct.unpack_from("<i", arg, 4 + 4 * j)[0] for j in range(count))
+    return targets
+
+
+def uses_local(ins: list[tuple[int, int, bytes]], index: int) -> bool:
+    """Whether any instruction loads, stores or takes the address of local ``index``."""
+    for _off, op, arg in ins:
+        if op in (0x06, 0x07, 0x08, 0x09) and op - 0x06 == index:            # ldloc.0..3
+            return True
+        if op in (0x0A, 0x0B, 0x0C, 0x0D) and op - 0x0A == index:            # stloc.0..3
+            return True
+        if op in (0x11, 0x12, 0x13) and arg[0] == index:                      # ldloc.s ldloca.s stloc.s
+            return True
+        if op in (0xFE0C, 0xFE0D, 0xFE0E) and struct.unpack("<H", arg)[0] == index:   # ldloc ldloca stloc
+            return True
+    return False

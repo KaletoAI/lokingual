@@ -510,6 +510,20 @@ ITEM_FIX_FAILED = ("Some item names and speech bubbles stay English: the fixes i
                    "were not applied")
 
 
+STALE_BACKUP_NOTE = (f" {HISTORY_FIX_BACKUP} is from an earlier build of the game: do not copy it back over "
+                     "this one.")
+DLL_UNREADABLE = ("Assembly-CSharp.dll could not be read, so the game's code was not changed. Close the game "
+                  "and build again.")
+
+
+def _read_dll(dll: str) -> bytes | None:
+    try:
+        with open(long_path(dll), "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
 def _pristine(main_state: str, *extra_states: str) -> bool:
     """Whether the DLL read before this build is the game's own (and so belongs in the backup).
     The main fix (history or menu) decides; only when it does not know the code do the extra fixes
@@ -566,15 +580,15 @@ def _apply_history_fix(data_dir: str, root: str) -> list[str]:
         if (not inside(dll, root) or os.path.islink(dll) or os.path.islink(managed)
                 or os.path.islink(backup)):
             return [f"{failed}: {managed} is a link."]
-        with open(long_path(dll), "rb") as f:
-            original = f.read()
+        original = _read_dll(dll)
+        if original is None:
+            return [DLL_UNREADABLE]
         patched, state = historyfix.patch(original)
         final, item_state = itemfix.patch(patched)  # best effort: no warning when it does not fit
         if state == "unknown":
             warning = f"{failed}: this game's code differs from the version the fix was made for."
             if _stale_backup(state, (item_state,), os.path.isfile(backup)):
-                warning += (f" {HISTORY_FIX_BACKUP} is from an earlier build of the game: do not copy it "
-                            "back over this one.")
+                warning += STALE_BACKUP_NOTE
             warnings.append(warning)
         if final != original:
             _write_dll(dll, backup, original, final, _pristine(state, item_state))
@@ -600,8 +614,9 @@ def _apply_menu_name(data_dir: str, root: str, new_name: str) -> tuple[str, list
         if (not inside(dll, root) or not inside(backup, root)
                 or os.path.islink(dll) or os.path.islink(managed) or os.path.islink(backup)):
             return "failed", [f"{failed}: {managed} is a link."], False
-        with open(long_path(dll), "rb") as f:
-            current = f.read()
+        current = _read_dll(dll)
+        if current is None:
+            return "failed", [DLL_UNREADABLE], False
         patched, state = menuname.patch(current, new_name)
         final, item_state = itemfix.patch(patched)  # best effort: no warning when they do not fit
         final, bark_state = barkfix.patch(final)
@@ -609,8 +624,7 @@ def _apply_menu_name(data_dir: str, root: str, new_name: str) -> tuple[str, list
         if state == "unknown":
             warning = f"{failed}: this game's code differs from the expected Spanish menu entry."
             if _stale_backup(state, extra, os.path.isfile(long_path(backup))):
-                warning += (f" {HISTORY_FIX_BACKUP} is from an earlier build of the game: do not copy it "
-                            "back over this one.")
+                warning += STALE_BACKUP_NOTE
             warnings.append(warning)
         if bark_state == "unknown":
             warnings.append("Speech bubbles (barks) stay English: this game's code differs from the version "
@@ -621,7 +635,7 @@ def _apply_menu_name(data_dir: str, root: str, new_name: str) -> tuple[str, list
         return state, warnings, True
     except OSError as e:                           # Windows: the running game holds the DLL
         if state in ("patched", "renamed"):
-            return "failed", [f"{failed} ({e}). Close the game and build again."], False
+            return "failed", warnings + [f"{failed} ({e}). Close the game and build again."], False
         return state, warnings + [f"{ITEM_FIX_FAILED} ({e}). Close the game and build again."], False
 
 
@@ -876,7 +890,10 @@ class ANToolkitPlugin(GamePlugin):
                     f"In the game choose Settings → Game → Language → '{menuname.ORIGINAL}' (or the name of "
                     "an earlier Lokingual build). The game reads the file only when it starts: restart a "
                     f"running game after each build. To undo, delete {FIXED_OUTPUT_NAME}"
-                    + (f" and copy {HISTORY_FIX_BACKUP} back over Assembly-CSharp.dll." if wrote else ".")
+                    + (f" and copy {HISTORY_FIX_BACKUP} back over Assembly-CSharp.dll."
+                       if os.path.isfile(long_path(os.path.join(data_dir, "Managed", HISTORY_FIX_BACKUP)))
+                       and not any(STALE_BACKUP_NOTE in w for w in menu_warnings)
+                       else ".")
                 )
         else:
             warnings = _apply_history_fix(data_dir, install.path)

@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import struct
 
-from .ilmeta import Assembly, Bad, method_code_range
+from .ilmeta import Assembly, Bad
 
 # (namespace, type, method, label, [(field, getter, expected count)])
 TARGETS = (
@@ -34,9 +34,6 @@ ITEM_TYPE = ("Asuna.Items", "Item")
 
 _LDFLD = 0x7B
 _CALLVIRT = 0x6F
-
-
-_method_code_range = method_code_range
 
 
 # ------------------------------------------------------------------ patching
@@ -76,15 +73,9 @@ def _sites(d: bytes) -> list[tuple[str, int, int, list[tuple[bytes, bytes, int]]
             return None                            # two types of one name: do not guess
         out = []
         for ns, type_name, method, label, pairs in TARGETS:
-            rows = asm.method_rows((ns, type_name), method)
-            if not rows:
+            body = asm.method((ns, type_name), method)
+            if body is None:
                 continue
-            if len(rows) != 1:
-                return None
-            rva = asm.methods[rows[0] - 1][1]
-            rng = _method_code_range(d, asm.offset(rva)) if rva else None
-            if rng is None:
-                return None
             reps = []
             for field, getter, n in pairs:
                 f_tok = asm.field_token(ITEM_TYPE, field)
@@ -94,7 +85,7 @@ def _sites(d: bytes) -> list[tuple[str, int, int, list[tuple[bytes, bytes, int]]
                 g_tok = 0x06000000 | g_rows[0]
                 reps.append((bytes([_LDFLD]) + struct.pack("<I", f_tok),
                              bytes([_CALLVIRT]) + struct.pack("<I", g_tok), n))
-            out.append((label, rng[0], rng[1], reps))
+            out.append((label, body.start, body.end, reps))
         return out
     except (Bad, struct.error, IndexError):
         return None

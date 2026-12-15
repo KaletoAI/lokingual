@@ -36,13 +36,14 @@ POPULATE = (b"\x02\x7B" + TMP + b"\x28" + OP_IMPLICIT + b"\x2C\x2B"
 GET = (b"\x00\x7E" + LS_TOK + b"\x02\x12\x01\x6F" + TRY_GET + b"\x2C\x10\x07\x7B" + S_TEXT + b"\x2A")
 
 
-def _fat(code: bytes, locals_token: int) -> bytes:
-    return struct.pack("<HHII", 0x3013, 13, len(code), locals_token) + code
+def _fat(code: bytes, locals_token: int, max_stack: int = 13, flags: int = 0x3013) -> bytes:
+    return struct.pack("<HHII", flags, max_stack, len(code), locals_token) + code
 
 
 def assembly(*, populate: bytes | None = POPULATE, get: bytes = GET,
              populate_sig: bytes = b"\x07\x01\x0E", get_sig: bytes = b"\x07\x02\x12\x08\x12\x08",
-             strings_field: str = "LocalizedStrings", tiny_populate: bool = False) -> bytes:
+             strings_field: str = "LocalizedStrings", tiny_populate: bool = False,
+             max_stack: int = 13, flags: int = 0x3013) -> bytes:
     """A minimal PE32 assembly: LanguageManager (field LocalizedStrings), Translation.Get,
     Bark.Populate, two StandAloneSig rows and a #Blob heap."""
     strings = bytearray(b"\0")
@@ -66,7 +67,7 @@ def assembly(*, populate: bytes | None = POPULATE, get: bytes = GET,
     types = [("", "<Module>", 1, 1), ("ANToolkit.Localization", "LanguageManager", 1, 1),
              ("ANToolkit.Localization", "Translation", 2, 1)]
     if populate is not None:
-        body = (bytes([(len(populate) << 2) | 2]) + populate) if tiny_populate else _fat(populate, 0x11000001)
+        body = (bytes([(len(populate) << 2) | 2]) + populate) if tiny_populate else _fat(populate, 0x11000001, max_stack, flags)
         bodies.append(("Populate", body))
         types.append(("Asuna.Dialogues", "Bark", 2, 2))
     rvas = []
@@ -147,6 +148,107 @@ def test_barkfix_patches_once_and_keeps_size():
     assert barkfix.patch(new) == (new, "already")
     diff = [i for i, (a, b) in enumerate(zip(data, new)) if a != b]
     assert all(pop.header <= i < pop.start + barkfix.SIZE for i in diff)
+
+
+# The new first 0x38 bytes of Bark.Populate with the synthetic tokens, checked by hand against the IL
+# (branch targets 0x34, 0x2d, 0x2d, 0x38; stack balanced on every path) and by the JIT on the real game.
+GOLDEN = bytes.fromhex(
+    "027b20000004252c2b"           # 00 this.Text; dup; brfalse.s 34
+    "037b21000004252c1b"           # 09 data.Text; dup; brfalse.s 2d
+    "7e01000004"                   # 12 ldsfld LocalizedStrings
+    "037b21000004"                 # 17 data.Text
+    "1200"                         # 1d ldloca.s 0
+    "6f0500000a"                   # 1f callvirt TryGetValue
+    "2c07"                         # 24 brfalse.s 2d
+    "26067b02000004"               # 26 pop; ldloc.0; ldfld text
+    "6f3100000a"                   # 2d callvirt set_text
+    "2b04"                         # 32 br.s 38
+    "26000000")                    # 34 pop; nop nop nop
+
+
+def test_barkfix_writes_the_exact_code():
+    new, state = barkfix.patch(assembly())
+    pop = ilmeta.Assembly(new).method(barkfix.BARK, "Populate")
+    assert state == "patched" and new[pop.start:pop.start + barkfix.SIZE] == GOLDEN
+
+
+def test_barkfix_checks_the_rest_of_the_method():
+    rest = POPULATE[barkfix.SIZE:]
+    assert rest == b"\x02\x2A"
+    for data in (
+        assembly(max_stack=4),                                                   # new code needs 5
+        assembly(flags=0x301B),                                                  # exception clauses
+        assembly(populate=POPULATE[:barkfix.SIZE] + b"\x06\x26\x2A"),           # ldloc.0 later
+        assembly(populate=POPULATE[:barkfix.SIZE] + b"\x12\x00\x26\x2A"),       # ldloca.s 0 later
+        assembly(populate=POPULATE[:barkfix.SIZE] + b"\x2B\xF0\x2A"),           # jump into the new code
+        assembly(populate=POPULATE[:barkfix.SIZE] + b"\x24\x2A"),               # undecodable opcode
+    ):
+        assert barkfix.patch(data) == (data, "unknown")
+    head = POPULATE[:barkfix.SIZE]
+    for rest in (b"\x0A\x2A", b"\x13\x00\x2A", b"\x11\x00\x26\x2A", b"\xFE\x0E\x00\x00\x2A",
+                 b"\x00\x2B\xFC\x2A",                     # br.s at 0x39 -> 0x3b - 4 = 0x37 (start-relative: 0x35)
+                 b"\x38\xF0\xFF\xFF\xFF\x2A",             # br -16: signed, into the new code
+                 b"\xDE\xF0\x2A"):                           # leave.s into the new code
+        data = assembly(populate=head + rest)
+        assert barkfix.patch(data) == (data, "unknown"), rest
+    for rest in (b"\x00\x2B\xFE\x2A",                     # br.s at 0x39 -> 0x39 (start-relative: 0x37)
+                 b"\x38\x00\x00\x00\x00\x2A",             # br +0
+                 b"\x0B\x13\x01\x2A"):                       # stloc.1, stloc.s 1
+        assert barkfix.patch(assembly(populate=head + rest))[1] == "patched", rest
+    ok = assembly(populate=POPULATE[:barkfix.SIZE] + b"\x07\x12\x01\x2B\x00\x2A")   # local 1, forward jump
+    assert barkfix.patch(ok)[1] == "patched"
+    assert barkfix.patch(assembly(max_stack=5))[1] == "patched"
+
+
+def test_ilmeta_decodes_instructions():
+    code = (b"\x00\x1F\x05\x20\x01\x00\x00\x00\x21" + bytes(8) + b"\x45\x02\x00\x00\x00"
+            + struct.pack("<ii", -3, 4) + b"\xFE\x0C\x02\x00\xFE\x06\x01\x00\x00\x06\xDD\x00\x00\x00\x00\x2A")
+    ins = ilmeta.instructions(code)
+    assert [(o, op) for o, op, _a in ins] == [(0, 0x00), (1, 0x1F), (3, 0x20), (8, 0x21), (17, 0x45),
+                                              (30, 0xFE0C), (34, 0xFE06), (40, 0xDD), (45, 0x2A)]
+    assert ilmeta.branch_targets(ins) == [27, 34, 45]
+    assert ilmeta.uses_local(ins, 2) and not ilmeta.uses_local(ins, 0)
+    for bad in (b"\x24", b"\xFE\x08", b"\xFE", b"\x20\x00", b"\x45\x01\x00\x00\x00"):
+        with pytest.raises(ilmeta.Bad):
+            ilmeta.instructions(bad)
+
+
+def test_ilmeta_row_sizes_with_wide_heaps_and_indexes():
+    rows = [0] * 64
+    narrow = ilmeta.row_sizes(rows, 0)
+    assert narrow == {0x00: 10, 0x01: 6, 0x02: 14, 0x04: 6, 0x06: 14, 0x08: 6, 0x09: 4, 0x0A: 6,
+                      0x0B: 6, 0x0C: 6, 0x0D: 4, 0x0E: 6, 0x0F: 8, 0x10: 6, 0x11: 2}
+    wide = ilmeta.row_sizes(rows, 0x07)
+    assert wide == {0x00: 18, 0x01: 10, 0x02: 18, 0x04: 10, 0x06: 18, 0x08: 8, 0x09: 4, 0x0A: 10,
+                    0x0B: 8, 0x0C: 8, 0x0D: 6, 0x0E: 8, 0x0F: 8, 0x10: 6, 0x11: 4}
+    rows[0x06] = 0x800                       # HasCustomAttribute (5 tag bits) widens, CustomAttributeType not
+    rows[0x01] = 0x4000                      # TypeDefOrRef and ResolutionScope (2 tag bits) widen
+    rows[0x02] = 0x10000                     # plain TypeDef indexes widen
+    sizes = ilmeta.row_sizes(rows, 0)
+    assert sizes[0x0C] == 4 + 2 + 2
+    assert sizes[0x02] == 4 + 2 + 2 + 4 + 2 + 2
+    assert sizes[0x01] == 4 + 2 + 2
+    assert sizes[0x09] == 4 + 4
+    assert sizes[0x0F] == 6 + 4
+    assert sizes[0x0A] == 4 + 2 + 2
+    for heaps, s_, g_, b_ in ((1, 4, 2, 2), (2, 2, 4, 2), (4, 2, 2, 4)):
+        one = ilmeta.row_sizes([0] * 64, heaps)
+        assert one[0x00] == 2 + s_ + 3 * g_ and one[0x08] == 4 + s_ and one[0x04] == 2 + s_ + b_
+        assert one[0x11] == b_ and one[0x0D] == 2 + b_
+    rows = [0] * 64
+    rows[0x0A] = 0x2000                      # CustomAttributeType and MemberRefParent have 3 tag bits
+    rows[0x20] = 0x4000                      # Assembly: HasDeclSecurity (2 bits)
+    rows[0x08] = 0x8000                      # Param: HasFieldMarshal (1 bit)
+    sizes = ilmeta.row_sizes(rows, 0)
+    assert sizes[0x0C] == 4 + 4 + 2 and sizes[0x0E] == 2 + 4 + 2 and sizes[0x0D] == 4 + 2
+    rows = [0] * 64
+    rows[0x06] = 0x7FF                       # just below the HasCustomAttribute limit
+    assert ilmeta.row_sizes(rows, 0)[0x0C] == 6
+    rows = [0] * 64
+    rows[0x08] = 0x10000
+    rows[0x04] = 0x10000
+    sizes = ilmeta.row_sizes(rows, 0)
+    assert sizes[0x06] == 8 + 2 + 2 + 4 and sizes[0x10] == 4 + 4 and sizes[0x0B] == 2 + 4 + 2
 
 
 def test_barkfix_leaves_unexpected_code_alone():
