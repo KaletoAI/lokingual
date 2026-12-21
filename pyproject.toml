@@ -9,7 +9,8 @@ description = "Translate game mods with LLMs – token-efficient, plugin-based, 
 readme = "README.md"
 license = "GPL-3.0-or-later"
 requires-python = ">=3.10"
-dependencies = ["keyring>=24", "pyooz>=0.0.8", "UnityPy>=1.25,<2", "TypeTreeGeneratorAPI>=0.0.10"]
+dependencies = ["keyring>=24", "pyooz>=0.0.8", "UnityPy>=1.25,<2", "TypeTreeGeneratorAPI>=0.0.10",
+                "zstandard>=0.22; python_version < '3.14'"]
 
 [project.optional-dependencies]
 gui = ["PySide6>=6.6"]
@@ -26,6 +27,7 @@ rimworld = "lokingual.plugins.rimworld:RimWorldPlugin"
 rpgmaker = "lokingual.plugins.rpgmaker:RpgMakerPlugin"
 renpy = "lokingual.plugins.renpy:RenPyPlugin"
 antoolkit = "lokingual.plugins.antoolkit:ANToolkitPlugin"
+godot = "lokingual.plugins.godot:GodotPlugin"
 conan = "lokingual.plugins.conan:ConanPlugin"
 
 [tool.hatch.build.targets.wheel]

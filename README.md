@@ -23,6 +23,7 @@ keeps a translation memory.
 | Ren'Py | stable | Inside Jennifer | `game/tl/<language>/lokingual.rpy` |
 | ANToolkit (Unity, Anduo Games) | in test | Third Crisis 1.1.0, Third Crisis: Neon Nights 0.5.8 | Third Crisis: `customtranslated_Custom.json` + a fix in the game's DLL; Neon Nights: `es_translation.tjson` + the menu name in the game's DLL |
 | Conan Exiles Enhanced | in test | Conan Exiles Enhanced with Workshop mods | a pak in `ConanSandbox/Content/Paks` |
+| Godot 4 | in test | Train45 1.0.6.4 | `lokingual/` + `override.cfg` next to the game; the game's own files stay unchanged |
 
 The games were translated for personal use only; no translation is published.
 How to add each game and what to keep in mind: [docs/GAMES.md](docs/GAMES.md).

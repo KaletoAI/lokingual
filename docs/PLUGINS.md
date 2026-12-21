@@ -19,6 +19,9 @@ Complete plugins that serve as reference:
 - **Conan Exiles Enhanced** (`src/lokingual/plugins/conan/`): binary Unreal Engine 5 formats (pak,
   IoStore, locres); scans cooked packages for `FText` entries and ships the translation as an
   extra pak that extends one of the game's localization tables.
+- **Godot 4** (`src/lokingual/plugins/godot/`): reads the resource pack (PCK) and Godot's binary
+  translation resources, recovers hashed message keys from the game's scripts and Dialogic timelines, and
+  points the game at rewritten translation files through `override.cfg`.
 
 ## What a plugin does
 

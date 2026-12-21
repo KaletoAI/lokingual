@@ -78,3 +78,24 @@ Translates the Workshop mods in `ConanSandbox/Mods/modlist.txt`.
   after every game update**.
 - Only the client needs the files. Texts a mod draws without Unreal's localization (some dropdown entries)
   stay in English.
+
+## Godot 4
+
+Add a game with `lokingual game add godot /path/to/game` (the folder with the game's executable or `.pck`).
+For games that use Godot's own translation system – they ship several languages and switch them in the game's
+options. Games without translation files are not found.
+
+- The texts come from the game's resource pack (`<game>.pck`, or embedded in the executable), read without
+  running game code. Godot 3 games and encrypted packs are not supported.
+- Source language: one of the languages the game ships, English when there is one (Settings → game → source
+  language). Dialogic dialogue gets its speaker and the game's original language (if Dialogic names one) as
+  reference for the model.
+- The build writes the translation into the folder `lokingual/` next to the game and an `override.cfg` next to the
+  executable. In the game choose the **source language** (e.g. English): it then shows the translation. The game
+  reads it at start: restart it after each build. `override.cfg` names the files by their absolute path (for a
+  Windows game on Linux also as drive `Z:`, for Wine/Proton) and relative to the game folder; if none of them
+  loads, the game shows its own texts. Build again after moving the game. To undo, delete `override.cfg` and
+  `lokingual/`.
+- A game that already has its own `override.cfg` is not changed (the build stops with a message).
+- Texts that are part of pictures (title logos, tutorial images) and texts a game writes into its scenes without
+  Godot's translation stay in the original.

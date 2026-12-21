@@ -40,4 +40,7 @@ def load_plugins() -> dict[str, GamePlugin]:
     if "antoolkit" not in found:
         from .antoolkit import ANToolkitPlugin
         found["antoolkit"] = ANToolkitPlugin()
+    if "godot" not in found:
+        from .godot import GodotPlugin
+        found["godot"] = GodotPlugin()
     return found
