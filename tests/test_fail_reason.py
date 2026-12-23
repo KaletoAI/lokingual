@@ -327,7 +327,9 @@ def test_run_log_lines_in_cli_and_stats_capped_at_five(tmp_path, monkeypatch, ca
         return "\n".join(f"{i}\tOhne Platzhalter aber lang genug für den Test" for i, *_ in lines), Usage(10, 10)
 
     monkeypatch.setattr(OpenAICompatible, "chat", broken_chat)
-    cli.main(["translate", "rimworld", "--provider", "hub", "--no-length-limit"])
+    with pytest.raises(SystemExit) as failed_run:        # nothing translated: exit code 1, output unchanged
+        cli.main(["translate", "rimworld", "--provider", "hub", "--no-length-limit"])
+    assert failed_run.value.code == 1
     out_lines = capsys.readouterr().out.splitlines()
 
     batch_lines = [ln for ln in out_lines if ln.startswith("  batch ")]

@@ -6,14 +6,46 @@ set -euo pipefail
 SCRIPT_PATH="$(readlink -f "$0")"
 cd "$(dirname "$SCRIPT_PATH")"
 
-if [[ ! -x .venv/bin/python ]]; then
-  echo "First start: setting up the virtual environment (needs ~700 MB, one time only)…"
+# Written only after a successful install so interrupted setups and pyproject updates retry.
+STAMP=".venv/.lokingual-installed"
+
+install_packages() {
   if command -v uv >/dev/null 2>&1; then
-    uv venv -q .venv
     uv pip install -q -p .venv -e ".[gui]"
+    return $?
+  fi
+  if .venv/bin/python -m pip install -q -e ".[gui]"; then
+    return 0
+  fi
+  if [[ ! -x .venv/bin/pip ]] && ! .venv/bin/python -m pip --version >/dev/null 2>&1; then
+    echo "Error: .venv has no pip (created with uv) and uv was not found. Install uv or run '.venv/bin/python -m ensurepip'." >&2
+  fi
+  return 1
+}
+
+if [[ ! -x .venv/bin/python || ! -f "$STAMP" || pyproject.toml -nt "$STAMP" ]]; then
+  had_app=0
+  if [[ -f .venv/bin/lokingual-gui ]]; then
+    had_app=1
+  fi
+  if [[ ! -x .venv/bin/python ]]; then
+    echo "First start: setting up the virtual environment (needs ~700 MB, one time only)…"
+    if command -v uv >/dev/null 2>&1; then
+      uv venv -q .venv
+    else
+      python3 -m venv .venv
+    fi
+  elif [[ "$had_app" -eq 1 ]]; then
+    echo "Updating the virtual environment…" >&2
   else
-    python3 -m venv .venv
-    .venv/bin/pip install -q -e ".[gui]"
+    echo "Finishing virtual environment setup…" >&2
+  fi
+  if install_packages; then
+    : >"$STAMP"
+  elif [[ "$had_app" -eq 1 ]]; then
+    echo "Warning: could not update the virtual environment; starting the existing installation." >&2
+  else
+    exit 1
   fi
 fi
 

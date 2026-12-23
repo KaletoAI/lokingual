@@ -163,12 +163,38 @@ def find_game_by_path(cfg: dict, plugin_id: str, path: str) -> str | None:
     return None
 
 
-def new_instance_id(cfg: dict, plugin_id: str, title: str) -> str:
-    """"<plugin id>:<slug>" not used by any configured game ("-2", "-3" … appended)."""
+def _scan_install(game_id: str) -> str | None:
+    """Game folder recorded in ``game_data_dir(game_id)/scan.json``, or None when absent/unreadable."""
+    from .fsutil import long_path
+    scan_path = long_path(os.path.join(game_data_dir(game_id), "scan.json"))
+    try:
+        with open(scan_path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    install = data.get("install") if isinstance(data, dict) else None
+    return install if isinstance(install, str) and install.strip() else None
+
+
+def new_instance_id(cfg: dict, plugin_id: str, title: str, path: str | os.PathLike[str] = "") -> str:
+    """"<plugin id>:<slug>" not used by any configured game or another game's data folder
+    ("-2", "-3" … appended)."""
     taken = set(cfg.get("games") or {}) if isinstance(cfg.get("games"), dict) else set()
+    raw_path = os.fspath(path) if isinstance(path, os.PathLike) else path
+    want = norm_path(raw_path) if isinstance(raw_path, str) and raw_path.strip() else ""
+
+    def is_taken(gid: str) -> bool:
+        if gid in taken:
+            return True
+        if not want:
+            return False
+        # Removed games keep their data folder on disk; only the same game folder may reuse it.
+        other = _scan_install(gid)
+        return other is not None and norm_path(other) != want
+
     base = game_slug(title)
     gid, n = f"{plugin_id}{GAME_ID_SEP}{base}", 1
-    while gid in taken:
+    while is_taken(gid):
         n += 1
         gid = f"{plugin_id}{GAME_ID_SEP}{base}-{n}"
     return gid
@@ -189,7 +215,7 @@ def add_game_instance(cfg: dict, plugin, install, settings: dict | None = None) 
     and return its id. ``settings`` are copied into the entry first (e.g. migrated ones)."""
     pid = plugin.id
     title = install_title(install)
-    gid = new_instance_id(cfg, pid, title)
+    gid = new_instance_id(cfg, pid, title, getattr(install, "path", "") or "")
     entry = dict(settings or {})
     entry.update({"plugin": pid, "title": title, "game_path": install.path})
     _games_of(cfg)[gid] = entry
@@ -481,7 +507,11 @@ class Config(dict):
             if isinstance(data, dict) and not is_legacy_provider(data):
                 new[name] = data
                 continue
-            for i, (pname, pdata) in enumerate(split_legacy_provider(name, data, taken | set(new))):
+            try:
+                split = split_legacy_provider(name, data, taken | set(new))
+            except ValueError:
+                raise LokingualError(f"Provider '{name}': {CREDENTIALS_IN_URL_MSG}") from None
+            for i, (pname, pdata) in enumerate(split):
                 new[pname] = pdata
                 taken.add(pname)
                 if i == 0:
@@ -517,15 +547,19 @@ class Config(dict):
         """The provider ``name`` in the current schema (a normalised copy; legacy entries that
         were put into memory without migration resolve to their first model). KeyError if unknown."""
         data = (self.get("providers") or {})[name]
-        if is_legacy_provider(data) or not isinstance(data, dict):
-            return split_legacy_provider(name, data, ())[0][1]
-        temp = data["temperature"] if "temperature" in data else _UNSET
-        api = data["api"] if "api" in data else _UNSET
-        parallel = data["parallel"] if "parallel" in data else _UNSET
-        rpm = data["rpm"] if "rpm" in data else _UNSET
-        return make_provider(data.get("url", ""), data.get("model", ""), data.get("price"), data.get("context"),
-                             temperature=temp, api=api, parallel=parallel, rpm=rpm,
-                             **{k: v for k, v in data.items() if k not in PROVIDER_KEYS})
+        try:
+            if is_legacy_provider(data) or not isinstance(data, dict):
+                return split_legacy_provider(name, data, ())[0][1]
+            temp = data["temperature"] if "temperature" in data else _UNSET
+            api = data["api"] if "api" in data else _UNSET
+            parallel = data["parallel"] if "parallel" in data else _UNSET
+            rpm = data["rpm"] if "rpm" in data else _UNSET
+            return make_provider(data.get("url", ""), data.get("model", ""), data.get("price"), data.get("context"),
+                                 temperature=temp, api=api, parallel=parallel, rpm=rpm,
+                                 **{k: v for k, v in data.items() if k not in PROVIDER_KEYS})
+        except ValueError:
+            # Surface hand-edited URL credentials without a traceback or leaking the URL.
+            raise LokingualError(f"Provider '{name}': {CREDENTIALS_IN_URL_MSG}") from None
 
     def set_provider(self, name: str, url: str, model: str, price=None, context=None,
                      temperature=_UNSET, api=_UNSET, parallel=_UNSET, rpm=_UNSET) -> dict:

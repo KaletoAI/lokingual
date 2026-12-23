@@ -335,6 +335,8 @@ def cmd_translate(cfg, a):
         hint = f" (e.g. {', '.join(others[:3])})" if others else ""
         print(f"{len(st.refused_texts)} strings were refused by {name}. Translate them with another "
               f"provider{hint}: {_retry_hint(a, name)}")
+    if st.ok == 0 and st.failed:
+        sys.exit(1)
     if a.build:
         cmd_build(cfg, a, ws)
 
@@ -349,6 +351,8 @@ def cmd_build(cfg, a, ws=None):
         print("Warning:", w)
     for e in res.errors:
         print("XML error:", e)
+    if res.errors:
+        sys.exit(1)
 
 
 def _price(a):
@@ -745,6 +749,10 @@ def main(argv=None):
          "memory": cmd_memory}[a.cmd](cfg, a)
     except LokingualError as e:
         sys.exit(str(e))
+    except (sqlite3.Error, OSError) as e:
+        msg = " ".join(str(e).splitlines()).strip() or type(e).__name__
+        prefix = "Database error" if isinstance(e, sqlite3.Error) else "I/O error"
+        sys.exit(f"{prefix}: {msg}")
 
 
 if __name__ == "__main__":

@@ -157,7 +157,7 @@ def migrate_single_instance_games(cfg, plugins: dict) -> list[str]:
         title = install_title(install, path) if install is not None else \
             (os.path.basename(os.path.normpath(path)) or plugin.name or pid)
         known = find_game_by_path(cfg, pid, root)
-        gid = known or new_instance_id(cfg, pid, title)
+        gid = known or new_instance_id(cfg, pid, title, root)
         src = os.path.join(data_dir(), pid)
         target = game_data_dir(gid)
         try:

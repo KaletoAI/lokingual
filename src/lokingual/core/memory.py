@@ -226,6 +226,7 @@ class TranslationMemory:
         self.game = game
         self._lock = threading.RLock()
         self._dirty: set[str] = set()
+        self._dirty_limits: set[str] = set()
         self._removed: set[str] = set()
         self._dirty_units: set[str] = set()
         self._removed_units: set[str] = set()
@@ -299,7 +300,17 @@ class TranslationMemory:
         )
         try:
             conn.execute("PRAGMA busy_timeout = 10000")
-            conn.execute("PRAGMA journal_mode = WAL")
+            # Switching a new file to WAL reports "locked" at once, without the busy timeout, while
+            # another process switches or creates it: try again for as long as the timeout allows.
+            deadline = time.monotonic() + 10.0
+            while True:
+                try:
+                    conn.execute("PRAGMA journal_mode = WAL")
+                    break
+                except sqlite3.OperationalError as e:
+                    if "locked" not in str(e) or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.02)
             conn.execute("PRAGMA synchronous = NORMAL")
         except BaseException:
             conn.close()
@@ -345,6 +356,16 @@ class TranslationMemory:
             self._conn = conn
             try:
                 ver = conn.execute("PRAGMA user_version").fetchone()[0]
+                if ver == 0:
+                    # Wait for an in-flight migration/creation transaction before rejecting version 0.
+                    try:
+                        conn.execute("BEGIN IMMEDIATE")
+                        try:
+                            ver = conn.execute("PRAGMA user_version").fetchone()[0]
+                        finally:
+                            conn.execute("COMMIT")
+                    except sqlite3.OperationalError:
+                        pass
                 if ver != SCHEMA_VERSION:
                     raise ValueError(f"{self.path} is not a translation memory file (version {ver})")
                 self._load_all()
@@ -403,50 +424,72 @@ class TranslationMemory:
 
     def _migrate_json(self, json_path: str) -> None:
         with self._lock:
-            entries, units = self._read_json(json_path)
+            try:
+                entries, units = self._read_json(json_path)
+            except FileNotFoundError:
+                if os.path.exists(self.path) and os.path.getsize(self.path) > 0:
+                    self._open_existing()
+                    return
+                raise
             seq = 1 if (entries or units) else 0
             conn = self._connect()
+            created = False
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
-                    for stmt in _SCHEMA_STATEMENTS:
-                        conn.execute(stmt)
-                    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-                    conn.executemany(
-                        "INSERT INTO meta(key, value) VALUES (?, ?)",
-                        [("lang", self.lang), ("seq", seq), ("created", time.time())],
-                    )
-                    if entries:
+                    ver = conn.execute("PRAGMA user_version").fetchone()[0]
+                    if ver == 0:
+                        created = True
+                        for stmt in _SCHEMA_STATEMENTS:
+                            conn.execute(stmt)
+                        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                         conn.executemany(
-                            "INSERT INTO entries(hash, src, status, ts, seq, data) VALUES (?, ?, ?, ?, ?, ?)",
-                            (
+                            "INSERT INTO meta(key, value) VALUES (?, ?)",
+                            [("lang", self.lang), ("seq", seq), ("created", time.time())],
+                        )
+                        if entries:
+                            conn.executemany(
+                                "INSERT INTO entries(hash, src, status, ts, seq, data) VALUES (?, ?, ?, ?, ?, ?)",
                                 (
-                                    h,
-                                    e.get("src", ""),
-                                    e.get("status"),
-                                    e.get("ts"),
-                                    seq,
-                                    json.dumps(e, ensure_ascii=False),
-                                )
-                                for h, e in entries.items()
-                            ),
-                        )
-                    if units:
-                        conn.executemany(
-                            "INSERT INTO units(game, uid, hash, seq) VALUES (?, ?, ?, ?)",
-                            ((self.game, uid, h, seq) for uid, h in units.items()),
-                        )
+                                    (
+                                        h,
+                                        e.get("src", ""),
+                                        e.get("status"),
+                                        e.get("ts"),
+                                        seq,
+                                        json.dumps(e, ensure_ascii=False),
+                                    )
+                                    for h, e in entries.items()
+                                ),
+                            )
+                        if units:
+                            conn.executemany(
+                                "INSERT INTO units(game, uid, hash, seq) VALUES (?, ?, ?, ?)",
+                                ((self.game, uid, h, seq) for uid, h in units.items()),
+                            )
                     conn.execute("COMMIT")
                 except BaseException:
-                    conn.execute("ROLLBACK")
+                    try:
+                        conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
                     raise
+                if not created:
+                    # Another process finished migrating first; open its database without touching files.
+                    self._conn = conn
+                    if ver != SCHEMA_VERSION:
+                        raise ValueError(f"{self.path} is not a translation memory file (version {ver})")
+                    self._load_all()
+                    return
             except BaseException:
                 conn.close()
-                for suffix in ("", "-wal", "-shm"):
-                    try:
-                        os.unlink(self.path + suffix)
-                    except OSError:
-                        pass
+                self._conn = None
+                if created:
+                    for suffix in ("", "-wal", "-shm"):
+                        try:
+                            os.unlink(self.path + suffix)
+                        except OSError:
+                            pass
                 raise
 
             self._conn = conn
@@ -473,11 +516,26 @@ class TranslationMemory:
                 return True
         return False
 
+    def _take_theirs(self, h: str, mine: dict | None, theirs: dict) -> bool:
+        entries: _TrackedDict = self.entries  # type: ignore[assignment]
+        if mine is not None and h in self._dirty_limits:
+            # set_max_chars does not bump ts; preserve a locally changed or cleared limit when theirs wins.
+            if "max_chars" in mine:
+                theirs["max_chars"] = mine["max_chars"]
+            else:
+                theirs.pop("max_chars", None)
+            _count(theirs)
+            entries._put_clean(h, theirs)
+            self._dirty.add(h)
+            return True
+        entries._put_clean(h, theirs)
+        return True
+
     def _merge_entry(self, h: str, theirs: dict) -> bool:
         """Merge a foreign entry ``theirs`` into ``self.entries``.
         The newest change wins, except that
-        - a human-reviewed entry (mine or theirs) is never replaced by a non-reviewed one, unless
-          this process deliberately replaced exactly that review (overwrite_reviewed, reset);
+        - a human-reviewed entry (an unsaved local one or theirs) is never replaced by a non-reviewed
+          one, unless a process deliberately replaced that review (overwrite_reviewed, reset);
         - a model backfill only annotates: it never wins over a different translation.
         Returns True only when foreign data was merged."""
         entries: _TrackedDict = self.entries  # type: ignore[assignment]
@@ -494,15 +552,13 @@ class TranslationMemory:
             return True
         if theirs.get("status") == REVIEWED and mine.get("status") != REVIEWED:
             if not (h in self._overwrote and theirs.get("ts", 0) <= self._overwrote[h]):
-                entries._put_clean(h, theirs)                 # their review beats my (older view's) machine write
-                return True
+                return self._take_theirs(h, mine, theirs)     # their review beats my (older view's) machine write
             changed = self._merge_refused(h, mine, theirs)
             self._dirty.add(h)
             return changed
         if mine.get("backfilled") and (theirs.get("dst"), theirs.get("status")) != \
                 (mine.get("dst"), mine.get("status")):
-            entries._put_clean(h, theirs)                     # their new result beats my metadata-only backfill
-            return True
+            return self._take_theirs(h, mine, theirs)         # their new result beats my metadata-only backfill
         theirs_ts, mine_ts = theirs.get("ts", 0), mine.get("ts", 0)
         if theirs_ts <= mine_ts:
             if theirs_ts == mine_ts and h not in self._dirty:
@@ -514,11 +570,10 @@ class TranslationMemory:
             if mine != theirs:
                 self._dirty.add(h)
             return changed                                    # my change is newer (e.g. a reset or review)
-        if mine.get("status") == REVIEWED and theirs.get("status") != REVIEWED:
-            self._dirty.add(h)
-            return False                                      # human work beats a later machine result
-        entries._put_clean(h, theirs)
-        return True
+        if mine.get("status") == REVIEWED and theirs.get("status") != REVIEWED and h in self._dirty:
+            return False                                      # unsaved local review beats a later machine result
+        # A newer non-reviewed row on disk over a saved review can only be another process's reset / overwrite.
+        return self._take_theirs(h, mine, theirs)
 
     # ------------------------------------------------------------ storage
     def save(self) -> bool:
@@ -572,12 +627,14 @@ class TranslationMemory:
                                 self._mutations[0] += 1
 
                 dirty_snap = set(self._dirty)
+                dirty_limits_snap = set(self._dirty_limits)
                 removed_snap = set(self._removed)
                 dirty_units_snap = set(self._dirty_units)
                 removed_units_snap = set(self._removed_units)
                 if not (dirty_snap or removed_snap or dirty_units_snap or removed_units_snap):
                     conn.execute("COMMIT")
                     self._seen = db_seq
+                    self._dirty_limits.difference_update(dirty_limits_snap)
                     return merged
 
                 new_seq = db_seq + 1
@@ -643,6 +700,7 @@ class TranslationMemory:
                 conn.execute("COMMIT")
                 self._seen = new_seq
                 self._dirty.difference_update(dirty_snap)
+                self._dirty_limits.difference_update(dirty_limits_snap)
                 self._removed.difference_update(removed_snap)
                 self._dirty_units.difference_update(dirty_units_snap)
                 self._removed_units.difference_update(removed_units_snap)
@@ -848,6 +906,7 @@ class TranslationMemory:
                 e = self.entries[h] = {"src": source, "status": OPEN, "max_chars": valid}
                 _count(e)
                 self._dirty.add(h)
+                self._dirty_limits.add(h)
                 self.rev += 1
                 return
             if valid is not None:
@@ -856,6 +915,7 @@ class TranslationMemory:
                 e.pop("max_chars", None)
             _count(e)
             self._dirty.add(h)
+            self._dirty_limits.add(h)
             self.rev += 1
 
     # ----------------------------------------------------------- sync/scan
