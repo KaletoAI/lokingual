@@ -27,8 +27,13 @@ _SPECIAL_DECODE = {
 }
 _DECODE_RE = re.compile(r"\{([^{}]+)\}")
 # Script code some games keep in text fields (e.g. an actor profile evaluated by a plugin):
-# references to engine globals, or a whole text that is a single function call.
-_SCRIPT_RE = re.compile(r"\$(?:game|data)[A-Z]\w*|^\s*[A-Za-z_$][\w$.]*\([\s\S]*\)\s*;?\s*$")
+# references to engine globals, or a whole text that is a single function call whose callee
+# or arguments look like JavaScript rather than parenthesised game text like "Potion(Large)".
+_ENGINE_GLOBAL_RE = re.compile(r"\$(?:game|data)[A-Z]\w*")
+_CALL_HEAD_RE = re.compile(r"^\s*([A-Za-z_$][\w$.]*)\(")
+_CALL_TAIL_RE = re.compile(r"\)\s*;?\s*$")
+_PLAIN_NUM_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$|^0[xX][0-9A-Fa-f]+$")
+_DOT_IDENT_RE = re.compile(r"\.[A-Za-z_$]\w*")
 
 
 def _encode_match(m: re.Match[str]) -> str:
@@ -202,10 +207,75 @@ def context_line(raw: str, limit: int = 160, *, speaker: str = "") -> str:
     return f"{spk}: {text}" if spk else text
 
 
+def _split_whole_call(text: str) -> tuple[str, str] | None:
+    mh = _CALL_HEAD_RE.match(text)
+    mt = _CALL_TAIL_RE.search(text)
+    if mh is None or mt is None:
+        return None
+    open_idx = mh.end() - 1
+    close_idx = mt.start()
+    if close_idx <= open_idx:
+        return None
+    depth = 0
+    i = open_idx
+    quote = ""
+    while i <= close_idx:
+        ch = text[i]
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+        elif ch in ("'", '"', "`"):
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0 and i < close_idx:
+                return None
+            if depth < 0:
+                return None
+        i += 1
+    if quote or depth != 0:
+        return None
+    return mh.group(1), text[open_idx + 1 : close_idx]
+
+
+def _callee_looks_like_code(callee: str) -> bool:
+    if any(ch in callee for ch in (".", "$", "_")):
+        return True
+    return callee[0].islower() and any(ch.isupper() for ch in callee[1:])
+
+
+def _args_look_like_code(args: str) -> bool:
+    a = args.strip()
+    if not a:
+        return True
+    if any(ch in a for ch in ('"', "'", "`", "$", "=", "[")):
+        return True
+    if _DOT_IDENT_RE.search(a) or _PLAIN_NUM_RE.fullmatch(a):
+        return True
+    if "," in a:
+        parts = [p.strip() for p in a.split(",")]
+        if any(_PLAIN_NUM_RE.fullmatch(p) for p in parts):
+            return True
+    return False
+
+
 def looks_like_script(text: str) -> bool:
     """True for JavaScript the game evaluates rather than shows (``$gameSwitches.value(3)``,
     ``hide_choice(3, "...")``); translating it would break the game."""
-    return bool(text) and _SCRIPT_RE.search(text) is not None
+    if not text:
+        return False
+    if _ENGINE_GLOBAL_RE.search(text) is not None:
+        return True
+    call = _split_whole_call(text)
+    if call is None:
+        return False
+    callee, args = call
+    return _callee_looks_like_code(callee) or _args_look_like_code(args)
 
 
 _WORDWRAP_TAG_RE = re.compile(r"<WordWrap>", re.IGNORECASE)

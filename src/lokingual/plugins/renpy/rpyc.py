@@ -17,6 +17,17 @@ import zlib
 from typing import Iterator
 
 MAX_UNPACKED = 512 * 1024 * 1024       # one script or archive index, after decompression
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+_NON_SE_SURROGATE_RE = re.compile(r"[\ud800-\udc7f\udd00-\udfff]")
+
+
+def clean_surrogates(s: str) -> str:
+    """Replace any ``surrogateescape`` bytes or lone UTF-16 surrogates with U+FFFD (``errors='replace'``),
+    leaving valid Unicode strings untouched."""
+    if not _SURROGATE_RE.search(s):
+        return s
+    out = _NON_SE_SURROGATE_RE.sub("\ufffd", s)
+    return out.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
 
 
 class RpycError(ValueError):
@@ -387,16 +398,17 @@ _CHARACTER_RE = re.compile(r"(?<![\w])(?:Character|DynamicCharacter|ADVCharacter
 def literal(text: str) -> str | None:
     """Value of a Python string literal (safe: ``ast.literal_eval``), None if it is none."""
     try:
-        val = _pyast.literal_eval(text.strip())
+        val = _pyast.literal_eval(clean_surrogates(text).strip())
     except (ValueError, SyntaxError, MemoryError, RecursionError):
         return None
-    return val if isinstance(val, str) else None
+    return clean_surrogates(val) if isinstance(val, str) else None
 
 
 def underscore_strings(code: str) -> list[str]:
     """Strings marked for translation with ``_("…")`` / ``__("…")`` in a piece of code."""
     if "_(" not in code:
         return []
+    code = clean_surrogates(code)
     out = []
     for m in _UNDERSCORE_RE.finditer(code):
         val = literal(m.group(1))
@@ -407,29 +419,30 @@ def underscore_strings(code: str) -> list[str]:
 
 def character_name(code: str) -> str | None:
     """Display name of ``Character("Name", …)`` in a define statement."""
-    m = _CHARACTER_RE.search(code or "")
+    m = _CHARACTER_RE.search(clean_surrogates(code or ""))
     return literal(m.group(1)) if m else None
 
 
 def python_source(node) -> str:
     """Source of a ``PyCode`` stand-in (state tuple ``(version, source, location, mode, …)``)."""
     if isinstance(node, str):
-        return node
+        return clean_surrogates(node)
     if isinstance(node, Node):
         src = node.__dict__.get("source")
         if isinstance(src, str):
-            return src
+            return clean_surrogates(src)
         state = node.__dict__.get("_state")
         if isinstance(state, tuple):
             for part in state:
                 if isinstance(part, str):
-                    return part
+                    return clean_surrogates(part)
     return ""
 
 
 # ----------------------------------------------------------------------------- code generation
 def encode_say_string(s: str) -> str:
     """Ren'Py's quoting for say statements (``renpy.translation.encode_say_string``)."""
+    s = clean_surrogates(s)
     s = s.replace("\\", "\\\\")
     s = s.replace("\n", "\\n")
     s = s.replace("\"", "\\\"")
@@ -455,13 +468,13 @@ def arguments_code(args) -> str:
         keyword, expr = item
         if not isinstance(expr, str) or (keyword is not None and not isinstance(keyword, str)):
             return ""
-        expr = str(expr)
+        expr = clean_surrogates(str(expr))
         if i in starred:
             parts.append("*" + expr)
         elif i in dstarred:
             parts.append("**" + expr)
         elif keyword is not None:
-            parts.append(f"{keyword}={expr}")
+            parts.append(f"{clean_surrogates(str(keyword))}={expr}")
         else:
             parts.append(expr)
     for key, star in (("extrapos", "*"), ("extrakw", "**")):
@@ -469,12 +482,12 @@ def arguments_code(args) -> str:
         if v:
             if not isinstance(v, str):
                 return ""
-            parts.append(star + str(v))
+            parts.append(star + clean_surrogates(str(v)))
     return "(" + ", ".join(parts) + ")"
 
 
 def _plain_str(value) -> str | None:
-    return str(value) if isinstance(value, str) else None
+    return clean_surrogates(str(value)) if isinstance(value, str) else None
 
 
 def say_fields(node: Node) -> dict:
@@ -497,7 +510,7 @@ def say_fields(node: Node) -> dict:
         if not isinstance(v, (tuple, list)) or not all(isinstance(a, str) for a in v):
             out["invalid"] = True
             return None
-        return [str(a) for a in v]
+        return [clean_surrogates(str(a)) for a in v]
 
     out["who"] = text("who")
     out["attributes"] = words("attributes")

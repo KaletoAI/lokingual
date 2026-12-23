@@ -13,7 +13,10 @@ and backs up the previous one.
 Set the game folder with `lokingual set-path rpgmaker /path/to/game`.
 
 - Games that use SRD_TranslationEngine get the translation as a new language in the game's options menu;
-  other games get their data files replaced. Every changed file is kept in `lokingual_original/` inside the game.
+  other games get their data files replaced (including map popup names from `displayName`). Every changed file
+  is kept in `lokingual_original/` inside the game; when a game update replaces a file, the previous backup is
+  kept in `lokingual_original/.previous/`, and live files without a manifest entry that differ from the backup
+  are saved to `lokingual_original/.unknown/` before being replaced.
 - Line breaks: Lokingual breaks message lines itself at the width of the game's own lines (less room next
   to a face portrait) and splits messages that get too long for the window. Settings → game → Word wrap can
   leave this to the game's word-wrap plugin (YEP_MessageCore `<WordWrap>`) or turn it off.
@@ -28,7 +31,7 @@ Add a game with `lokingual game add renpy /path/to/game` (or "New …" in the GU
 - The texts are read from the compiled scripts (`.rpyc`, also inside `.rpa` archives) without running game code.
   A game that has only `.rpy` files must be started once, so that Ren'Py compiles them.
 - The build writes `game/tl/<language>/lokingual.rpy`. The game uses it from its next start; **Shift+L** in the
-  game switches between translation and original.
+  game cycles through the original and all installed Lokingual languages.
 - Translations the game ships itself (`game/tl/…`) can be chosen as the source language.
 
 ## ANToolkit (Unity games by Anduo Games)

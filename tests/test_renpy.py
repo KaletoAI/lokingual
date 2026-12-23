@@ -630,3 +630,243 @@ def test_font_sources_and_replacement_font(tmp_path, R):
     assert not copied.exists() and "style default" not in (game / "tl" / "german" / OUTPUT_NAME).read_text()
     res = p.build(inst, units, mods, Mem(), "de", {"font": str(tmp_path / "gone.ttf")}, "")
     assert any("replacement font" in w for w in res.warnings) and not copied.exists()
+
+
+# ------------------------------------------------------------------ defect regression tests
+def test_surrogateescape_and_lone_surrogates_replaced_without_changing_identifiers(tmp_path, R):
+    root = tmp_path / "SurrVN"
+    (root / "game").mkdir(parents=True)
+    (root / "renpy").mkdir()
+
+    # Build a normal rpyc pickle first, then patch in a Python-2 BINSTRING with invalid UTF-8 (0xe9 -> \udce9
+    # under surrogateescape) and a BINUNICODE with a lone surrogate (\xed\xa0\xbd -> \ud83d).
+    s_bin = tsay(R, "start_1a2b3c4d", None, "PLACEHOLDER_BINSTR")
+    s_uni = tsay(R, "начало_5e6f7a8b", None, "PLACEHOLDER_LONE")
+    s_ok = tsay(R, "normal.id_99", None, "Plain English line.")
+    menu = R.Menu(items=[("MENU_BAD_BYTE", "True", [])])
+    raw_pickle = pickle.dumps(({"version": 5003000, "key": "x"}, [s_bin, s_uni, s_ok, menu]), protocol=2)
+
+    # Replace BINUNICODE "PLACEHOLDER_BINSTR" with SHORT_BINSTRING U\x09Caf\xe9 line
+    target_bin = b"X" + struct.pack("<I", len(b"PLACEHOLDER_BINSTR")) + b"PLACEHOLDER_BINSTR"
+    repl_bin = b"U\x09Caf\xe9 line"
+    assert target_bin in raw_pickle
+    raw_pickle = raw_pickle.replace(target_bin, repl_bin)
+
+    # Replace BINUNICODE "PLACEHOLDER_LONE" with BINUNICODE containing lone surrogate \ud83d (\xed\xa0\xbd)
+    target_uni = b"X" + struct.pack("<I", len(b"PLACEHOLDER_LONE")) + b"PLACEHOLDER_LONE"
+    uni_body = b"Broken \xed\xa0\xbd here!"
+    repl_uni = b"X" + struct.pack("<I", len(uni_body)) + uni_body
+    assert target_uni in raw_pickle
+    raw_pickle = raw_pickle.replace(target_uni, repl_uni)
+
+    target_menu = b"X\x0d\x00\x00\x00MENU_BAD_BYTE"
+    repl_menu = b"U\x08Choice\xfe!"
+    assert target_menu in raw_pickle
+    raw_pickle = raw_pickle.replace(target_menu, repl_menu)
+
+    comp = zlib.compress(raw_pickle)
+    header_len = 10 + 12 * 2
+    rpyc = b"RENPY RPC2" + struct.pack("<III", 1, header_len, len(comp)) + struct.pack("<III", 0, 0, 0) + comp
+    (root / "game" / "script.rpyc").write_bytes(rpyc)
+
+    p = RenPyPlugin()
+    inst = p.probe(str(root))
+    mods, units = _scan(p, inst)
+
+    dia = {u.key: u for u in units["dialogue"]}
+    # Identifiers of normal and Unicode lines are completely unchanged!
+    assert set(dia) == {"start_1a2b3c4d", "начало_5e6f7a8b", "normal.id_99"}
+    assert dia["start_1a2b3c4d"].source == "Caf\ufffd line"
+    assert dia["начало_5e6f7a8b"].source == "Broken \ufffd here!"
+    assert dia["normal.id_99"].source == "Plain English line."
+    for u in units["dialogue"] + units["strings"]:
+        u.source.encode("utf-8")
+        u.key.encode("utf-8")
+        assert len(u.hash) == 16
+
+    str_by_key = {u.key: u for u in units["strings"]}
+    assert "Choice\ufffd!" in str_by_key
+
+    res = p.build(inst, units, mods, Mem(), "de", {}, "")
+    written = open(res.output_path, encoding="utf-8").read()
+    assert "translate german start_1a2b3c4d:" in written
+    assert "translate german начало_5e6f7a8b:" in written
+    assert "translate german normal_id_99:" in written
+    assert 'old "Choice\ufffd!"' in written
+
+
+def test_is_own_language_and_opposite_slot_cleanup(tmp_path, R):
+    from fontutil import ttf
+    from lokingual.plugins.renpy import FONT_NAME
+
+    root = make_game(tmp_path, R)
+    game = root / "game"
+    font = tmp_path / "Noto.ttf"
+    font.write_bytes(ttf("abcäöüß"))
+    bk = tmp_path / "backups"
+
+    p = RenPyPlugin()
+    inst = p.probe(str(root))
+    mods, units = _scan(p, inst)
+
+    # 1. Initial build without shipped german -> writes tl/german/lokingual.rpy (+ font)
+    res1 = p.build(inst, units, mods, Mem(), "de", {"font": str(font)}, str(bk))
+    de_dir = game / "tl" / "german"
+    assert res1.output_path == str(de_dir / OUTPUT_NAME)
+    (de_dir / "lokingual.rpyc").write_bytes(b"compiled-ours")
+    assert p._is_own_language(inst, "german") is True
+
+    # _is_own_language becomes False if any other .rpyc, .rpymc or .rpym is present
+    for extra_name in ("other.rpyc", "mod.rpymc", "lokingual.rpymc", "mod.rpym"):
+        ef = de_dir / extra_name
+        ef.write_bytes(b"x")
+        assert p._is_own_language(inst, "german") is False, extra_name
+        ef.unlink()
+    assert p._is_own_language(inst, "german") is True
+
+    # 2. Game ships tl/german/script.rpyc -> build switches to tl/german_lokingual/,
+    #    backs up tl/german/lokingual.rpy, and removes our .rpy, .rpyc, and font copy from tl/german/
+    shipped_tl = rpyc_bytes([tsay(R, "start_1a2b3c4d", "e", "Hallo!", lang="german")])
+    (de_dir / "script.rpyc").write_bytes(shipped_tl)
+    p2 = RenPyPlugin()
+    inst2 = p2.probe(str(root))
+    assert p2._is_own_language(inst2, "german") is False
+    assert "german" in p2.source_languages(inst2)
+
+    mods2, units2 = _scan(p2, inst2)
+    res2 = p2.build(inst2, units2, mods2, Mem(), "de", {"font": str(font)}, str(bk))
+    alt_dir = game / "tl" / "german_lokingual"
+    assert res2.output_path == str(alt_dir / OUTPUT_NAME)
+    assert res2.backup_path and os.path.isfile(res2.backup_path)
+    assert "german-" in os.path.basename(res2.backup_path)
+    assert not (de_dir / OUTPUT_NAME).exists()
+    assert not (de_dir / "lokingual.rpyc").exists()
+    assert not (de_dir / (FONT_NAME + ".ttf")).exists()
+    assert (de_dir / "script.rpyc").is_file()
+    assert (alt_dir / OUTPUT_NAME).is_file()
+    assert (alt_dir / (FONT_NAME + ".ttf")).is_file()
+
+    # 3. Same the other way round: shipped tl/german/script.rpyc is removed -> build switches back to tl/german/
+    #    and cleans up tl/german_lokingual/ (after backing up its lokingual.rpy)
+    (alt_dir / "lokingual.rpyc").write_bytes(b"compiled-alt")
+    (de_dir / "script.rpyc").unlink()
+    p3 = RenPyPlugin()
+    inst3 = p3.probe(str(root))
+    mods3, units3 = _scan(p3, inst3)
+    bk2 = tmp_path / "backups2"
+    res3 = p3.build(inst3, units3, mods3, Mem(), "de", {"font": str(font)}, str(bk2))
+    assert res3.output_path == str(de_dir / OUTPUT_NAME)
+    assert res3.backup_path and os.path.isfile(res3.backup_path)
+    assert "german_lokingual-" in os.path.basename(res3.backup_path)
+    assert not (alt_dir / OUTPUT_NAME).exists()
+    assert not (alt_dir / "lokingual.rpyc").exists()
+    assert not (alt_dir / (FONT_NAME + ".ttf")).exists()
+    assert not alt_dir.exists()
+    assert (de_dir / OUTPUT_NAME).is_file()
+    assert (de_dir / (FONT_NAME + ".ttf")).is_file()
+
+
+def _extract_init_python(rpy_text: str) -> str:
+    lines = rpy_text.splitlines()
+    start = lines.index("init 1600 python:") + 1
+    body = []
+    for ln in lines[start:]:
+        if ln.startswith("    "):
+            body.append(ln[4:])
+        elif not ln.strip():
+            body.append("")
+        else:
+            break
+    return "\n".join(body)
+
+
+def test_multi_language_persistent_flags_and_single_cycling_toggle(tmp_path, R):
+    root = make_game(tmp_path, R)
+    p = RenPyPlugin()
+    inst = p.probe(str(root))
+    mods, units = _scan(p, inst)
+
+    res_de = p.build(inst, units, mods, Mem(prefix="DE: "), "de", {}, "")
+    res_fr = p.build(inst, units, mods, Mem(prefix="FR: "), "fr", {}, "")
+
+    de_text = open(res_de.output_path, encoding="utf-8").read()
+    fr_text = open(res_fr.output_path, encoding="utf-8").read()
+    assert "switches between it and the original" not in de_text
+    assert "Shift+L" in de_text.splitlines()[1]
+    assert "persistent._lokingual_seen_german" in de_text
+    assert "persistent._lokingual_seen_french" in fr_text
+
+    de_init = _extract_init_python(de_text)
+    fr_init = _extract_init_python(fr_text)
+
+    class Persistent:
+        def __getattr__(self, _name):
+            return None
+
+    def make_runtime(persistent_obj, cur_lang=None):
+        prefs = types.SimpleNamespace(language=cur_lang)
+        cfg = types.SimpleNamespace(keymap={}, underlay=[])
+
+        def change_language(new_lang):
+            prefs.language = new_lang
+
+        renpy_stub = types.SimpleNamespace(
+            change_language=change_language,
+            Keymap=lambda **kw: kw,
+        )
+        ns = {
+            "persistent": persistent_obj,
+            "_preferences": prefs,
+            "config": cfg,
+            "renpy": renpy_stub,
+        }
+        return ns, prefs, cfg
+
+    # 1. Upgrading user who already had persistent._lokingual_language == "german" and chose Original (None)
+    pers_legacy = Persistent()
+    pers_legacy._lokingual_language = "german"
+    ns_leg, prefs_leg, _ = make_runtime(pers_legacy, cur_lang=None)
+    exec(de_init, ns_leg)
+    assert prefs_leg.language is None
+    assert pers_legacy._lokingual_seen_german is True
+
+    # 2. Fresh user installing German, then later also installing French
+    pers = Persistent()
+    # Start 1: only German installed -> switched to German once
+    ns1, prefs1, cfg1 = make_runtime(pers, cur_lang=None)
+    exec(de_init, ns1)
+    assert prefs1.language == "german"
+    assert pers._lokingual_seen_german is True
+    # User switches back to Original (None); Start 2 does NOT switch back to German
+    ns2, prefs2, _ = make_runtime(pers, cur_lang=None)
+    exec(de_init, ns2)
+    assert prefs2.language is None
+
+    # Start 3: French installed alongside German -> French runs first, German second; activates French once
+    ns3, prefs3, cfg3 = make_runtime(pers, cur_lang=None)
+    exec(fr_init, ns3)
+    exec(de_init, ns3)
+    assert prefs3.language == "french"
+    assert pers._lokingual_seen_french is True
+
+    # Only ONE keymap was registered, and Shift+L cycles through Original and all installed Lokingual languages
+    assert len(cfg3.underlay) == 1
+    toggle = cfg3.underlay[0]["lokingual_toggle"]
+    toggle()
+    assert prefs3.language == "german"
+    toggle()
+    assert prefs3.language is None
+    toggle()
+    assert prefs3.language == "french"
+
+    # Start 4 & Start 5: both languages installed -> no language flipping across starts!
+    ns4, prefs4, cfg4 = make_runtime(pers, cur_lang="german")
+    exec(fr_init, ns4)
+    exec(de_init, ns4)
+    assert prefs4.language == "german"
+    assert len(cfg4.underlay) == 1
+
+    ns5, prefs5, _ = make_runtime(pers, cur_lang=None)
+    exec(fr_init, ns5)
+    exec(de_init, ns5)
+    assert prefs5.language is None

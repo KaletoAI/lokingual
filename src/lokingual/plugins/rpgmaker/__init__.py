@@ -3,6 +3,7 @@ SRD custom interface strings, TextStore.js entries and JEF quests, and builds tr
 either via SRD_TranslationEngine + Lokingual JS overlay or in-place in data/*.json."""
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 import json
 import os
@@ -11,10 +12,10 @@ import tempfile
 from typing import Iterator
 
 from ...core import fonts
-from ...core.fsutil import atomic_write_json, atomic_write_text
+from ...core.fsutil import atomic_write_json
 from ...core.memory import TranslationMemory
 from ...core.units import ModInfo, TextUnit
-from ..base import BuildResult, GameInstall, GamePlugin, inside
+from ..base import BuildResult, GameInstall, GamePlugin, free_path, inside
 from .codes import (
     context_line,
     decode,
@@ -144,6 +145,21 @@ _MV_VER_RE = re.compile(r"rpg_core\.js\s+v([0-9]+(?:\.[0-9A-Za-z._-]+)*)")
 _MZ_VER_RE = re.compile(r"rmmz_core\.js\s+v([0-9]+(?:\.[0-9A-Za-z._-]+)*)")
 _SLASH_REGEX_RE = re.compile(r"^/.+/[gimsuy]*\Z")
 _REGEX_META = frozenset(r"\^$.|?*+()[]{}")
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+_PCT_DIGIT_RE = re.compile(r"%[0-9]")
+_MANIFEST_RESERVED = frozenset({"created", "pending"})
+
+
+def _clean_surrogates(text: str) -> str:
+    return _SURROGATE_RE.sub("\ufffd", text) if _SURROGATE_RE.search(text) else text
+
+
+def _compact_json_bytes(payload) -> bytes:
+    text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    try:
+        return text.encode("utf-8")
+    except UnicodeEncodeError:
+        return json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
 
 
 # --------------------------------------------------------- original backup I/O
@@ -197,6 +213,35 @@ def _checked_paths(root: str, rel: str) -> tuple[str, str, str]:
     return norm, game_path, orig_path
 
 
+def _sub_backup_path(root: str, sub: str, norm: str) -> tuple[str, str]:
+    orig_root = os.path.join(root, ORIG_DIR_NAME)
+    if os.path.lexists(orig_root) and os.path.islink(orig_root):
+        raise ValueError(f"Backup folder must not be a symlink: {orig_root}")
+    sub_root = os.path.join(orig_root, sub)
+    if os.path.lexists(sub_root) and os.path.islink(sub_root):
+        raise ValueError(f"Backup subfolder must not be a symlink: {sub_root}")
+    target = os.path.join(sub_root, *norm.split("/"))
+    if not inside(target, sub_root) or os.path.realpath(target) == os.path.realpath(sub_root):
+        raise ValueError(f"Backup path escapes {sub}: {target}")
+    if os.path.lexists(target) and os.path.islink(target):
+        raise ValueError(f"Refusing to write symlink in {sub}: {target}")
+    return sub_root, target
+
+
+def _save_previous_backup(root: str, norm: str, orig_bytes: bytes) -> None:
+    _, target = _sub_backup_path(root, ".previous", norm)
+    _atomic_write_bytes(target, orig_bytes)
+
+
+def _save_unknown_live(root: str, norm: str, live_bytes: bytes) -> str:
+    sub_root, base_target = _sub_backup_path(root, ".unknown", norm)
+    target = free_path(base_target, lambda _p: False)
+    if not inside(target, sub_root) or (os.path.lexists(target) and os.path.islink(target)):
+        raise ValueError(f"Backup path escapes .unknown: {target}")
+    _atomic_write_bytes(target, live_bytes)
+    return os.path.relpath(target, root).replace(os.sep, "/")
+
+
 def _manifest_path(root: str) -> str:
     orig_root = os.path.join(root, ORIG_DIR_NAME)
     mp = os.path.join(orig_root, MANIFEST_NAME)
@@ -207,25 +252,56 @@ def _manifest_path(root: str) -> str:
     return mp
 
 
-def _load_manifest_state(root: str) -> tuple[dict[str, str], set[str]]:
-    """Return ``(files_sha_map, created_set)`` from ``lokingual_original/manifest.json``."""
+def _load_manifest_state(root: str) -> tuple[dict[str, str], set[str], dict[str, str]]:
+    """Return ``(files_sha_map, created_set, pending_sha_map)`` from ``lokingual_original/manifest.json``."""
     mp = _manifest_path(root)
     if not os.path.isfile(mp) or os.path.islink(mp):
-        return {}, set()
+        return {}, set(), {}
     try:
         with open(mp, encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, ValueError):
-        return {}, set()
+        return {}, set(), {}
     if not isinstance(data, dict):
-        return {}, set()
+        return {}, set(), {}
     raw_created = data.get("created")
-    created = {x for x in raw_created if isinstance(x, str)} if isinstance(raw_created, list) else set()
+    created = (
+        {x for x in raw_created if isinstance(x, str) and x not in _MANIFEST_RESERVED}
+        if isinstance(raw_created, list)
+        else set()
+    )
+    raw_pending = data.get("pending")
+    pending = (
+        {
+            k: v
+            for k, v in raw_pending.items()
+            if isinstance(k, str) and isinstance(v, str) and k not in _MANIFEST_RESERVED
+        }
+        if isinstance(raw_pending, dict)
+        else {}
+    )
     if isinstance(data.get("files"), dict):
-        files = {k: v for k, v in data["files"].items() if isinstance(k, str) and isinstance(v, str)}
+        files = {
+            k: v
+            for k, v in data["files"].items()
+            if isinstance(k, str) and isinstance(v, str) and k not in _MANIFEST_RESERVED
+        }
     else:
-        files = {k: v for k, v in data.items() if k != "created" and isinstance(k, str) and isinstance(v, str)}
-    return files, created
+        files = {
+            k: v
+            for k, v in data.items()
+            if k not in _MANIFEST_RESERVED and isinstance(k, str) and isinstance(v, str)
+        }
+    return files, created, pending
+
+
+def _known_shas(norm: str, files: dict[str, str], pending: dict[str, str]) -> set[str]:
+    out: set[str] = set()
+    for d in (files, pending):
+        v = d.get(norm)
+        if isinstance(v, str):
+            out.add(v)
+    return out
 
 
 def _prune_empty_dirs(start_dir: str, stop_root: str) -> None:
@@ -241,12 +317,20 @@ def _prune_empty_dirs(start_dir: str, stop_root: str) -> None:
         cur = os.path.dirname(cur)
 
 
-def _save_manifest_state(root: str, files: dict[str, str], created: set[str]) -> None:
+def _save_manifest_state(
+    root: str,
+    files: dict[str, str],
+    created: set[str],
+    pending: dict[str, str] | None = None,
+) -> None:
     mp = _manifest_path(root)
     orig_root = os.path.join(root, ORIG_DIR_NAME)
     if os.path.lexists(mp) and os.path.islink(mp):
         raise ValueError(f"Refusing to overwrite symlink manifest: {mp}")
-    if not files and not created:
+    clean_files = {k: v for k, v in files.items() if k not in _MANIFEST_RESERVED}
+    clean_created = sorted(x for x in created if x not in _MANIFEST_RESERVED)
+    clean_pending = {k: v for k, v in (pending or {}).items() if k not in _MANIFEST_RESERVED}
+    if not clean_files and not clean_created and not clean_pending:
         if os.path.isfile(mp):
             try:
                 os.unlink(mp)
@@ -254,36 +338,41 @@ def _save_manifest_state(root: str, files: dict[str, str], created: set[str]) ->
                 pass
         _prune_empty_dirs(orig_root, orig_root)
         return
-    payload: dict = dict(files)
-    if created:
-        payload["created"] = sorted(created)
+    payload: dict = dict(clean_files)
+    if clean_created:
+        payload["created"] = clean_created
+    if clean_pending:
+        payload["pending"] = clean_pending
     atomic_write_json(mp, payload, indent=2)
 
 
 def _read(root: str, rel: str) -> bytes:
     """Read ``rel`` under ``root`` from ``lokingual_original/`` if backed up.
 
-    When the live game file differs from ``manifest.json`` (e.g. after a game update),
-    the current game file becomes the new original and replaces the backup copy.
-    Files newly created by Lokingual (listed in ``created``) raise ``FileNotFoundError``
-    unless externally replaced. Never writes anything when ``lokingual_original/`` has no entry.
+    When ``manifest.json`` has an entry for ``rel`` and the live game file matches neither the
+    entry nor ``pending`` (a real game update), the current game file is adopted as the new
+    original while keeping the previous backup in ``lokingual_original/.previous/``. When no
+    entry exists (missing/damaged manifest) while a backup exists, the backup is returned and
+    never overwritten.
     """
     norm, game_path, orig_path = _checked_paths(root, rel)
     orig_root = os.path.join(root, ORIG_DIR_NAME)
     if os.path.isdir(orig_root):
-        files, created = _load_manifest_state(root)
+        files, created, pending = _load_manifest_state(root)
+        known = _known_shas(norm, files, pending)
         if norm in created:
             if os.path.isfile(game_path) and not os.path.islink(game_path):
                 with open(game_path, "rb") as f:
                     game_bytes = f.read()
                 cur_sha = _sha256_bytes(game_bytes)
-                if files.get(norm) == cur_sha:
+                if cur_sha in known or not known:
                     raise FileNotFoundError(game_path)
                 # Replaced externally -> becomes a real original
                 created.discard(norm)
                 _atomic_write_bytes(orig_path, game_bytes)
                 files[norm] = cur_sha
-                _save_manifest_state(root, files, created)
+                pending.pop(norm, None)
+                _save_manifest_state(root, files, created, pending)
                 return game_bytes
             raise FileNotFoundError(game_path)
 
@@ -291,19 +380,20 @@ def _read(root: str, rel: str) -> bytes:
             if os.path.islink(orig_path):
                 raise ValueError(f"Refusing to read symlink in backup folder: {orig_path}")
             if os.path.isfile(orig_path):
-                if os.path.isfile(game_path) and not os.path.islink(game_path):
+                with open(orig_path, "rb") as f:
+                    orig_bytes = f.read()
+                if os.path.isfile(game_path) and not os.path.islink(game_path) and known:
                     with open(game_path, "rb") as f:
                         game_bytes = f.read()
                     cur_sha = _sha256_bytes(game_bytes)
-                    if files.get(norm) == cur_sha:
-                        with open(orig_path, "rb") as f:
-                            return f.read()
-                    _atomic_write_bytes(orig_path, game_bytes)
-                    files[norm] = cur_sha
-                    _save_manifest_state(root, files, created)
-                    return game_bytes
-                with open(orig_path, "rb") as f:
-                    return f.read()
+                    if cur_sha not in known:
+                        _save_previous_backup(root, norm, orig_bytes)
+                        _atomic_write_bytes(orig_path, game_bytes)
+                        files[norm] = cur_sha
+                        pending.pop(norm, None)
+                        _save_manifest_state(root, files, created, pending)
+                        return game_bytes
+                return orig_bytes
 
     with open(game_path, "rb") as f:
         return f.read()
@@ -313,18 +403,35 @@ def _read_json(root: str, rel: str):
     return json.loads(_read(root, rel).decode("utf-8-sig"))
 
 
-def _ensure_backup(norm: str, game_path: str, orig_path: str, files: dict[str, str], created: set[str]) -> None:
+def _ensure_backup(
+    root: str,
+    norm: str,
+    game_path: str,
+    orig_path: str,
+    files: dict[str, str],
+    created: set[str],
+    pending: dict[str, str],
+    unknown_saved: list[tuple[str, str]],
+) -> None:
     if os.path.lexists(game_path) and os.path.islink(game_path):
         raise ValueError(f"Refusing to modify symlink game file: {game_path}")
     if os.path.lexists(orig_path) and os.path.islink(orig_path):
         raise ValueError(f"Refusing to write symlink backup file: {orig_path}")
+    known = _known_shas(norm, files, pending)
     if norm in created:
         if os.path.isfile(game_path):
             with open(game_path, "rb") as f:
                 cur_bytes = f.read()
-            if files.get(norm) != _sha256_bytes(cur_bytes):
+            cur_sha = _sha256_bytes(cur_bytes)
+            if cur_sha in known:
+                files[norm] = cur_sha
+            elif known:
                 created.discard(norm)
                 _atomic_write_bytes(orig_path, cur_bytes)
+                files[norm] = cur_sha
+            else:
+                saved = _save_unknown_live(root, norm, cur_bytes)
+                unknown_saved.append((norm, saved))
         return
     if not os.path.isfile(orig_path):
         if os.path.isfile(game_path):
@@ -333,75 +440,138 @@ def _ensure_backup(norm: str, game_path: str, orig_path: str, files: dict[str, s
         else:
             created.add(norm)
     elif os.path.isfile(game_path):
+        with open(orig_path, "rb") as f:
+            orig_bytes = f.read()
         with open(game_path, "rb") as f:
             cur_bytes = f.read()
-        if files.get(norm) != _sha256_bytes(cur_bytes):
+        cur_sha = _sha256_bytes(cur_bytes)
+        if cur_sha in known:
+            files[norm] = cur_sha
+        elif not known:
+            if cur_bytes != orig_bytes:
+                saved = _save_unknown_live(root, norm, cur_bytes)
+                unknown_saved.append((norm, saved))
+        else:
+            _save_previous_backup(root, norm, orig_bytes)
             _atomic_write_bytes(orig_path, cur_bytes)
+            files[norm] = cur_sha
 
 
-def _write_bytes_with_backup(root: str, rel: str, data: bytes, files: dict[str, str], created: set[str]) -> None:
-    norm, game_path, orig_path = _checked_paths(root, rel)
-    _ensure_backup(norm, game_path, orig_path, files, created)
-    _atomic_write_bytes(game_path, data)
-    files[norm] = _sha256_bytes(data)
-    _save_manifest_state(root, files, created)
-
-
-def _write_compact_json_with_backup(root: str, rel: str, payload, files: dict[str, str], created: set[str]) -> None:
-    norm, game_path, orig_path = _checked_paths(root, rel)
-    _ensure_backup(norm, game_path, orig_path, files, created)
-    text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    atomic_write_text(game_path, text)
-    with open(game_path, "rb") as f:
-        files[norm] = _sha256_bytes(f.read())
-    _save_manifest_state(root, files, created)
+def _orphaned_backups(root: str) -> set[str]:
+    orig_root = os.path.join(root, ORIG_DIR_NAME)
+    if not os.path.isdir(orig_root) or os.path.islink(orig_root):
+        return set()
+    out: set[str] = set()
+    for dirpath, dirnames, filenames in os.walk(orig_root):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        rel_dir = os.path.relpath(dirpath, orig_root).replace(os.sep, "/")
+        rel_dir = "" if rel_dir == "." else rel_dir
+        for fn in filenames:
+            if fn.startswith("."):
+                continue
+            rel = f"{rel_dir}/{fn}" if rel_dir else fn
+            if rel == MANIFEST_NAME or rel in _MANIFEST_RESERVED:
+                continue
+            out.add(rel)
+    return out
 
 
 def _cleanup_unwritten_manifest_files(
-    root: str, files: dict[str, str], created: set[str], written_rels: set[str]
-) -> None:
+    root: str,
+    files: dict[str, str],
+    created: set[str],
+    pending: dict[str, str],
+    written_rels: set[str],
+    unknown_saved: list[tuple[str, str]],
+) -> bool:
     """Restore backed-up files (and delete newly created files) that were in the manifest
-    but not written during the current build."""
+    (or orphaned in ``lokingual_original/``) but not written during the current build."""
     orig_root = os.path.join(root, ORIG_DIR_NAME)
-    tracked = sorted(set(files) | set(created))
+    tracked = sorted(set(files) | set(created) | set(pending) | _orphaned_backups(root))
     changed = False
     for rel in tracked:
         if rel in written_rels:
             continue
         norm, game_path, orig_path = _checked_paths(root, rel)
+        known = _known_shas(norm, files, pending)
         if norm in created:
             if os.path.lexists(game_path):
                 if os.path.islink(game_path):
                     raise ValueError(f"Refusing to delete symlink game file: {game_path}")
                 if os.path.isfile(game_path):
-                    os.unlink(game_path)
+                    with open(game_path, "rb") as f:
+                        cur_bytes = f.read()
+                    cur_sha = _sha256_bytes(cur_bytes)
+                    if cur_sha in known:
+                        os.unlink(game_path)
+                    elif not known:
+                        saved = _save_unknown_live(root, norm, cur_bytes)
+                        unknown_saved.append((norm, saved))
+                        os.unlink(game_path)
             created.discard(norm)
             files.pop(norm, None)
+            pending.pop(norm, None)
             changed = True
             continue
 
-        expected_sha = files.pop(norm, None)
+        files.pop(norm, None)
+        pending.pop(norm, None)
         changed = True
         if os.path.lexists(orig_path):
             if os.path.islink(orig_path):
                 raise ValueError(f"Refusing to read symlink backup file: {orig_path}")
             if os.path.isfile(orig_path):
+                with open(orig_path, "rb") as f:
+                    orig_bytes = f.read()
                 restore = True
                 if os.path.isfile(game_path) and not os.path.islink(game_path):
                     with open(game_path, "rb") as f:
-                        cur_sha = _sha256_bytes(f.read())
-                    if expected_sha is not None and cur_sha != expected_sha:
-                        restore = False
+                        cur_bytes = f.read()
+                    cur_sha = _sha256_bytes(cur_bytes)
+                    if known:
+                        if cur_sha not in known:
+                            restore = False
+                            _save_previous_backup(root, norm, orig_bytes)
+                    elif cur_bytes != orig_bytes:
+                        saved = _save_unknown_live(root, norm, cur_bytes)
+                        unknown_saved.append((norm, saved))
                 if restore:
                     if os.path.lexists(game_path) and os.path.islink(game_path):
                         raise ValueError(f"Refusing to overwrite symlink game file: {game_path}")
-                    with open(orig_path, "rb") as f:
-                        _atomic_write_bytes(game_path, f.read())
+                    _atomic_write_bytes(game_path, orig_bytes)
                 os.unlink(orig_path)
                 _prune_empty_dirs(os.path.dirname(orig_path), orig_root)
 
-    if changed:
-        _save_manifest_state(root, files, created)
+    return changed
+
+
+def _commit_staged_files(root: str, staged: dict[str, bytes], warnings: list[str]) -> None:
+    files, created, pending = _load_manifest_state(root)
+    had_pending = bool(pending)
+    unknown_saved: list[tuple[str, str]] = []
+    written_rels: set[str] = set()
+    ordered = sorted(staged.items())
+    if ordered:
+        checked: list[tuple[str, str, bytes]] = []
+        for rel_file, data in ordered:
+            norm, game_path, orig_path = _checked_paths(root, rel_file)
+            _ensure_backup(root, norm, game_path, orig_path, files, created, pending, unknown_saved)
+            pending[norm] = _sha256_bytes(data)
+            checked.append((norm, game_path, data))
+        _save_manifest_state(root, files, created, pending)
+        for norm, game_path, data in checked:
+            _atomic_write_bytes(game_path, data)
+            files[norm] = pending.pop(norm)
+            written_rels.add(norm)
+    cleaned = _cleanup_unwritten_manifest_files(root, files, created, pending, written_rels, unknown_saved)
+    if unknown_saved:
+        details = ", ".join(f"{rel} -> {saved}" for rel, saved in unknown_saved)
+        warnings.append(
+            f"Unknown live file(s) without manifest entry differed from the backup and were copied to "
+            f"{ORIG_DIR_NAME}/.unknown/: {details}"
+        )
+    if ordered or cleaned or had_pending:
+        _save_manifest_state(root, files, created, pending)
 
 
 # --------------------------------------------------------- engine & SRD helpers
@@ -418,20 +588,21 @@ def _peek(root: str, rel: str) -> bytes:
     norm, game_path, orig_path = _checked_paths(root, rel)
     orig_root = os.path.join(root, ORIG_DIR_NAME)
     if os.path.isdir(orig_root):
-        files, created = _load_manifest_state(root)
+        files, created, pending = _load_manifest_state(root)
+        known = _known_shas(norm, files, pending)
         game_bytes: bytes | None = None
         if os.path.isfile(game_path) and not os.path.islink(game_path):
             with open(game_path, "rb") as f:
                 game_bytes = f.read()
         if norm in created:
-            if game_bytes is not None and files.get(norm) != _sha256_bytes(game_bytes):
+            if game_bytes is not None and known and _sha256_bytes(game_bytes) not in known:
                 return game_bytes
             raise FileNotFoundError(game_path)
         if os.path.lexists(orig_path):
             if os.path.islink(orig_path):
                 raise ValueError(f"Refusing to read symlink in backup folder: {orig_path}")
             if os.path.isfile(orig_path):
-                if game_bytes is not None and files.get(norm) != _sha256_bytes(game_bytes):
+                if game_bytes is not None and known and _sha256_bytes(game_bytes) not in known:
                     return game_bytes
                 with open(orig_path, "rb") as f:
                     return f.read()
@@ -865,7 +1036,7 @@ def _game_title(root: str, sys_data: dict) -> str:
     """Display title: ``gameTitle`` -> ``package.json`` name -> folder name (never empty)."""
     raw = sys_data.get("gameTitle") if isinstance(sys_data, dict) else None
     if isinstance(raw, str) and raw.strip():
-        return raw.strip()
+        return _clean_surrogates(raw.strip())
     is_www = os.path.basename(root).lower() == "www"
     parent = os.path.dirname(root)
     pkg_candidates = [os.path.join(root, "package.json")]
@@ -874,9 +1045,9 @@ def _game_title(root: str, sys_data: dict) -> str:
     for pkg in pkg_candidates:
         name = _package_name(pkg)
         if name:
-            return name
+            return _clean_surrogates(name)
     folder = parent if is_www else root
-    return os.path.basename(folder) or os.path.basename(root) or root or "RPG Maker"
+    return _clean_surrogates(os.path.basename(folder) or os.path.basename(root) or root or "RPG Maker")
 
 
 def _map_files(root: str) -> list[str]:
@@ -1229,10 +1400,30 @@ class RpgMakerPlugin(GamePlugin):
             nw = split_name_window(raw_source)
             if nw is not None:
                 prefix, name_plain, text_for_unit = nw
-                extra["name_window"] = {"name": name_plain}
-                extra["legacy_sources"] = [encode(raw_source)]
+                extra["name_window"] = {"name": _clean_surrogates(name_plain)}
+                extra["legacy_sources"] = [_clean_surrogates(encode(raw_source))]
 
         encoded = encode(text_for_unit)
+        source_has_surrogate = _SURROGATE_RE.search(encoded) is not None
+        raw_has_surrogate = source_has_surrogate or (_SURROGATE_RE.search(raw_source) is not None)
+        if source_has_surrogate:
+            encoded = _SURROGATE_RE.sub("\ufffd", encoded)
+        if prefix and _SURROGATE_RE.search(prefix):
+            prefix = _SURROGATE_RE.sub("\ufffd", prefix)
+        if _SURROGATE_RE.search(key):
+            key = _SURROGATE_RE.sub("\ufffd", key)
+        for ek in ("srd", "srd_custom", "context", "pattern", "name", "object"):
+            ev = extra.get(ek)
+            if isinstance(ev, str) and _SURROGATE_RE.search(ev):
+                extra[ek] = _SURROGATE_RE.sub("\ufffd", ev)
+        ref = extra.get("reference")
+        if isinstance(ref, dict):
+            for rk, rv in list(ref.items()):
+                if isinstance(rv, str) and _SURROGATE_RE.search(rv):
+                    ref[rk] = _SURROGATE_RE.sub("\ufffd", rv)
+        if raw_has_surrogate:
+            extra["surrogate"] = True
+
         return TextUnit(
             mod_id=mod_id,
             kind=kind,
@@ -1241,7 +1432,12 @@ class RpgMakerPlugin(GamePlugin):
             prefix=prefix,
             context=context,
             extra=extra,
-            translatable=is_translatable(encoded) and not looks_like_script(text_for_unit),
+            translatable=(
+                not source_has_surrogate
+                and not raw_has_surrogate
+                and is_translatable(encoded)
+                and not looks_like_script(text_for_unit)
+            ),
         )
 
     @staticmethod
@@ -1266,17 +1462,20 @@ class RpgMakerPlugin(GamePlugin):
                                 lst.append(s)
         for name_plain, legacy_sources in speaker_legacy.items():
             src = encode(name_plain)
+            has_surr = _SURROGATE_RE.search(src) is not None
+            if has_surr:
+                src = _SURROGATE_RE.sub("\ufffd", src)
             extra: dict = {"legacy_sources": legacy_sources}
             if name_plain in speaker_lang:
                 extra["source_lang"] = speaker_lang[name_plain]
             yield TextUnit(
                 mod_id=mod_id,
                 kind="speaker_name",
-                key=f"names/{name_plain}",
+                key=f"names/{_clean_surrogates(name_plain)}",
                 source=src,
                 context="Speaker name shown in the message name box",
                 extra=extra,
-                translatable=is_translatable(src),
+                translatable=not has_surr and is_translatable(src),
             )
 
     def _iter_event_list(
@@ -1337,10 +1536,11 @@ class RpgMakerPlugin(GamePlugin):
                     if u_msg is not None:
                         if params and isinstance(params[0], str) and params[0]:
                             u_msg.extra["face"] = True          # less room per line (deploy wraps)
-                        if mz_speaker.strip():
-                            u_msg.extra["speaker"] = mz_speaker.strip()
+                        clean_spk = _clean_surrogates(mz_speaker.strip())
+                        if clean_spk:
+                            u_msg.extra["speaker"] = clean_spk
                         prev_msg_ctx = choice_ctx = context_line(
-                            u_msg.prefix + decode(u_msg.source), speaker=mz_speaker
+                            u_msg.prefix + decode(u_msg.source), speaker=clean_spk
                         )
                         yield u_msg
                 ci = end_ci
@@ -1424,7 +1624,18 @@ class RpgMakerPlugin(GamePlugin):
                 data = _read_json(root, rel)
             except (OSError, ValueError):
                 continue
-            events = data.get("events") if isinstance(data, dict) else None
+            if not isinstance(data, dict):
+                continue
+            if not srd_active:
+                disp = data.get("displayName")
+                if isinstance(disp, str):
+                    u_map = self._make_unit(
+                        mod_id, "mapname", f"{fname}/displayName", disp, "map name",
+                        rel, orig_lang, chosen_lang, False,
+                    )
+                    if u_map is not None:
+                        yield u_map
+            events = data.get("events")
             if not isinstance(events, list):
                 continue
             for ei, ev in enumerate(events):
@@ -1894,7 +2105,7 @@ class RpgMakerPlugin(GamePlugin):
             line = memory.translation(u.source)
             if line is None:
                 return None
-        elif u.prefix and not looks_like_script(decode(u.source)):
+        elif u.prefix and not u.extra.get("surrogate") and not looks_like_script(decode(u.source)):
             # Nothing to translate in the line itself (e.g. only the name window): keep the line,
             # but still write the translated speaker name when there is one.
             line = u.source
@@ -1918,6 +2129,22 @@ class RpgMakerPlugin(GamePlugin):
                 prefix_dst = u.prefix
             dst = prefix_dst + dst
         return dst
+
+    @staticmethod
+    def _percent_placeholders_ok(u: TextUnit, dst: str, bad_examples: list[str]) -> bool:
+        src_pct = Counter(_PCT_DIGIT_RE.findall(u.prefix + decode(u.source)))
+        dst_pct = Counter(_PCT_DIGIT_RE.findall(dst))
+        if src_pct == dst_pct:
+            return True
+        lost = list((src_pct - dst_pct).elements())
+        added = list((dst_pct - src_pct).elements())
+        parts: list[str] = []
+        if lost:
+            parts.append(f"the translation lost {', '.join(lost)}")
+        if added:
+            parts.append(f"unexpected {', '.join(added)}")
+        bad_examples.append(f"{u.key} ({'; '.join(parts)})")
+        return False
 
     # ------------------------------------------------------------------- build
     def build(
@@ -1985,6 +2212,7 @@ class RpgMakerPlugin(GamePlugin):
         regex_edits: dict[int, tuple[str, str, str]] = {}
         seen_srd: set[tuple[str, str]] = set()
         counts_by_mod: dict[str, int] = {}
+        bad_pct: list[str] = []
 
         def bump(mid: str) -> None:
             counts_by_mod[mid] = counts_by_mod.get(mid, 0) + 1
@@ -1993,6 +2221,8 @@ class RpgMakerPlugin(GamePlugin):
             for u in mod_units:
                 dst = self._resolve_unit_dst(u, memory)
                 if dst is None:
+                    continue
+                if not self._percent_placeholders_ok(u, dst, bad_pct):
                     continue
 
                 if u.kind in ("message", "scroll"):
@@ -2130,8 +2360,13 @@ class RpgMakerPlugin(GamePlugin):
                 if out_fields:
                     db_overlay.setdefault(global_name, {})[str(item_idx)] = out_fields
 
-        files, created = _load_manifest_state(root)
-        written_rels: set[str] = set()
+        if bad_pct:
+            warnings.append(
+                f"{len(bad_pct)} translation(s) skipped because %1/%2 placeholders differed "
+                f"(original text kept): {'; '.join(bad_pct[:3])}"
+            )
+
+        staged: dict[str, bytes] = {}
 
         # Build Quests_<code>.json if any quest units were translated
         quests_rel: str | None = None
@@ -2144,8 +2379,7 @@ class RpgMakerPlugin(GamePlugin):
                 applied_q = self._apply_quests(quests_data, quest_edits, counts_by_mod)
                 if applied_q > 0:
                     quests_rel = f"data/Quests_{lang}.json"
-                    _write_compact_json_with_backup(root, quests_rel, quests_data, files, created)
-                    written_rels.add(quests_rel)
+                    staged[quests_rel] = _compact_json_bytes(quests_data)
 
         # Assemble overlay data if needed
         overlay_data: dict = {}
@@ -2162,8 +2396,7 @@ class RpgMakerPlugin(GamePlugin):
                 overlay_data["images"] = img_fallbacks
 
         if srd_json_changed:
-            _write_compact_json_with_backup(root, "data/Translations.json", trans_data, files, created)
-            written_rels.add("data/Translations.json")
+            staged["data/Translations.json"] = _compact_json_bytes(trans_data)
 
         if need_overlay:
             set_default = bool(settings.get("srd_set_default", True))
@@ -2175,12 +2408,10 @@ class RpgMakerPlugin(GamePlugin):
             )
             overlay_rel = f"js/plugins/{overlay_stem}.js"
             overlay_js = render_overlay_js(target_name, lang_index, overlay_data)
-            _write_bytes_with_backup(root, overlay_rel, overlay_js.encode("utf-8"), files, created)
-            written_rels.add(overlay_rel)
-            _write_bytes_with_backup(root, "js/plugins.js", new_plugins, files, created)
-            written_rels.add("js/plugins.js")
+            staged[overlay_rel] = overlay_js.encode("utf-8")
+            staged["js/plugins.js"] = new_plugins
 
-        _cleanup_unwritten_manifest_files(root, files, created, written_rels)
+        _commit_staged_files(root, staged, warnings)
 
         summary: list[tuple[str, int]] = []
         total = 0
@@ -2210,7 +2441,7 @@ class RpgMakerPlugin(GamePlugin):
     ) -> BuildResult:
         root = install.path
         wrapper, warnings = _Wrapper.for_game(root, settings, units, memory)
-        per_file: dict[str, list[tuple[str, TextUnit, str]]] = {}
+        candidates: list[tuple[str, str, TextUnit, str]] = []
 
         for mod_id, mod_units in units.items():
             for u in mod_units:
@@ -2221,17 +2452,44 @@ class RpgMakerPlugin(GamePlugin):
                 if not isinstance(rel_file, str):
                     continue
                 norm, _, _ = _checked_paths(root, rel_file)
-                per_file.setdefault(norm, []).append((mod_id, u, dst))
+                candidates.append((norm, mod_id, u, dst))
 
-        files, created = _load_manifest_state(root)
-        written_rels: set[str] = set()
+        per_file: dict[str, list[tuple[str, TextUnit, str]]] = {}
+        bad_pct: list[str] = []
+        if candidates:
+            current_units: dict[tuple[str, str], tuple[str, str]] = {}
+            for mid in ("dialogue", "database"):
+                for cu in self.extract(install, ModInfo(mid, mid, root), settings):
+                    current_units[(cu.kind, cu.key)] = (cu.source, cu.prefix)
+            stale_skipped = 0
+            for norm, mod_id, u, dst in candidates:
+                cur = current_units.get((u.kind, u.key))
+                if cur is None or cur[0] != u.source or (u.prefix and cur[1] != u.prefix):
+                    stale_skipped += 1
+                    continue
+                if not self._percent_placeholders_ok(u, dst, bad_pct):
+                    continue
+                per_file.setdefault(norm, []).append((mod_id, u, dst))
+            if stale_skipped:
+                warnings.append(
+                    f"{stale_skipped} texts do not match the game any more (game update?) – scan again"
+                )
+        if bad_pct:
+            warnings.append(
+                f"{len(bad_pct)} translation(s) skipped because %1/%2 placeholders differed "
+                f"(original text kept): {'; '.join(bad_pct[:3])}"
+            )
+
+        staged: dict[str, bytes] = {}
         counts_by_mod: dict[str, int] = {}
 
         for rel_file in sorted(per_file):
             try:
-                data = _read_json(root, rel_file)
+                raw_orig = _peek(root, rel_file)
             except FileNotFoundError:
                 continue
+            data = json.loads(raw_orig.decode("utf-8-sig"))
+            del raw_orig
             edits = per_file[rel_file]
             fname = os.path.basename(rel_file)
             before = sum(counts_by_mod.values())
@@ -2242,10 +2500,10 @@ class RpgMakerPlugin(GamePlugin):
             else:
                 self._apply_inplace_events(fname, data, edits, counts_by_mod, wrapper=wrapper)
             if sum(counts_by_mod.values()) > before:
-                _write_compact_json_with_backup(root, rel_file, data, files, created)
-                written_rels.add(rel_file)
+                staged[rel_file] = _compact_json_bytes(data)
+            del data
 
-        _cleanup_unwritten_manifest_files(root, files, created, written_rels)
+        _commit_staged_files(root, staged, warnings)
 
         summary: list[tuple[str, int]] = []
         total = 0
@@ -2426,6 +2684,11 @@ class RpgMakerPlugin(GamePlugin):
     ) -> None:
         grouped: dict[tuple, dict[int, list[tuple[str, TextUnit, str, str]]]] = {}
         for mod_id, u, dst in edits:
+            if u.kind == "mapname" and u.key == f"{fname}/displayName":
+                if isinstance(data, dict) and isinstance(data.get("displayName"), str):
+                    data["displayName"] = dst
+                    counts[mod_id] = counts.get(mod_id, 0) + 1
+                continue
             parts = u.key.split("/")
             if not parts or parts[0] != fname:
                 continue

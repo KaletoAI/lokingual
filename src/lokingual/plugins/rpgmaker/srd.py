@@ -129,7 +129,7 @@ def update_plugins_js(
             params["Languages"] = json.dumps(langs, ensure_ascii=False, separators=(",", ":"))
             if set_default:
                 params["Default Language"] = target_lang
-            new_json = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+            new_json = _js_dumps(obj)
             new_line = f"{m.group(1)}{new_json}{m.group(3)}".encode("utf-8")
             lines[idx] = bom + new_line + (b"\r" if has_cr else b"")
             srd_updated = True
@@ -144,7 +144,7 @@ def update_plugins_js(
             "description": f"Lokingual translation ({target_lang})",
             "parameters": {},
         }
-        overlay_json = json.dumps(overlay_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        overlay_json = _js_dumps(overlay_obj).encode("utf-8")
 
         if existing_overlay_idx is not None:
             eb = lines[existing_overlay_idx]
@@ -207,6 +207,10 @@ def notetag_fields(note: str) -> set[str]:
 
 def _js_dumps(obj) -> str:
     s = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    try:
+        s.encode("utf-8")
+    except UnicodeEncodeError:
+        s = json.dumps(obj, ensure_ascii=True, separators=(",", ":"))
     return s.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
 
 

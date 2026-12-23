@@ -2844,3 +2844,448 @@ def test_plugin_parameter_showing_a_variable(tmp_path):
     inst = p.detect({"game_path": str(root)})[0]
     units = [u for m in p.list_mods(inst, {}) for u in p.extract(inst, m)]
     assert [u.source for u in units if u.kind == "variable"] == ["[Find a home]"]
+
+
+# ----------------------------------------- 11. Regression tests for defect fixes
+def test_manifest_legacy_formats_and_reserved_keys(tmp_path):
+    from lokingual.plugins.rpgmaker import _load_manifest_state
+
+    root = tmp_path / "g"
+    orig = root / "lokingual_original"
+    orig.mkdir(parents=True)
+    mp = orig / "manifest.json"
+
+    mp.write_text(json.dumps({
+        "data/Map001.json": "sha1",
+        "created": ["js/plugins/Lokingual_de.js", "pending", "created"],
+        "pending": {"data/Items.json": "sha2", "created": "bad", "pending": "bad"},
+    }), encoding="utf-8")
+    files, created, pending = _load_manifest_state(str(root))
+    assert files == {"data/Map001.json": "sha1"}
+    assert created == {"js/plugins/Lokingual_de.js"}
+    assert pending == {"data/Items.json": "sha2"}
+
+    mp.write_text(json.dumps({
+        "files": {"data/System.json": "sha3", "pending": "bad", "created": "bad"},
+        "created": ["data/Quests_de.json"],
+        "pending": {"data/System.json": "sha4"},
+    }), encoding="utf-8")
+    files2, created2, pending2 = _load_manifest_state(str(root))
+    assert files2 == {"data/System.json": "sha3"}
+    assert created2 == {"data/Quests_de.json"}
+    assert pending2 == {"data/System.json": "sha4"}
+
+
+@pytest.mark.parametrize("damage", ["killed_first", "killed_second", "truncated", "deleted"])
+def test_originals_never_overwritten_on_interrupted_or_damaged_manifest(tmp_path, monkeypatch, damage):
+    import lokingual.plugins.rpgmaker as rm_mod
+
+    root = make_mz_inplace_game(tmp_path)
+    orig_map_bytes = (root / "data" / "Map001.json").read_bytes()
+    orig_items_bytes = (root / "data" / "Items.json").read_bytes()
+
+    p = RpgMakerPlugin()
+    inst = p.detect({"game_path": str(root)})[0]
+    mods = {m.mod_id: m for m in p.list_mods(inst, {})}
+    units = {mid: p.extract(inst, m) for mid, m in mods.items()}
+
+    mem = TranslationMemory(str(tmp_path / "m.sqlite"), "de")
+    mem.set("First line.\nSecond line.", "Erste Zeile.\nZweite Zeile.", TRANSLATED)
+    mem.set("Medkit", "Verbandskasten", TRANSLATED)
+
+    real_save = rm_mod._save_manifest_state
+    mp = root / "lokingual_original" / "manifest.json"
+    backup_map = root / "lokingual_original" / "data" / "Map001.json"
+    backup_items = root / "lokingual_original" / "data" / "Items.json"
+
+    if damage == "killed_first":
+        calls = 0
+
+        def fail_on_second_save(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("killed after replace")
+            return real_save(*args, **kwargs)
+
+        monkeypatch.setattr(rm_mod, "_save_manifest_state", fail_on_second_save)
+        with pytest.raises(RuntimeError, match="killed after replace"):
+            p.build(inst, units, mods, mem, "de", {})
+        monkeypatch.setattr(rm_mod, "_save_manifest_state", real_save)
+        assert "Erste Zeile." in (root / "data" / "Map001.json").read_text(encoding="utf-8")
+        assert "pending" in json.loads(mp.read_text(encoding="utf-8"))
+    else:
+        p.build(inst, units, mods, mem, "de", {})
+        if damage == "killed_second":
+            mem.set("First line.\nSecond line.", "Neue erste.\nNeue zweite.", TRANSLATED)
+            calls = 0
+
+            def fail_on_second_save(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise RuntimeError("killed on second build")
+                return real_save(*args, **kwargs)
+
+            monkeypatch.setattr(rm_mod, "_save_manifest_state", fail_on_second_save)
+            with pytest.raises(RuntimeError, match="killed on second build"):
+                p.build(inst, units, mods, mem, "de", {})
+            monkeypatch.setattr(rm_mod, "_save_manifest_state", real_save)
+            assert "Neue erste." in (root / "data" / "Map001.json").read_text(encoding="utf-8")
+        elif damage == "truncated":
+            mp.write_text('{"data/Map001.json": "abc', encoding="utf-8")
+        elif damage == "deleted":
+            mp.unlink()
+
+    # 1. A later scan returns the original source texts and backups remain byte-identical!
+    assert backup_map.read_bytes() == orig_map_bytes
+    assert backup_items.read_bytes() == orig_items_bytes
+    rescanned_dlg = {u.key: u.source for u in p.extract(inst, mods["dialogue"])}
+    rescanned_db = {u.key: u.source for u in p.extract(inst, mods["database"])}
+    assert rescanned_dlg["Map001.json/e1/p0/i0"] == "First line.\nSecond line."
+    assert rescanned_db["Items.json/1/name"] == "Medkit"
+    assert backup_map.read_bytes() == orig_map_bytes
+    assert backup_items.read_bytes() == orig_items_bytes
+
+    # 2. For unknown live files (truncated/deleted manifest), rebuilding copies live files to .unknown/
+    #    (numbering existing copies) and warns naming the files, without overwriting originals.
+    if damage in ("truncated", "deleted"):
+        res_u1 = p.build(inst, units, mods, mem, "de", {})
+        assert any("Map001.json" in w and ".unknown" in w for w in res_u1.warnings)
+        unk1 = root / "lokingual_original" / ".unknown" / "data" / "Map001.json"
+        assert unk1.is_file()
+        assert backup_map.read_bytes() == orig_map_bytes
+        # Truncate/delete again to verify numbered .unknown copy
+        mp.unlink()
+        res_u2 = p.build(inst, units, mods, mem, "de", {})
+        unk2 = root / "lokingual_original" / ".unknown" / "data" / "Map001 (2).json"
+        assert unk1.is_file() and unk2.is_file()
+        assert any("Map001 (2).json" in w for w in res_u2.warnings)
+
+    # 3. Undo/cleanup restores originals byte-for-byte (even directly after another killed/deleted state)
+    if damage == "deleted":
+        mp.unlink()
+    empty_mem = TranslationMemory(str(tmp_path / "empty.sqlite"), "de")
+    p.build(inst, units, mods, empty_mem, "de", {})
+    assert (root / "data" / "Map001.json").read_bytes() == orig_map_bytes
+    assert (root / "data" / "Items.json").read_bytes() == orig_items_bytes
+
+    # 4. Build again, then simulate a real external game update -> adopted, previous backup kept in .previous/
+    p.build(inst, units, mods, mem, "de", {})
+    patched_items = [None, {"id": 1, "name": "Super Medkit", "description": "New desc.", "note": ""}]
+    _write_json(root / "data" / "Items.json", patched_items)
+    patched_bytes = (root / "data" / "Items.json").read_bytes()
+    db_after_patch = {u.key: u.source for u in p.extract(inst, mods["database"])}
+    assert db_after_patch["Items.json/1/name"] == "Super Medkit"
+    assert backup_items.read_bytes() == patched_bytes
+    assert (root / "lokingual_original" / ".previous" / "data" / "Items.json").read_bytes() == orig_items_bytes
+
+
+def test_srd_created_files_pending_manifest_crash_and_cleanup(tmp_path, monkeypatch):
+    import lokingual.plugins.rpgmaker as rm_mod
+
+    exe_dir, root = make_mv_srd_game(tmp_path)
+    initial_files = _snapshot(root)
+    p = RpgMakerPlugin()
+    inst = p.detect({"game_path": str(exe_dir)})[0]
+    mods = {m.mod_id: m for m in p.list_mods(inst, {})}
+    units = {mid: p.extract(inst, m) for mid, m in mods.items()}
+
+    mem = TranslationMemory(str(tmp_path / "m.sqlite"), "de")
+    mem.set("z1\nz2", "Zeile 1\nZeile 2", TRANSLATED)
+    mem.set("Сюжет", "Handlung", TRANSLATED)
+
+    real_save = rm_mod._save_manifest_state
+    calls = 0
+
+    def fail_after_write(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("killed after creating overlay")
+        return real_save(*args, **kwargs)
+
+    monkeypatch.setattr(rm_mod, "_save_manifest_state", fail_after_write)
+    with pytest.raises(RuntimeError, match="killed after creating overlay"):
+        p.build(inst, units, mods, mem, "de", {})
+    monkeypatch.setattr(rm_mod, "_save_manifest_state", real_save)
+
+    assert (root / "js" / "plugins" / "Lokingual_de.js").is_file()
+    assert (root / "data" / "Quests_de.json").is_file()
+
+    # Scan still sees original texts, and undo deletes the created files and restores everything!
+    dlg_after = {u.key: u.source for u in p.extract(inst, mods["dialogue"])}
+    assert dlg_after["Map001.json/e1/p0/i0"] == "z1\nz2"
+    empty_mem = TranslationMemory(str(tmp_path / "empty.sqlite"), "de")
+    p.build(inst, units, mods, empty_mem, "de", {})
+    assert _snapshot(root) == initial_files
+
+
+def test_stale_scan_skips_shifted_messages_and_warns(tmp_path):
+    root = _make_plain_mv_game(tmp_path, [
+        _cmd(101, "", 0, 0, 2), _cmd(401, "First message."),
+        _cmd(101, "", 0, 0, 2), _cmd(401, "Second message."),
+    ])
+    _write_json(root / "data" / "Items.json", [
+        None, {"id": 1, "name": "Herb", "description": "Heals.", "note": ""},
+    ])
+    p = RpgMakerPlugin()
+    inst = p.detect({"game_path": str(root)})[0]
+    mods = {m.mod_id: m for m in p.list_mods(inst, {})}
+    stale_units = {mid: p.extract(inst, m) for mid, m in mods.items()}
+
+    mem = TranslationMemory(str(tmp_path / "m.sqlite"), "de")
+    mem.set("First message.", "Erste Nachricht.", TRANSLATED)
+    mem.set("Second message.", "Zweite Nachricht.", TRANSLATED)
+    mem.set("Herb", "Kraut", TRANSLATED)
+
+    # Game update inserts a new message in front of Map001.json before build runs
+    _write_json(root / "data" / "Map001.json", {
+        "events": [None, {"id": 1, "pages": [{"list": [
+            _cmd(101, "", 0, 0, 2), _cmd(401, "Inserted intro!"),
+            _cmd(101, "", 0, 0, 2), _cmd(401, "First message."),
+            _cmd(101, "", 0, 0, 2), _cmd(401, "Second message."),
+        ]}]}],
+    })
+
+    res = p.build(inst, stale_units, mods, mem, "de", {})
+    assert res.entries == 1
+    assert res.warnings == ["2 texts do not match the game any more (game update?) – scan again"]
+
+    # No translated text landed on the wrong message; matching Items.json entry was still applied
+    cmds = json.loads((root / "data" / "Map001.json").read_text(encoding="utf-8"))["events"][1]["pages"][0]["list"]
+    assert [c["parameters"][0] for c in cmds if c["code"] == 401] == [
+        "Inserted intro!", "First message.", "Second message.",
+    ]
+    assert json.loads((root / "data" / "Items.json").read_text(encoding="utf-8"))[1]["name"] == "Kraut"
+
+
+def test_inplace_build_all_or_nothing_on_processing_exception(tmp_path, monkeypatch):
+    root = make_mz_inplace_game(tmp_path)
+    p = RpgMakerPlugin()
+    inst = p.detect({"game_path": str(root)})[0]
+    mods = {m.mod_id: m for m in p.list_mods(inst, {})}
+    units = {mid: p.extract(inst, m) for mid, m in mods.items()}
+    mem = TranslationMemory(str(tmp_path / "m.sqlite"), "de")
+    mem.set("First line.\nSecond line.", "Erste Zeile.\nZweite Zeile.", TRANSLATED)
+    mem.set("Prepare yourself!", "Mach dich bereit!", TRANSLATED)
+
+    before_files = _snapshot(root)
+    orig_apply = RpgMakerPlugin._apply_inplace_events
+
+    def fail_on_troops(fname, *args, **kwargs):
+        if fname == "Troops.json":
+            raise RuntimeError("boom on Troops.json")
+        return orig_apply(fname, *args, **kwargs)
+
+    monkeypatch.setattr(RpgMakerPlugin, "_apply_inplace_events", staticmethod(fail_on_troops))
+    with pytest.raises(RuntimeError, match="boom on Troops.json"):
+        p.build(inst, units, mods, mem, "de", {})
+
+    # Map001.json was processed before Troops.json, yet nothing on disk changed!
+    assert _snapshot(root) == before_files
+
+
+def test_looks_like_script_parenthesised_labels_vs_code():
+    from lokingual.plugins.rpgmaker.codes import looks_like_script
+
+    for label in (
+        "Potion(Large)",
+        "Yes(Y)",
+        "Heal(All)",
+        "Save(F5)",
+        "Attack(x2)",
+        "Potion(Large, Small)",
+        "Skill(Fire) [1] (Passive)",
+    ):
+        assert not looks_like_script(label), label
+
+    for code in (
+        "doThing()",
+        "Reset()",
+        'Alert("hi")',
+        "Move(left, 3)",
+        'Choice(a, "b")',
+        "Eval($v)",
+        "Set(x=1)",
+        "Show(actor.name)",
+        "Pick(items[0])",
+        "Wait(60)",
+        "Math.floor(x)",
+        "$fn(x)",
+        "hide_choice(x)",
+        "openMenu(x)",
+        "$gameSwitches.value(3)",
+        "$dataActors[1].name",
+    ):
+        assert looks_like_script(code), code
+
+
+def test_lone_surrogates_in_rpgmaker_json(tmp_path):
+    root = _make_plain_mv_game(tmp_path, [])
+    # Write raw JSON containing a lone surrogate \ud83d in one message and normal text in another
+    raw_map = (
+        '{"events":[null,{"id":1,"pages":[{"list":['
+        '{"code":101,"indent":0,"parameters":["",0,0,2]},'
+        '{"code":401,"indent":0,"parameters":["Broken \\ud83d icon"]},'
+        '{"code":101,"indent":0,"parameters":["",0,0,2]},'
+        '{"code":401,"indent":0,"parameters":["Good morning!"]}'
+        ']}]}]}'
+    )
+    (root / "data" / "Map001.json").write_text(raw_map, encoding="utf-8")
+    _write_json(root / "data" / "Items.json", [
+        None, {"id": 1, "name": "Bread", "description": "Fresh.", "note": ""},
+    ])
+
+    p = RpgMakerPlugin()
+    inst = p.detect({"game_path": str(root)})[0]
+    mods = {m.mod_id: m for m in p.list_mods(inst, {})}
+    units = {mid: p.extract(inst, m) for mid, m in mods.items()}
+
+    dlg = {u.key: u for u in units["dialogue"]}
+    u_bad = dlg["Map001.json/e1/p0/i0"]
+    u_good = dlg["Map001.json/e1/p0/i2"]
+    assert u_bad.source == "Broken \ufffd icon"
+    assert u_bad.translatable is False
+    assert isinstance(u_bad.hash, str) and len(u_bad.hash) == 16
+    assert u_good.source == "Good morning!"
+    assert u_good.translatable is True
+
+    mem = TranslationMemory(str(tmp_path / "m.sqlite"), "de")
+    mem.set("Good morning!", "Guten Morgen, schön!", TRANSLATED)
+    mem.set("Bread", "Brotchen-Ö", TRANSLATED)
+
+    res = p.build(inst, units, mods, mem, "de", {})
+    assert res.entries == 2
+
+    # Map001.json had an untouched lone surrogate -> serialised with ensure_ascii=True (valid UTF-8)
+    written_map_raw = (root / "data" / "Map001.json").read_text(encoding="utf-8")
+    assert "\\ud83d" in written_map_raw
+    parsed_map = json.loads(written_map_raw)
+    cmds = parsed_map["events"][1]["pages"][0]["list"]
+    assert cmds[1]["parameters"][0] == "Broken \ud83d icon"
+    assert cmds[3]["parameters"][0] == "Guten Morgen, schön!"
+
+    # Items.json had no lone surrogate -> still serialised with ensure_ascii=False
+    assert "Brotchen-Ö" in (root / "data" / "Items.json").read_text(encoding="utf-8")
+
+
+def test_percent_placeholders_preserved_on_mismatch_inplace_and_srd(tmp_path):
+    assert encode("%1 casts %2!") == "%1 casts %2!"
+
+    # 1. In-place build
+    root = make_mz_inplace_game(tmp_path / "ip")
+    sys_data = json.loads((root / "data" / "System.json").read_text(encoding="utf-8"))
+    sys_data["terms"]["messages"] = {
+        "actionFailure": "No effect on %1!",
+        "obtainItem": "%1 found!",
+        "enemyAttack": "%1 deals %2 damage!",
+    }
+    _write_json(root / "data" / "System.json", sys_data)
+    _write_json(root / "data" / "Skills.json", [
+        None, {"id": 1, "name": "Fire", "description": "", "message1": "%1 casts Fire!", "note": ""},
+    ])
+    _write_json(root / "data" / "States.json", [
+        None,
+        {"id": 1, "name": "Poison", "message1": "%1 is poisoned!", "note": ""},
+        {"id": 2, "name": "Sleep", "message1": "%1 fell asleep!", "note": ""},
+    ])
+
+    p = RpgMakerPlugin()
+    inst = p.detect({"game_path": str(root)})[0]
+    mods = {m.mod_id: m for m in p.list_mods(inst, {})}
+    units = {mid: p.extract(inst, m) for mid, m in mods.items()}
+
+    mem = TranslationMemory(str(tmp_path / "m.sqlite"), "de")
+    mem.set("No effect on %1!", "Keine Wirkung!", TRANSLATED)                 # lost %1
+    mem.set("%1 found!", "Gefunden!", TRANSLATED)                             # lost %1
+    mem.set("%1 deals %2 damage!", "%2 Schaden durch %1!", TRANSLATED)        # reordered: valid!
+    mem.set("%1 casts Fire!", "Zaubert Feuer!", TRANSLATED)                   # lost %1
+    mem.set("%1 is poisoned!", "Ist vergiftet!", TRANSLATED)                  # lost %1 (4th mismatch)
+    mem.set("%1 fell asleep!", "%1 ist eingeschlafen!", TRANSLATED)           # valid!
+
+    res = p.build(inst, units, mods, mem, "de", {})
+    assert res.entries == 2
+    assert len(res.warnings) == 1
+    w = res.warnings[0]
+    assert w.startswith("4 ")
+    assert "the translation lost %1" in w
+    assert w.count("the translation lost") == 3
+
+    built_sys = json.loads((root / "data" / "System.json").read_text(encoding="utf-8"))
+    assert built_sys["terms"]["messages"]["actionFailure"] == "No effect on %1!"
+    assert built_sys["terms"]["messages"]["obtainItem"] == "%1 found!"
+    assert built_sys["terms"]["messages"]["enemyAttack"] == "%2 Schaden durch %1!"
+    assert json.loads((root / "data" / "Skills.json").read_text(encoding="utf-8"))[1]["message1"] == "%1 casts Fire!"
+    built_states = json.loads((root / "data" / "States.json").read_text(encoding="utf-8"))
+    assert built_states[1]["message1"] == "%1 is poisoned!"
+    assert built_states[2]["message1"] == "%1 ist eingeschlafen!"
+
+    # 2. SRD build
+    exe_dir, srd_root = make_mv_srd_game(tmp_path / "srd", with_extras=False)
+    srd_sys = json.loads((srd_root / "data" / "System.json").read_text(encoding="utf-8"))
+    srd_sys["terms"]["messages"]["actionFailure"] = "No effect on %1!"
+    _write_json(srd_root / "data" / "System.json", srd_sys)
+    _write_json(srd_root / "data" / "Skills.json", [
+        None, {"id": 1, "name": "Искра", "description": "", "message1": "%1 колдует Искру!", "note": ""},
+    ])
+    srd_inst = p.detect({"game_path": str(exe_dir)})[0]
+    srd_mods = {m.mod_id: m for m in p.list_mods(srd_inst, {})}
+    srd_units = {mid: p.extract(srd_inst, m) for mid, m in srd_mods.items()}
+
+    mem_srd = TranslationMemory(str(tmp_path / "msrd.sqlite"), "de")
+    mem_srd.set("No effect on %1!", "Keine Wirkung!", TRANSLATED)
+    mem_srd.set("%1 колдует Искру!", "Zaubert Funken!", TRANSLATED)
+    mem_srd.set("Искра", "Funke", TRANSLATED)
+
+    res_srd = p.build(srd_inst, srd_units, srd_mods, mem_srd, "de", {})
+    assert res_srd.entries == 1
+    assert len(res_srd.warnings) == 1 and "2 " in res_srd.warnings[0] and "the translation lost %1" in res_srd.warnings[0]
+    trans_srd = json.loads((srd_root / "data" / "Translations.json").read_text(encoding="utf-8"))
+    assert "Deutsch" not in trans_srd["terms"].get("message-actionFailure", {})
+    _, _, ov_data = _extract_overlay_data((srd_root / "js" / "plugins" / "Lokingual_de.js").read_text(encoding="utf-8"))
+    assert ov_data["db"]["$dataSkills"]["1"] == {"name": "Funke"}
+
+
+def test_map_display_names_extracted_and_built_inplace_only(tmp_path):
+    root = _make_plain_mv_game(tmp_path / "ip", [_cmd(101, "", 0, 0, 2), _cmd(401, "Welcome!")])
+    _write_json(root / "data" / "Map001.json", {
+        "displayName": r"\C[2]Whispering Woods\C[0]",
+        "events": [None, {"id": 1, "pages": [{"list": [_cmd(101, "", 0, 0, 2), _cmd(401, "Welcome!")]}]}],
+    })
+    _write_json(root / "data" / "Map002.json", {
+        "displayName": "",
+        "events": [],
+    })
+    _write_json(root / "data" / "Map003.json", {
+        "displayName": "Crystal Cavern",
+        "events": None,
+    })
+
+    p = RpgMakerPlugin()
+    inst = p.detect({"game_path": str(root)})[0]
+    mods = {m.mod_id: m for m in p.list_mods(inst, {})}
+    units = {mid: p.extract(inst, m) for mid, m in mods.items()}
+
+    map_units = [u for u in units["dialogue"] if u.kind == "mapname"]
+    assert [(u.key, u.source, u.context, u.translatable) for u in map_units] == [
+        ("Map001.json/displayName", "{C[2]}Whispering Woods{C[0]}", "map name", True),
+        ("Map003.json/displayName", "Crystal Cavern", "map name", True),
+    ]
+
+    mem = TranslationMemory(str(tmp_path / "m.sqlite"), "de")
+    mem.set("{C[2]}Whispering Woods{C[0]}", "{C[2]}Flüsterwald{C[0]}", TRANSLATED)
+    mem.set("Crystal Cavern", "Kristallhöhle", TRANSLATED)
+    res = p.build(inst, units, mods, mem, "de", {})
+    assert res.entries == 2
+    assert json.loads((root / "data" / "Map001.json").read_text(encoding="utf-8"))["displayName"] == r"\C[2]Flüsterwald\C[0]"
+    assert json.loads((root / "data" / "Map003.json").read_text(encoding="utf-8"))["displayName"] == "Kristallhöhle"
+
+    # SRD mode skips map displayName because SRD / overlay has no mapname translation hook
+    exe_dir, srd_root = make_mv_srd_game(tmp_path / "srd", with_extras=False)
+    srd_map = json.loads((srd_root / "data" / "Map001.json").read_text(encoding="utf-8"))
+    srd_map["displayName"] = "Crystal Town"
+    _write_json(srd_root / "data" / "Map001.json", srd_map)
+    srd_inst = p.detect({"game_path": str(exe_dir)})[0]
+    srd_dlg = p.extract(srd_inst, p.list_mods(srd_inst, {})[0])
+    assert [u for u in srd_dlg if u.kind == "mapname"] == []

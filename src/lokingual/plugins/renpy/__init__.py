@@ -28,8 +28,8 @@ from .rpyc import (
     Node,
     RpycError,
     arguments_code,
-    say_fields,
     character_name,
+    clean_surrogates,
     encode_say_string,
     iter_nodes,
     iter_strings,
@@ -40,6 +40,7 @@ from .rpyc import (
     read_rpa_index,
     rpa_tl_languages_raw,
     say_code,
+    say_fields,
     underscore_strings,
 )
 
@@ -130,13 +131,14 @@ class TlData:
 
 def _clean_translation(text: str) -> str:
     """Line breaks a Ren'Py script line can hold: ``\\r\\n``/``\\r`` -> ``\\n``, other separators -> space."""
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = clean_surrogates(text).replace("\r\n", "\n").replace("\r", "\n")
     return _LINE_BREAK_RE.sub(lambda m: "\n" if m.group(0) == "\n" else " ", text)
 
 
 def python_string(s: str) -> str:
     """A Python string literal for ``s`` – ``translate strings`` values are evaluated as Python
     (unlike dialogue, which goes through Ren'Py's lexer)."""
+    s = clean_surrogates(s)
     out = []
     for ch in s:
         if ch == "\\":
@@ -362,7 +364,7 @@ def load_game(root: str) -> GameData:
         try:
             stmts = load_rpyc(loader())
         except (RpycError, OSError) as e:
-            data.errors.append(f"{name}: {e}")
+            data.errors.append(clean_surrogates(f"{name}: {e}"))
             continue
         events.append(("file", None))
         for node in iter_nodes(stmts):
@@ -374,31 +376,38 @@ def load_game(root: str) -> GameData:
                 if isinstance(var, str) and store == "store":
                     nm = character_name(src)
                     if nm:
-                        names[str(var)] = nm
+                        names[clean_surrogates(str(var))] = nm
                 elif var == "name" and store == "store.config" and not data.title:
                     vals = underscore_strings(src) or ([literal(src)] if literal(src) else [])
                     if vals:
-                        data.title = vals[0]
+                        data.title = clean_surrogates(vals[0])
                 continue
-            if kind.startswith("Translate") and isinstance(d.get("language"), str) \
-                    and d["language"] not in data.languages:
-                data.languages.append(str(d["language"]))
+            if kind.startswith("Translate") and isinstance(d.get("language"), str):
+                tlang = clean_surrogates(str(d["language"]))
+                if tlang not in data.languages:
+                    data.languages.append(tlang)
             if kind in ("Translate", "TranslateSay") and d.get("language") is None:
                 if kind == "Translate":
                     block = list(d.get("block") or [])
                     say = _last_say(block)
                 else:
                     block, say = [node], node
-                ident = d.get("identifier")
-                if say is None or not isinstance(ident, str) or ident in seen_ids:
+                raw_ident = d.get("identifier")
+                if say is None or not isinstance(raw_ident, str):
+                    continue
+                ident = clean_surrogates(str(raw_ident))
+                if ident in seen_ids:
                     continue
                 what = say.__dict__.get("what")
                 if not isinstance(what, str):
                     continue
+                what_clean = clean_surrogates(str(what))
                 seen_ids.add(ident)
                 who = say.__dict__.get("who")
-                found.append((who, "who"))
-                src_file = str(d["filename"]) if isinstance(d.get("filename"), str) else name
+                who_clean = clean_surrogates(str(who)) if isinstance(who, str) else who
+                found.append((who_clean, "who"))
+                src_file = clean_surrogates(str(d["filename"])) if isinstance(d.get("filename"), str) \
+                    else clean_surrogates(name)
                 line_no = d.get("linenumber")
                 line_no = line_no if type(line_no) is int and 0 <= line_no < 10 ** 9 else 0
                 plain_block = []
@@ -406,18 +415,19 @@ def load_game(root: str) -> GameData:
                     if n is say:
                         plain_block.append(["say", None])
                     elif isinstance(n, Node) and n._name == "UserStatement" and isinstance(n.__dict__.get("line"), str):
-                        plain_block.append(["user", str(n.__dict__["line"])])
+                        plain_block.append(["user", clean_surrogates(str(n.__dict__["line"]))])
                     else:
                         plain_block.append(["other", None])
                 events.append(("say", len(data.dialogue)))
-                who_exprs.append(who)
-                data.dialogue.append(Dialogue(str(ident), str(what), "", src_file, line_no,
+                who_exprs.append(who_clean)
+                data.dialogue.append(Dialogue(ident, what_clean, "", src_file, line_no,
                                               say_fields(say), plain_block))
             elif kind == "Menu":
                 for item in d.get("items") or []:
                     if isinstance(item, (tuple, list)) and item and isinstance(item[0], str) and item[0].strip():
-                        found.append((str(item[0]), "menu"))
-                        events.append(("menu", str(item[0])))
+                        m_text = clean_surrogates(str(item[0]))
+                        found.append((m_text, "menu"))
+                        events.append(("menu", m_text))
         for text in iter_strings(stmts):
             if "_(" in text:
                 for val in underscore_strings(text):
@@ -452,8 +462,9 @@ def load_game(root: str) -> GameData:
         elif ev == "menu" and prev and val not in data.context:
             data.context[val] = prev
     compiled = {name for name, _s, _l in sources}
-    data.loose_rpy_only = [r for r in _loose_rpy_without_rpyc(root) if r + "c" not in compiled]
-    data.tl_archived = _archived_tl_languages(root)
+    data.stale = [clean_surrogates(s) for s in data.stale]
+    data.loose_rpy_only = [clean_surrogates(r) for r in _loose_rpy_without_rpyc(root) if r + "c" not in compiled]
+    data.tl_archived = [clean_surrogates(a) for a in _archived_tl_languages(root)]
     return data
 
 
@@ -472,16 +483,16 @@ def load_tl(root: str, lang: str) -> TlData:
             if node._name == "TranslateSay":
                 what = d.get("what")
                 if isinstance(d.get("identifier"), str) and isinstance(what, str):
-                    tl.dialogue.setdefault(str(d["identifier"]), str(what))
+                    tl.dialogue.setdefault(clean_surrogates(str(d["identifier"])), clean_surrogates(str(what)))
             elif node._name == "Translate":
                 say = _last_say(d.get("block"))
                 what = say.__dict__.get("what") if say is not None else None
                 if isinstance(d.get("identifier"), str) and isinstance(what, str):
-                    tl.dialogue.setdefault(str(d["identifier"]), str(what))
+                    tl.dialogue.setdefault(clean_surrogates(str(d["identifier"])), clean_surrogates(str(what)))
             elif node._name == "TranslateString":
                 old, new = d.get("old"), d.get("new")
                 if isinstance(old, str) and isinstance(new, str):
-                    tl.strings.setdefault(str(old), str(new))
+                    tl.strings.setdefault(clean_surrogates(str(old)), clean_surrogates(str(new)))
     return tl
 
 
@@ -524,9 +535,9 @@ def tl_languages(root: str, archived=(), *, with_source: bool = False) -> list[s
             folder = os.path.join(tl_dir, entry)
             if entry == "None" or not os.path.isdir(folder) or not _LANG_NAME_RE.fullmatch(entry):
                 continue
-            exts = _SCRIPT_EXTS + (".rpy",) if with_source else _SCRIPT_EXTS
-            files = [f for _d, _s, fs in os.walk(folder) for f in fs if f.endswith(exts)]
-            if any(f not in ("lokingual.rpyc", OUTPUT_NAME) for f in files):
+            exts = _SCRIPT_EXTS + (".rpymc", ".rpy", ".rpym") if with_source else _SCRIPT_EXTS
+            files = [f for _d, _s, fs in os.walk(folder) for f in fs if f.lower().endswith(exts)]
+            if any(f.lower() not in ("lokingual.rpyc", OUTPUT_NAME.lower()) for f in files):
                 langs.add(entry)
     return sorted(langs, key=str.casefold)
 
@@ -888,8 +899,19 @@ class RenPyPlugin(GamePlugin):
     def _is_own_language(install: GameInstall, lang: str) -> bool:
         folder = os.path.join(_game_dir(install.path), "tl", lang)
         files = [os.path.join(d, f) for d, _s, fs in os.walk(folder) for f in fs]
-        rpy = [f for f in files if f.endswith(".rpy")]
-        return bool(rpy) and all(os.path.basename(f) == OUTPUT_NAME and _is_ours(f) for f in rpy)
+        rpy = []
+        for f in files:
+            base = os.path.basename(f)
+            low = base.lower()
+            if low.endswith((".rpym", ".rpymc")):
+                return False
+            if low.endswith(".rpyc") and not (os.path.dirname(f) == folder and low == (OUTPUT_NAME + "c").lower()):
+                return False
+            if low.endswith(".rpy"):
+                rpy.append(f)
+        return bool(rpy) and all(
+            os.path.dirname(f) == folder and os.path.basename(f) == OUTPUT_NAME and _is_ours(f) for f in rpy
+        )
 
     # ------------------------------------------------------------- detect
     def detect(self, settings: dict) -> list[GameInstall]:
@@ -1035,22 +1057,35 @@ class RenPyPlugin(GamePlugin):
         data = self._game(install)
         by_id = {d.identifier: d for d in data.dialogue}
 
+        safe_target_id = re.sub(r"[^0-9A-Za-z_]", "_", target)
+        seen_flag = f"_lokingual_seen_{safe_target_id}"
+        q_target = encode_say_string(target)
         lines = [HEADER + " Do not edit: the next build overwrites this file.",
-                 f"# Language: {target}. Shift+L in the game switches between it and the original.",
+                 f"# Language: {target}. Shift+L in the game cycles through the original and installed "
+                 "Lokingual languages.",
                  "",
                  "init 1600 python:",
-                 f"    if persistent._lokingual_language != {encode_say_string(target)}:",
-                 f"        persistent._lokingual_language = {encode_say_string(target)}",
-                 f"        _preferences.language = {encode_say_string(target)}",
+                 f"    if not persistent.{seen_flag}:",
+                 f"        persistent.{seen_flag} = True",
+                 f"        if persistent._lokingual_language != {q_target}:",
+                 f"            _preferences.language = {q_target}",
                  "",
-                 "    def _lokingual_toggle():",
-                 f"        if _preferences.language == {encode_say_string(target)}:",
-                 "            renpy.change_language(None)",
-                 "        else:",
-                 f"            renpy.change_language({encode_say_string(target)})",
+                 "    if not hasattr(config, '_lokingual_languages'):",
+                 "        config._lokingual_languages = []",
+                 f"    if {q_target} not in config._lokingual_languages:",
+                 f"        config._lokingual_languages.append({q_target})",
                  "",
-                 "    config.keymap['lokingual_toggle'] = ['shift_K_l']",
-                 "    config.underlay.append(renpy.Keymap(lokingual_toggle=_lokingual_toggle))",
+                 "    if 'lokingual_toggle' not in config.keymap:",
+                 "        def _lokingual_toggle():",
+                 "            _langs = list(config._lokingual_languages) + [None]",
+                 "            try:",
+                 "                _idx = _langs.index(_preferences.language)",
+                 "            except ValueError:",
+                 "                _idx = -1",
+                 "            renpy.change_language(_langs[(_idx + 1) % len(_langs)])",
+                 "",
+                 "        config.keymap['lokingual_toggle'] = ['shift_K_l']",
+                 "        config.underlay.append(renpy.Keymap(lokingual_toggle=_lokingual_toggle))",
                  ""]
         counts: dict[str, int] = {}
         skipped = omitted = 0
@@ -1136,6 +1171,40 @@ class RenPyPlugin(GamePlugin):
                 os.remove(stale)
             except OSError:
                 warnings.append(f"Could not remove {stale}; delete it if the game shows old text.")
+        base_name = self.languages[lang]
+        other_target = base_name if target == f"{base_name}_lokingual" else f"{base_name}_lokingual"
+        other_dir = os.path.join(_game_dir(root), "tl", other_target)
+        other_out = os.path.join(other_dir, OUTPUT_NAME)
+        if (inside(other_out, root) and os.path.isfile(long_path(other_out))
+                and not os.path.islink(other_out) and _is_ours(other_out)):
+            if backup_dir:
+                os.makedirs(long_path(backup_dir), exist_ok=True)
+                stamp = time.strftime("%Y%m%d-%H%M%S")
+                other_bk = free_path(
+                    os.path.join(backup_dir, f"{other_target}-{stamp}-{OUTPUT_NAME}"), lambda _p: False
+                )
+                shutil.copy2(long_path(other_out), long_path(other_bk))
+                if not backup_path:
+                    backup_path = other_bk
+            os.remove(long_path(other_out))
+            other_rpyc = other_out + "c"
+            if os.path.isfile(long_path(other_rpyc)) and not os.path.islink(other_rpyc) and inside(other_rpyc, root):
+                try:
+                    os.remove(long_path(other_rpyc))
+                except OSError:
+                    warnings.append(f"Could not remove {other_rpyc}; delete it if the game shows old text.")
+            for ext in FONT_REPLACE_EXTS:
+                other_font = os.path.join(other_dir, FONT_NAME + ext)
+                if (os.path.isfile(long_path(other_font)) and not os.path.islink(other_font)
+                        and inside(other_font, root)):
+                    try:
+                        os.remove(long_path(other_font))
+                    except OSError:
+                        pass
+            try:
+                os.rmdir(long_path(other_dir))
+            except OSError:
+                pass
         if data.stale or data.loose_rpy_only:
             names = (data.stale + data.loose_rpy_only)[:3]
             warnings.append(f"{len(data.stale) + len(data.loose_rpy_only)} script(s) are not compiled or changed "
