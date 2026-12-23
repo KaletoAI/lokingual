@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFileDialog
 from ..core.config import (add_single_game, find_game_by_path, install_title, is_game_added, is_multi_instance,
                            norm_path)
 from ..core.games import FIND_DEPTH, add_installs, find_game_installs, probe_game
+from .theme import set_role
 
 INSTALL_ROLE = Qt.ItemDataRole.UserRole
 
@@ -74,6 +75,7 @@ class NewGameDialog(QDialog):
         self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         self.ok_button = self.buttons.button(QDialogButtonBox.StandardButton.Ok)
         self.ok_button.setText("Add")
+        set_role(self.ok_button, "primary")
         self.buttons.accepted.connect(self.add)
         self.buttons.rejected.connect(self.reject)
         lay.addWidget(self.buttons)

@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFormLayout
 
 from ..core.workspace import Workspace, WorkspaceError
 from .icons import icon
+from .theme import set_role
 from .util import provider_label
 
 
@@ -52,6 +53,7 @@ class BackfillDialog(QDialog):
         lay.addLayout(form)
         self.buttons = QDialogButtonBox()
         self.assign_btn = QPushButton(f"Assign to {count:,} translation{'s' if count != 1 else ''}")
+        set_role(self.assign_btn, "primary")
         self.assign_btn.setAutoDefault(False)
         self.buttons.addButton(self.assign_btn, QDialogButtonBox.ButtonRole.AcceptRole)
         cancel = self.buttons.addButton(QDialogButtonBox.StandardButton.Cancel)

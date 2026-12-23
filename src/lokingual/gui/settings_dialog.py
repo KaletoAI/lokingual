@@ -26,8 +26,8 @@ from PySide6.QtGui import QBrush, QColor, QIcon, QKeyEvent
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog,
     QFormLayout, QFrame, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-    QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget,
-    QVBoxLayout, QWidget,
+    QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSpacerItem, QSpinBox, QTableWidget, QTableWidgetItem,
+    QTabWidget, QVBoxLayout, QWidget,
 )
 
 from ..core import llm as _llm
@@ -406,6 +406,7 @@ class ProvidersTab(QWidget):
         self.name_edit = QLineEdit()
         self.name_edit.textEdited.connect(lambda _t: setattr(self, "_auto_name", ""))
         self.apply_btn = QPushButton("Apply provider")
+        self.apply_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.apply_btn.clicked.connect(lambda: self.apply_form())
         form.addRow("Name:", self.name_edit)
         form.addRow("API:", self._api_widget())
@@ -1627,6 +1628,7 @@ class ProbeResultDialog(QDialog):
                     item.setFont(f)
                 self.table.setItem(r, c, item)
         hdr = self.table.horizontalHeader()
+        hdr.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         for c in range(1, len(self.HEADERS)):
             hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
@@ -1819,6 +1821,8 @@ class GamesTab(QWidget):
             form.addRow("", ref_check)
             self.reference_checks[gid] = ref_check
         remove = QPushButton("Remove")
+        remove.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        _fit(remove)
         remove.setToolTip("Remove this game from Lokingual (its translation memory and scan stay on disk)")
         remove.clicked.connect(lambda _=False, p=gid: self.remove_game(p))
         form.addRow("", remove)
@@ -1948,11 +1952,13 @@ class GeneralTab(QWidget):
         if current and self.lang_combo.findData(current) < 0:
             self.lang_combo.addItem(current, current)
         self.lang_combo.setCurrentIndex(max(0, self.lang_combo.findData(current)))
+        self.lang_combo.setMaximumWidth(460)
         self.batch_spin = QSpinBox()
         self.batch_spin.setRange(BATCH_MIN, BATCH_MAX)
         self.batch_spin.setSingleStep(100)
         self.batch_spin.setSuffix(" tokens")
         self.batch_spin.setValue(int(draft.get("batch_tokens", 2000)))
+        self.batch_spin.setMaximumWidth(460)
         raw_limit = draft.get("length_limit", True)
         limit_on = raw_limit if isinstance(raw_limit, bool) else bool(raw_limit)
         self.length_check = QCheckBox("Limit translation length")
@@ -1964,7 +1970,11 @@ class GeneralTab(QWidget):
         self.tiers_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.tiers_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.tiers_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.tiers_table.horizontalHeader().setDefaultAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
         self.tiers_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.tiers_table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.tiers_table.setMaximumWidth(460)
         self.tiers_table.setToolTip(LENGTH_TOOLTIP)
         self.tiers_table.itemSelectionChanged.connect(self._update_tier_buttons)
@@ -1999,12 +2009,18 @@ class GeneralTab(QWidget):
             self.theme_combo.addItem(label, mode)
         theme_idx = self.theme_combo.findData(draft.get("theme", "system"))
         self.theme_combo.setCurrentIndex(theme_idx if theme_idx >= 0 else 0)
+        self.theme_combo.setMaximumWidth(460)
         self.theme_combo.currentIndexChanged.connect(self._on_theme_changed)
         form = QFormLayout(self)
         form.addRow("Target language:", self.lang_combo)
         form.addRow("Batch size:", self.batch_spin)
         form.addRow("Max length:", length_box)
         form.addRow("Appearance:", self.theme_combo)
+        form.setItem(
+            form.rowCount(),
+            QFormLayout.ItemRole.SpanningRole,
+            QSpacerItem(0, 0, QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Expanding),
+        )
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:
         if event.type() in (QEvent.Type.FocusIn, QEvent.Type.MouseButtonPress):

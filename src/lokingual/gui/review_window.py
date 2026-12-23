@@ -30,7 +30,7 @@ from ..core.workspace import Workspace, WorkspaceError
 from .icons import icon
 from .replace_dialog import ReplaceDialog
 from .theme import DARK, LIGHT, current_tokens, set_role, status_colors
-from .util import NO_MODEL, FitScrollBody, available_screen_geometry, model_label
+from .util import NO_MODEL, ElidedCombo, FitScrollBody, available_screen_geometry, model_label
 from .widgets import CompactEdit
 from .workers import Job
 
@@ -275,6 +275,13 @@ class ReviewModel(QAbstractTableModel):
                 return COLUMNS[section]
             if role == Qt.ItemDataRole.ToolTipRole:
                 return HEADER_TOOLTIPS.get(section)
+            if role == Qt.ItemDataRole.TextAlignmentRole:
+                align = (
+                    Qt.AlignmentFlag.AlignRight
+                    if section in (COL_SRC_CHARS, COL_DST_CHARS)
+                    else Qt.AlignmentFlag.AlignLeft
+                )
+                return int(align | Qt.AlignmentFlag.AlignVCenter)
         return None
 
     def data(self, index: QModelIndex | QPersistentModelIndex, role: int = Qt.ItemDataRole.DisplayRole):
@@ -807,7 +814,9 @@ class ReviewWindow(QWidget):
     def _build_filters(self) -> QVBoxLayout:
         """Search (+ scope + count) on top, the Status/Model/Package filters below – fits narrow windows."""
         row = QHBoxLayout()
-        self.status_combo = QComboBox(self)
+        self.status_combo = ElidedCombo(self, max_width=260)
+        # its few short texts stay readable; the package and model filters give way first
+        self.status_combo.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         self.status_combo.addItem(ALL, ALL)
         self.status_combo.addItem("Failed + refused", ATTENTION)
         self.status_combo.setItemData(1, "Strings the model could not translate or refused – "
@@ -845,16 +854,16 @@ class ReviewWindow(QWidget):
         self.scope_combo.currentIndexChanged.connect(
             lambda _i: self._on_filter_scope(self.scope_combo.currentData() or SCOPE_BOTH)
         )
-        self.package_combo = QComboBox(self)
+        self.package_combo = ElidedCombo(self, max_width=260)
         self.package_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.package_combo.setMinimumContentsLength(6)     # it stretches; fits 700 px also with Windows fonts
+        self.package_combo.setMinimumContentsLength(6)     # shrinks at 700 px also with Windows fonts
         self.package_combo.currentIndexChanged.connect(
             lambda _i: self._on_filter_package(self.package_combo.currentData()))
-        self.model_combo = QComboBox(self)
+        self.model_combo = ElidedCombo(self, max_width=260)
         self.model_combo.setToolTip("Only translations made by this model")
-        # long model ids must not push the search field away: the popup still shows them in full
+        # long model ids are capped at 260 px and elided; the popup still shows them in full
         self.model_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.model_combo.setMinimumContentsLength(4)       # it stretches; keeps the window usable at 700 px
+        self.model_combo.setMinimumContentsLength(4)       # shrinks to keep the window usable at 700 px
         self.model_combo.currentIndexChanged.connect(self._on_filter_model)
         self.src_min_spin = _CompactSpinBox(self)
         self.src_min_spin.setRange(0, MANUAL_LIMIT_MAX)
@@ -882,7 +891,7 @@ class ReviewWindow(QWidget):
         for label, w in (("Status:", self.status_combo), ("Model:", self.model_combo),
                          ("Package:", self.package_combo)):
             row.addWidget(QLabel(label, self))
-            row.addWidget(w, 1 if w in (self.model_combo, self.package_combo) else 0)
+            row.addWidget(w)
         row.addWidget(QLabel("Length:", self))
         row.addWidget(self.src_min_spin)
         row.addWidget(QLabel("to", self))

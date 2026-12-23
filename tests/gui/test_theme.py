@@ -34,14 +34,14 @@ def test_apply_light_and_dark_switches_palette_and_tokens(qapp):
     assert current_mode() == "light" and current_scheme() == "light" and current_tokens() == LIGHT
     assert qapp.palette().color(QPalette.ColorRole.Window).name() == LIGHT.window
     assert qapp.palette().color(QPalette.ColorRole.Base).name() == LIGHT.surface
-    assert qapp.palette().color(QPalette.ColorRole.Highlight).name() == LIGHT.accent
+    assert qapp.palette().color(QPalette.ColorRole.Highlight).name() == LIGHT.accent_fill
     assert qapp.palette().color(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text).name() == LIGHT.muted
 
     apply_theme(qapp, "dark")
     assert current_mode() == "dark" and current_scheme() == "dark" and current_tokens() == DARK
     assert qapp.palette().color(QPalette.ColorRole.Window).name() == DARK.window
     assert qapp.palette().color(QPalette.ColorRole.Base).name() == DARK.surface
-    assert qapp.palette().color(QPalette.ColorRole.Highlight).name() == DARK.accent
+    assert qapp.palette().color(QPalette.ColorRole.Highlight).name() == DARK.accent_fill
     assert qapp.palette().color(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text).name() == DARK.muted
 
 
@@ -135,6 +135,14 @@ def test_wcag_contrast_for_statuses_and_semantic_foregrounds(scheme, tokens):
     for fg_attr, bg_attr in (("error", "error_bg"), ("warning", "warning_bg"), ("success", "success_bg")):
         ratio = contrast_ratio(getattr(tokens, fg_attr), getattr(tokens, bg_attr))
         assert ratio >= 4.5, f"{scheme} {fg_attr} on {bg_attr}: contrast {ratio:.2f} < 4.5"
+
+    for fill_attr in ("accent_fill", "accent_fill_hover"):
+        ratio = contrast_ratio(tokens.accent_fg, getattr(tokens, fill_attr))
+        assert ratio >= 4.5, f"{scheme} accent_fg on {fill_attr}: contrast {ratio:.2f} < 4.5"
+
+    for bg_attr in ("window", "surface", "surface_alt"):
+        ratio = contrast_ratio(tokens.accent, getattr(tokens, bg_attr))
+        assert ratio >= 4.5, f"{scheme} accent on {bg_attr}: contrast {ratio:.2f} < 4.5"
 
 
 def test_dynamic_table_colours_follow_theme_switch(qtbot, qapp, workspace, export_ws, monkeypatch):  # noqa: F811
@@ -292,7 +300,7 @@ def test_checkbox_and_radio_indicator_contrast_and_checked_checkmark(qtbot, qapp
     cb.setChecked(True)
     rb.setChecked(True)
     checked_img = cb.grab().toImage()
-    accent_c = QColor(tokens.accent)
+    accent_c = QColor(tokens.accent_fill)
     has_accent = False
     has_white_mark = False
     for y in range(checked_img.height()):

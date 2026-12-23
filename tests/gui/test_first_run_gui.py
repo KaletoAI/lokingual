@@ -58,7 +58,10 @@ def test_empty_config_shows_welcome_panel_disables_actions_and_creates_no_worksp
     assert win.welcome_page.isVisible()
     assert win.welcome_title.text() == "Welcome to Lokingual"
     steps = win.welcome_label.text()
-    assert "1. Add a game: Game → New … (RimWorld is found automatically; for RPG Maker choose the game folder)." in steps
+    assert (
+        "1. Add a game: Game → New … (installed games such as RimWorld are found automatically; "
+        "for engines such as RPG Maker, Ren'Py, Unity or Godot choose the game folder)."
+    ) in steps
     assert ("2. Add an LLM provider: Settings → Providers → New – e.g. Claude, OpenAI, OpenRouter "
             "or a local server (Ollama, LM Studio) – and enter its API key.") in steps
     assert "3. Scan the game, then Translate, Review and Deploy." in steps

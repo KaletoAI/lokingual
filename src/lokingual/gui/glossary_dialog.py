@@ -26,6 +26,7 @@ class TermTable(QTableWidget):
         super().__init__(0, len(HEADERS), parent)
         self.setHorizontalHeaderLabels(HEADERS)
         hdr = self.horizontalHeader()
+        hdr.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         for c in (COL_TERM, COL_TRANSLATION, COL_NOTE):
             hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Stretch)
         for c in (COL_KEEP, COL_CASE, COL_GENDER):
@@ -169,6 +170,8 @@ class GlossaryDialog(QDialog):
         self._closed = False
         self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel,
                                         self)
+        self.save_btn = self.buttons.button(QDialogButtonBox.StandardButton.Save)
+        set_role(self.save_btn, "primary")
         self.buttons.accepted.connect(self.save)
         self.buttons.rejected.connect(self.reject)
         layout = QVBoxLayout(self)

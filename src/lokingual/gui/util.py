@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QRect, Qt
+from PySide6.QtCore import QRect, QSize, Qt
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QComboBox,
@@ -127,6 +127,35 @@ def provider_label(info) -> str:
 class ElidedCombo(QComboBox):
     """Non-editable combo whose shown text is shortened in the middle when it does not fit
     (e.g. "fake — trustedrouter/ab…-flash — In $0.50 / Out $1.50": the price at the end stays)."""
+
+    def __init__(self, parent: QWidget | None = None, *, max_width: int | None = None):
+        super().__init__(parent)
+        self._max_width = max_width
+        if max_width is not None:
+            self.setMaximumWidth(max_width)
+            model = self.model()
+            for sig in (model.rowsInserted, model.rowsRemoved, model.modelReset, model.dataChanged):
+                sig.connect(self._on_items_changed)
+
+    def _on_items_changed(self, *_args) -> None:
+        self.updateGeometry()
+
+    def sizeHint(self) -> QSize:                         # noqa: N802 (Qt name)
+        hint = super().sizeHint()
+        if self._max_width is None:
+            return hint
+        min_h = self.minimumSizeHint()
+        fm = self.fontMetrics()
+        widest = max((fm.horizontalAdvance(self.itemText(i)) for i in range(self.count())), default=0)
+        opt = QStyleOptionComboBox()
+        self.initStyleOption(opt)
+        opt.rect = QRect(0, 0, 200, max(1, hint.height()))
+        field = self.style().subControlRect(
+            QStyle.ComplexControl.CC_ComboBox, opt, QStyle.SubControl.SC_ComboBoxEditField, self
+        )
+        chrome = max(28, 200 - field.width())
+        wanted = min(self._max_width, max(min_h.width(), widest + chrome + 6))
+        return QSize(wanted, hint.height())
 
     def paintEvent(self, _event) -> None:                # noqa: N802 (Qt name)
         p = QStylePainter(self)

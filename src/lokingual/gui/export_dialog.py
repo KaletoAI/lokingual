@@ -73,6 +73,9 @@ class ExportDialog(QDialog):
         # ---------------------------------------------------------- packages
         self.table = QTableWidget(0, 4)
         self.table.setHorizontalHeaderLabels(["Package", "Translated", "Author", "Permission"])
+        for c in range(4):
+            align = Qt.AlignmentFlag.AlignRight if c == COL_DONE else Qt.AlignmentFlag.AlignLeft
+            self.table.horizontalHeaderItem(c).setTextAlignment(align | Qt.AlignmentFlag.AlignVCenter)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -101,16 +104,19 @@ class ExportDialog(QDialog):
         details.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         form = QGridLayout(details)
         form.setColumnStretch(1, 1)
+        top_left = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
         self.author_label = QLabel()
         self.author_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.author_label.setAlignment(top_left)
         self.link_label = QLabel()
         self.link_label.setTextFormat(Qt.TextFormat.RichText)
+        self.link_label.setAlignment(top_left)
         self.link_label.setOpenExternalLinks(True)
         self.link_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
         self.license_label = QLabel()
         self.license_label.setTextFormat(Qt.TextFormat.PlainText)
         self.license_label.setWordWrap(True)
-        self.license_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.license_label.setAlignment(top_left)
         self.license_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.license_scroll = QScrollArea()             # long licence texts scroll instead of pushing rows
         self.license_scroll.setWidget(self.license_label)
@@ -129,11 +135,12 @@ class ExportDialog(QDialog):
         perm_row = QHBoxLayout()
         perm_row.addWidget(self.permission_combo)
         perm_row.addWidget(self.permission_note, 1)
-        top_left = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
         for row, (text, w) in enumerate((("Author:", self.author_label), ("Link:", self.link_label),
                                          ("Licence hints:", self.license_scroll))):
-            form.addWidget(QLabel(text), row, 0, top_left)
-            form.addWidget(w, row, 1)
+            lbl = QLabel(text)
+            lbl.setAlignment(top_left)
+            form.addWidget(lbl, row, 0, top_left)
+            form.addWidget(w, row, 1, Qt.AlignmentFlag.AlignTop)
         form.addWidget(QLabel("Permission:"), 3, 0)
         form.addLayout(perm_row, 3, 1)
         hint = QLabel("The permission note is for your own records only; it never blocks an export.")

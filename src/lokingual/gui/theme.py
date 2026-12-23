@@ -29,6 +29,8 @@ class Tokens:
     muted: str
     accent: str
     accent_hover: str
+    accent_fill: str
+    accent_fill_hover: str
     accent_fg: str
     error: str
     error_bg: str
@@ -47,6 +49,8 @@ LIGHT = Tokens(
     muted="#5c6675",
     accent="#2563eb",
     accent_hover="#1d4ed8",
+    accent_fill="#2563eb",
+    accent_fill_hover="#1d4ed8",
     accent_fg="#ffffff",
     error="#c62828",
     error_bg="#fdecea",
@@ -63,8 +67,10 @@ DARK = Tokens(
     border="#343c4a",
     text="#e6eaf2",
     muted="#96a1b3",
-    accent="#3b82f6",
-    accent_hover="#60a5fa",
+    accent="#60a5fa",
+    accent_hover="#93c5fd",
+    accent_fill="#2563eb",
+    accent_fill_hover="#1d4ed8",
     accent_fg="#ffffff",
     error="#ff6b6b",
     error_bg="#3a1d22",
@@ -151,7 +157,7 @@ def _build_palette(t: Tokens) -> QPalette:
     pal.setColor(QPalette.ColorRole.Button, surface)
     pal.setColor(QPalette.ColorRole.ButtonText, text)
     pal.setColor(QPalette.ColorRole.BrightText, accent_fg)
-    pal.setColor(QPalette.ColorRole.Highlight, accent)
+    pal.setColor(QPalette.ColorRole.Highlight, QColor(t.accent_fill))
     pal.setColor(QPalette.ColorRole.HighlightedText, accent_fg)
     pal.setColor(QPalette.ColorRole.ToolTipBase, surface_alt)
     pal.setColor(QPalette.ColorRole.ToolTipText, text)
@@ -190,10 +196,83 @@ def _build_qss(t: Tokens) -> str:
     if _GUI_DIR not in QDir.searchPaths("lokingual_gui"):
         QDir.addSearchPath("lokingual_gui", _GUI_DIR)
     ind_border = indicator_border(t)
-    nav_hover_bg = _blend(t.surface_alt, t.accent, 0.08 if t is LIGHT else 0.10)
-    nav_checked_bg = _blend(t.surface_alt, t.accent, 0.14 if t is LIGHT else 0.18)
-    nav_checked_hover_bg = _blend(t.surface_alt, t.accent, 0.20 if t is LIGHT else 0.25)
+    is_light = t == LIGHT or relative_luminance(t.window) >= 0.5
+    chevron_scheme = "light" if is_light else "dark"
+    nav_hover_bg = _blend(t.surface_alt, t.accent, 0.08 if is_light else 0.10)
+    nav_checked_bg = _blend(t.surface_alt, t.accent, 0.14 if is_light else 0.18)
+    nav_checked_hover_bg = _blend(t.surface_alt, t.accent, 0.20 if is_light else 0.25)
     return f"""
+QMenuBar {{
+    background-color: {t.window};
+    color: {t.text};
+    border: none;
+}}
+QMenuBar::item {{
+    background-color: transparent;
+    color: {t.text};
+    padding: 4px 8px;
+}}
+QMenuBar::item:selected {{
+    background-color: {t.surface_alt};
+}}
+QMenuBar::item:disabled {{
+    color: {t.muted};
+}}
+QToolBar {{
+    background-color: {t.window};
+    border: none;
+    border-bottom: 1px solid {t.border};
+}}
+QToolBar QCheckBox {{
+    margin-right: {SPACE_SM}px;
+}}
+QTabWidget::pane {{
+    border: 1px solid {t.border};
+    background-color: {t.window};
+    top: -1px;
+}}
+QTabBar::tab {{
+    background-color: transparent;
+    color: {t.text};
+    border: none;
+    border-bottom: 2px solid transparent;
+    padding: 6px 12px;
+}}
+QTabBar::tab:hover {{
+    background-color: {t.surface_alt};
+}}
+QTabBar::tab:selected {{
+    color: {t.accent};
+    border-bottom: 2px solid {t.accent};
+}}
+QHeaderView::section, QTableCornerButton::section {{
+    background-color: {t.surface_alt};
+    color: {t.text};
+    border: none;
+    border-bottom: 1px solid {t.border};
+    border-right: 1px solid {t.border};
+    padding: 4px 6px;
+}}
+QTableView, QTableWidget {{
+    background-color: {t.surface};
+    alternate-background-color: {t.surface_alt};
+    color: {t.text};
+    border: 1px solid {t.border};
+    gridline-color: {t.border};
+    selection-background-color: {t.accent_fill};
+    selection-color: {t.accent_fg};
+}}
+QProgressBar {{
+    background-color: {t.surface};
+    color: {t.text};
+    border: 1px solid {t.border};
+    border-radius: {RADIUS}px;
+    text-align: center;
+}}
+QProgressBar::chunk {{
+    background-color: {t.accent_fill};
+    border-radius: {RADIUS - 1}px;
+}}
 QGroupBox {{
     border: 1px solid {t.border};
     border-radius: {RADIUS}px;
@@ -207,7 +286,7 @@ QGroupBox::title {{
     padding: 0 {SPACE_XS}px;
     color: {t.muted};
 }}
-QLineEdit, QPlainTextEdit, QSpinBox, QComboBox {{
+QLineEdit, QPlainTextEdit, QSpinBox, QDoubleSpinBox, QComboBox {{
     background-color: {t.surface};
     color: {t.text};
     border: 1px solid {t.border};
@@ -219,12 +298,58 @@ QComboBox QLineEdit, QAbstractSpinBox QLineEdit {{
     padding: 0;
     background: transparent;
 }}
-QLineEdit:focus, QPlainTextEdit:focus, QSpinBox:focus, QComboBox:focus {{
+QLineEdit:focus, QPlainTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {{
     border: 1px solid {t.accent};
 }}
-QLineEdit:disabled, QPlainTextEdit:disabled, QSpinBox:disabled, QComboBox:disabled {{
+QLineEdit:disabled, QPlainTextEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabled {{
     background-color: {t.surface_alt};
     color: {t.muted};
+}}
+QSpinBox::up-button, QDoubleSpinBox::up-button {{
+    subcontrol-origin: border;
+    subcontrol-position: top right;
+    width: 18px;
+    margin: 1px 1px 0 0;
+    border: none;
+    border-left: 1px solid {t.border};
+    border-top-right-radius: {RADIUS - 1}px;
+    background-color: transparent;
+}}
+QSpinBox::down-button, QDoubleSpinBox::down-button {{
+    subcontrol-origin: border;
+    subcontrol-position: bottom right;
+    width: 18px;
+    margin: 0 1px 1px 0;
+    border: none;
+    border-left: 1px solid {t.border};
+    border-bottom-right-radius: {RADIUS - 1}px;
+    background-color: transparent;
+}}
+QSpinBox::up-button:hover:!disabled, QDoubleSpinBox::up-button:hover:!disabled,
+QSpinBox::down-button:hover:!disabled, QDoubleSpinBox::down-button:hover:!disabled {{
+    background-color: {t.surface_alt};
+}}
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{
+    image: url(lokingual_gui:chevron-up-{chevron_scheme}.svg);
+    width: 8px;
+    height: 8px;
+}}
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{
+    image: url(lokingual_gui:chevron-down-{chevron_scheme}.svg);
+    width: 8px;
+    height: 8px;
+}}
+QComboBox::drop-down {{
+    subcontrol-origin: border;
+    subcontrol-position: top right;
+    width: 20px;
+    border: none;
+    background: transparent;
+}}
+QComboBox::down-arrow {{
+    image: url(lokingual_gui:chevron-down-{chevron_scheme}.svg);
+    width: 8px;
+    height: 8px;
 }}
 QCheckBox, QRadioButton {{
     color: {t.text};
@@ -249,28 +374,28 @@ QCheckBox::indicator:unchecked:hover, QRadioButton::indicator:unchecked:hover {{
     border-color: {t.accent};
 }}
 QCheckBox::indicator:checked {{
-    background-color: {t.accent};
-    border: 1px solid {t.accent};
+    background-color: {t.accent_fill};
+    border: 1px solid {t.accent_fill};
     image: url(lokingual_gui:check.svg);
 }}
 QCheckBox::indicator:checked:hover {{
-    background-color: {t.accent_hover};
-    border-color: {t.accent_hover};
+    background-color: {t.accent_fill_hover};
+    border-color: {t.accent_fill_hover};
 }}
 QRadioButton::indicator:checked {{
-    border: 1px solid {t.accent};
+    border: 1px solid {t.accent_fill};
     background-color: qradialgradient(
         cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5,
         stop:0 {t.accent_fg}, stop:0.4 {t.accent_fg},
-        stop:0.48 {t.accent}, stop:1 {t.accent}
+        stop:0.48 {t.accent_fill}, stop:1 {t.accent_fill}
     );
 }}
 QRadioButton::indicator:checked:hover {{
-    border-color: {t.accent_hover};
+    border-color: {t.accent_fill_hover};
     background-color: qradialgradient(
         cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5,
         stop:0 {t.accent_fg}, stop:0.4 {t.accent_fg},
-        stop:0.48 {t.accent_hover}, stop:1 {t.accent_hover}
+        stop:0.48 {t.accent_fill_hover}, stop:1 {t.accent_fill_hover}
     );
 }}
 QCheckBox::indicator:disabled, QRadioButton::indicator:disabled {{
@@ -333,13 +458,13 @@ QPushButton:disabled {{
     border-color: {t.border};
 }}
 QPushButton[role="primary"] {{
-    background-color: {t.accent};
+    background-color: {t.accent_fill};
     color: {t.accent_fg};
-    border: 1px solid {t.accent};
+    border: 1px solid {t.accent_fill};
 }}
 QPushButton[role="primary"]:hover {{
-    background-color: {t.accent_hover};
-    border-color: {t.accent_hover};
+    background-color: {t.accent_fill_hover};
+    border-color: {t.accent_fill_hover};
 }}
 QPushButton[role="primary"]:focus {{
     border-color: {t.accent_hover};

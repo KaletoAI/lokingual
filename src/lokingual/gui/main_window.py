@@ -8,7 +8,7 @@ import shiboken6
 from PySide6.QtCore import (QAbstractTableModel, QByteArray, QCoreApplication, QEvent, QItemSelection,
                             QItemSelectionModel, QModelIndex, QPersistentModelIndex, QSettings, QSignalBlocker,
                             QSize, QSortFilterProxyModel, Qt, Signal)
-from PySide6.QtGui import QAction, QCloseEvent, QIcon, QKeyEvent, QKeySequence, QResizeEvent
+from PySide6.QtGui import QAction, QBrush, QCloseEvent, QColor, QIcon, QKeyEvent, QKeySequence, QResizeEvent
 from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QDockWidget, QFrame,
                                QHBoxLayout, QHeaderView, QLabel, QMainWindow, QMessageBox, QPlainTextEdit,
                                QProgressBar, QPushButton, QSizePolicy, QStackedWidget, QTableView, QToolBar,
@@ -21,7 +21,7 @@ from ..core.workspace import LANG_NAMES, PackageStatus, Workspace, WorkspaceErro
 from ..plugins import load_plugins
 from . import model_picker
 from .icons import icon
-from .theme import SPACE_LG, SPACE_SM, SPACE_XS, set_role
+from .theme import SPACE_LG, SPACE_SM, SPACE_XS, current_tokens, set_role, status_colors
 from .util import (
     OUTPUT_FACTOR,
     ElidedCombo,
@@ -41,7 +41,8 @@ LOAD_GRACE_MS = 250          # wait this long for a background load before showi
 NEW_GAME = "\x00new-game"    # data of the "New …" entry of the game combo (never a game id)
 WELCOME_TITLE = "Welcome to Lokingual"
 WELCOME_STEPS = (
-    "1. Add a game: Game → New … (RimWorld is found automatically; for RPG Maker choose the game folder).\n\n"
+    "1. Add a game: Game → New … (installed games such as RimWorld are found automatically; "
+    "for engines such as RPG Maker, Ren'Py, Unity or Godot choose the game folder).\n\n"
     "2. Add an LLM provider: Settings → Providers → New – e.g. Claude, OpenAI, OpenRouter "
     "or a local server (Ollama, LM Studio) – and enter its API key.\n\n"
     "3. Scan the game, then Translate, Review and Deploy."
@@ -93,8 +94,12 @@ class PackageModel(QAbstractTableModel):
         return 0 if parent.isValid() else len(self.columns())
 
     def headerData(self, section: int, orientation: Qt.Orientation, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
-        if role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal:
-            return self.columns()[section]
+        if orientation == Qt.Orientation.Horizontal:
+            if role == Qt.ItemDataRole.DisplayRole:
+                return self.columns()[section]
+            if role == Qt.ItemDataRole.TextAlignmentRole:
+                align = Qt.AlignmentFlag.AlignLeft if section == 0 else Qt.AlignmentFlag.AlignRight
+                return int(align | Qt.AlignmentFlag.AlignVCenter)
         return None
 
     def data(self, index: QModelIndex | QPersistentModelIndex, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
@@ -107,6 +112,13 @@ class PackageModel(QAbstractTableModel):
             return self._display(value, index.column())
         if role == Qt.ItemDataRole.TextAlignmentRole and index.column() > 0:
             return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        if role == Qt.ItemDataRole.ForegroundRole and index.column() > 0:
+            if value == 0:
+                return QBrush(QColor(current_tokens().muted))
+            field = self.FIELDS[index.column()] if index.column() < len(self.FIELDS) else ""
+            if field in ("refused", "failed", "stale") and isinstance(value, (int, float)) and value > 0:
+                return QBrush(status_colors(field)[1])
+            return None
         if role == Qt.ItemDataRole.ToolTipRole and index.column() == 0:
             st = self._rows[index.row()]
             return f"{st.mod_id} – {st.total} unique strings"
@@ -446,9 +458,10 @@ class MainWindow(QMainWindow):
         if combo is None or bar is None:
             return
         texts = [combo.itemText(i) for i in range(combo.count())] or [""]
-        min_w = combo.minimumSizeHint().width()
-        full = min_w + max(combo.fontMetrics().horizontalAdvance(t) for t in texts) \
+        raw_min_w = combo.minimumSizeHint().width()
+        full = raw_min_w + max(combo.fontMetrics().horizontalAdvance(t) for t in texts) \
             - combo.fontMetrics().horizontalAdvance("x" * combo.minimumContentsLength())
+        min_w = min(raw_min_w, 44)
         combo_action = getattr(self, "_game_combo_action", None)
         lay = bar.layout()
         spacing = max(0, lay.spacing()) if lay is not None and lay.spacing() >= 0 else 4

@@ -59,6 +59,9 @@ class ReplaceDialog(QDialog):
         self.summary.setTextFormat(Qt.TextFormat.PlainText)
         self.preview = QTableWidget(0, 2, self)
         self.preview.setHorizontalHeaderLabels(["Before", "After"])
+        self.preview.horizontalHeader().setDefaultAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
         self.preview.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.preview.verticalHeader().setVisible(False)
         self.preview.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
