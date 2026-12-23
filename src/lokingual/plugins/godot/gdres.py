@@ -2,6 +2,7 @@
 resources use, reading ``Translation``/``OptimizedTranslation`` and writing an ``OptimizedTranslation``."""
 from __future__ import annotations
 
+import re
 import struct
 import zlib
 from dataclasses import dataclass, field
@@ -32,6 +33,7 @@ RCB: tuple[bytes, ...] = (
 )
 
 _MAX_ITEMS = 50_000_000
+_LOCALE_RE = re.compile(r"[A-Za-z0-9_@-]{1,32}")
 
 
 def smaz_decompress(data: bytes) -> bytes:
@@ -59,12 +61,37 @@ def smaz_decompress(data: bytes) -> bytes:
 
 
 # ------------------------------------------------------------------ RSCC
+def _zlib_decompress(block: bytes, wbits: int, limit: int) -> bytes:
+    d = zlib.decompressobj(wbits)
+    out = d.decompress(block, limit + 1)
+    if len(out) > limit or d.unconsumed_tail:
+        raise GodotFormatError("compressed block exceeds block size")
+    if not d.eof:
+        raise GodotFormatError("truncated compressed resource")
+    return out
+
+
 def _zstd_decompress(block: bytes, limit: int) -> bytes:
     try:
         from compression import zstd                      # Python >= 3.14
-        return zstd.decompress(block)
     except ImportError:
-        pass
+        zstd = None
+    if zstd is not None:
+        d = zstd.ZstdDecompressor()
+        out = d.decompress(block, max_length=limit + 1)
+        if len(out) > limit:
+            raise GodotFormatError("compressed block exceeds block size")
+        if not d.eof:
+            raise GodotFormatError("truncated compressed resource")
+        while d.unused_data:
+            rem = d.unused_data
+            d = zstd.ZstdDecompressor()
+            out += d.decompress(rem, max_length=limit + 1 - len(out))
+            if len(out) > limit:
+                raise GodotFormatError("compressed block exceeds block size")
+            if not d.eof:
+                raise GodotFormatError("truncated compressed resource")
+        return out
     try:
         import zstandard
     except ImportError as e:
@@ -76,12 +103,15 @@ def uncompress_rscc(data: bytes) -> bytes:
     """Content of an ``RSCC`` file (starts without the ``RSRC`` magic)."""
     try:
         mode, block_size, total = struct.unpack_from("<III", data, 4)
-        if block_size <= 0:
+        if block_size <= 0 or total > _MAX_ITEMS:
             raise GodotFormatError("damaged compressed resource")
         n = total // block_size + 1                   # as Godot: one (empty) block more at exact multiples
         sizes = struct.unpack_from(f"<{n}I", data, 16)
     except struct.error as e:
         raise GodotFormatError("damaged compressed resource") from e
+    if sum(sizes) > _MAX_ITEMS:
+        raise GodotFormatError("damaged compressed resource")
+    limit = min(block_size, _MAX_ITEMS)
     pos = 16 + 4 * n
     out = bytearray()
     for size in sizes:
@@ -91,17 +121,19 @@ def uncompress_rscc(data: bytes) -> bytes:
         pos += size
         try:
             if mode == 2:
-                out += _zstd_decompress(block, block_size)
+                out += _zstd_decompress(block, limit)
             elif mode == 1:
-                out += zlib.decompress(block)
+                out += _zlib_decompress(block, zlib.MAX_WBITS, limit)
             elif mode == 3:
-                out += zlib.decompress(block, 31)
+                out += _zlib_decompress(block, 31, limit)
             else:
                 raise GodotFormatError(f"unsupported compression mode {mode}")
         except GodotFormatError:
             raise
         except Exception as e:                                # zlib.error, zstd errors
             raise GodotFormatError(f"damaged compressed resource: {e}") from e
+        if len(out) > total or len(out) > _MAX_ITEMS:
+            raise GodotFormatError("damaged compressed resource (wrong size)")
     if len(out) != total:
         raise GodotFormatError("damaged compressed resource (wrong size)")
     return bytes(out)
@@ -247,13 +279,15 @@ class TranslationTable:
 
 def read_translation(data: bytes) -> TranslationTable:
     rtype, props, version = load_resource(data)
-    locale = props.get("locale")
-    locale = locale if isinstance(locale, str) and locale else "en"      # "en" is the default, not saved
+    locale = props.get("locale", "en")             # "en" is the default, not saved
+    if not isinstance(locale, str) or not _LOCALE_RE.fullmatch(locale):
+        raise GodotFormatError(f"invalid locale {locale!r}")
     if rtype == "Translation":
         msgs = props.get("messages") or {}
         if not isinstance(msgs, dict):
             raise GodotFormatError("translation without messages")
-        entries = [TrEntry(str(k), 0, -1, v if isinstance(v, str) else "") for k, v in msgs.items()]
+        entries = [TrEntry(k, 0, -1, v if isinstance(v, str) else "")
+                   for k, v in msgs.items() if isinstance(k, str)]
         return TranslationTable(locale, "plain", entries, version=version)
     if rtype != "OptimizedTranslation":
         raise GodotFormatError(f"unsupported translation type {rtype}")
@@ -319,6 +353,8 @@ def generate_tables(keys: list[str], signed: bool = False) -> tuple[list[int], l
     (hash_table, bucket_table with zero string fields, entry index of every bucket element in order)."""
     if not keys:
         raise GodotFormatError("a translation needs at least one message")
+    if len(set(keys)) != len(keys):
+        raise GodotFormatError("duplicate translation keys")
     size = len(keys) + 1
     while not _is_prime(size):
         size += 1

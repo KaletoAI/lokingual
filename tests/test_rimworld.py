@@ -138,3 +138,27 @@ def test_rimworld_source_language_and_unit_extra_context(tmp_path):
     # <Def Class="..."> uses resolved class name as DefType
     assert units["C_One.label"].extra["context"] == "Ns.CustomDef C_One, field label"
     assert units["C_One.description"].extra["context"] == "Ns.CustomDef C_One: custom, field description"
+
+
+def test_deeply_nested_def_is_skipped_without_aborting_other_defs(tmp_path):
+    game = make_game(tmp_path)
+    deep_tree = "<a>" * 3000 + "<label>unreachable deep label</label>" + "</a>" * 3000
+    deep_xml = (
+        "<Defs>"
+        "<ThingDef><defName>Before_Deep</defName><label>before deep</label></ThingDef>"
+        f"<ThingDef><defName>Too_Deep</defName><label>partial label</label>{deep_tree}</ThingDef>"
+        f'<ThingDef Name="DeepParent" Abstract="True">{deep_tree}</ThingDef>'
+        '<ThingDef ParentName="DeepParent"><defName>Child_Of_Deep</defName><label>child deep</label></ThingDef>'
+        "<ThingDef><defName>After_Deep</defName><label>after deep</label></ThingDef>"
+        "</Defs>"
+    )
+    (game / "Mods" / "testmod" / "1.6" / "Defs" / "deep.xml").write_text(deep_xml, encoding="utf-8")
+    p = RimWorldPlugin()
+    inst = p.detect({"game_path": str(game), "config_path": str(tmp_path)})[0]
+    mod = p.list_mods(inst, {})[0]
+    units = {u.key: u.source for u in p.extract(inst, mod)}
+    assert units["Before_Deep.label"] == "before deep"
+    assert units["After_Deep.label"] == "after deep"
+    assert units["T_Child.label"] == "inherited label"
+    assert units["TM_Hello"] == "Hello {0}"
+    assert not any(k.startswith(("Too_Deep.", "Child_Of_Deep.")) for k in units)

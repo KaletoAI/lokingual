@@ -94,8 +94,8 @@ options. Games without translation files are not found.
   executable. In the game choose the **source language** (e.g. English): it then shows the translation. The game
   reads it at start: restart it after each build. `override.cfg` names the files by their absolute path (for a
   Windows game on Linux also as drive `Z:`, for Wine/Proton) and relative to the game folder; if none of them
-  loads, the game shows its own texts. Build again after moving the game. To undo, delete `override.cfg` and
-  `lokingual/`.
+  loads, the game shows its own texts. Build again after moving or updating the game. To undo, delete `override.cfg`
+  and `lokingual/`.
 - A game that already has its own `override.cfg` is not changed (the build stops with a message).
 - Texts that are part of pictures (title logos, tutorial images) and texts a game writes into its scenes without
   Godot's translation stay in the original.

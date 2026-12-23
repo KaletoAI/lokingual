@@ -694,18 +694,21 @@ class RimWorldPlugin(GamePlugin):
         memo: dict = {}
         find = pool.lookup(named, os.path.realpath(mod.path))
         for (typ, dn), d in defs.items():
-            if typ == "Def":
-                # <Def Class="Ns.SomeDef">: RimWorld registers the def under its class, and only a
-                # DefInjected folder named after that class reaches it (there is no DefDatabase<Def>)
-                typ = def_class(d, find) or typ
             found: list = []
-            self._walk(resolve_inheritance(d, find, memo), [], found, None)
+            try:
+                if typ == "Def":
+                    # <Def Class="Ns.SomeDef">: RimWorld registers the def under its class, and only a
+                    # DefInjected folder named after that class reaches it (there is no DefDatabase<Def>)
+                    typ = def_class(d, find) or typ
+                self._walk(resolve_inheritance(d, find, memo), [], found, None)
+                sizes = collections.Counter(k.rpartition(".")[0] for k, _, c in found if c == "list")
+                patch_info = {base: self._raw_list_info(d, dn, base, n) for base, n in sizes.items()}
+            except RecursionError:
+                continue
             extra = {"type": typ, "defName": dn}
             def_label = next((t[:60] for k, t, _ in found if k == "label" and t), "")
             base_head = f"{typ} {dn}"
             labeled_head = f"{base_head}: {def_label}" if def_label else base_head
-            sizes = collections.Counter(k.rpartition(".")[0] for k, _, c in found if c == "list")
-            patch_info = {base: self._raw_list_info(d, dn, base, n) for base, n in sizes.items()}
             for key, text, ctx in found:
                 head = base_head if key == "label" else labeled_head
                 u_extra = dict(extra, context=f"{head}, field {key}")

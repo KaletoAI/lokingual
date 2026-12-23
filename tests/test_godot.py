@@ -772,3 +772,248 @@ def test_elf_with_offsets_out_of_range_falls_back_to_the_trailer(tmp_path):
     struct.pack_into("<HHH", head, 0x3A, 4096, 4096, 1)                # would read a 16 MB table
     exe.write_bytes(bytes(head) + blob + struct.pack("<Q", len(blob)) + b"GDPC")
     assert find_pck_start(str(exe)) == 64
+
+
+# ------------------------------------------------------------------ defect regressions
+def test_locale_validation_and_build_blocks_path_traversal(tmp_path, monkeypatch):
+    import lokingual.plugins.godot as godot_mod
+    from lokingual.plugins.godot.gdres import _LOCALE_RE
+
+    bad_locale = "x/../../../escaped"
+    for loc in (bad_locale, "../escaped", r"en\..\x", "", "en bad", "en.de", "a" * 33, "en\n"):
+        with pytest.raises(GodotFormatError, match="locale"):
+            read_translation(_translation({"A": "Alpha"}, loc))
+    # non-string locale property in RSRC
+    with pytest.raises(GodotFormatError, match="locale"):
+        read_translation(_resource(struct.pack("<III", 0, 3, 7), 1, ["locale"], rtype="Translation"))
+    for ok_loc in ("en", "pt_BR", "pt-br", "sr@latin", "a" * 32):
+        assert read_translation(_translation({"A": "Alpha"}, ok_loc)).locale == ok_loc
+    # omitted locale still defaults to "en"
+    empty_dict = struct.pack("<III", 0, 26, 0)
+    assert read_translation(_resource(empty_dict, 1, ["messages"], rtype="Translation")).locale == "en"
+
+    # Pack with two files sharing a base name and a traversal locale: rejected by read_translation
+    files = {
+        "project.binary": _project({
+            "application/config/name": "Traversal",
+            TRANSLATIONS: ["res://a/texts.translation", "res://b/texts.translation"],
+        }),
+        "a/texts.translation": _translation({"A": "Alpha"}, bad_locale),
+        "b/texts.translation": _translation({"B": "Beta"}, bad_locale),
+    }
+    root = _make_game(tmp_path, embedded=False, files=files)
+    p = GodotPlugin()
+    inst = godot_mod.GameInstall("godot", str(root))
+    with pytest.raises(ValueError, match="no translation files"):
+        _scan(p, inst)
+
+    # Defence in depth in build(): even if _GameData had such a locale on two same-basename groups,
+    # build refuses before creating out_dir or writing anything outside the game folder.
+    monkeypatch.setattr("lokingual.plugins.godot.gdres._LOCALE_RE",
+                        type("AllowAll", (), {"fullmatch": staticmethod(lambda _s: True)})())
+    p2 = GodotPlugin()
+    mods, units = _scan(p2, inst)
+    assert len(mods) == 2
+    monkeypatch.setattr("lokingual.plugins.godot.gdres._LOCALE_RE", _LOCALE_RE)
+    mem = _memory(tmp_path, {"Alpha": "Alfa", "Beta": "Beeta"})
+    with pytest.raises(ValueError, match="Refusing to write outside"):
+        p2.build(inst, units, mods, mem, "de", {})
+    assert not (tmp_path / "escaped.translation").exists()
+    assert not (tmp_path / "escaped.late.translation").exists()
+    assert not (root / OUTPUT_DIR).exists()
+    assert not (root / OVERRIDE_NAME).exists()
+
+    # Symlinked output file pointing outside out_dir is also refused before writing
+    (tmp_path / "normal").mkdir()
+    ok_root = _make_game(tmp_path / "normal", embedded=False)
+    p3 = GodotPlugin()
+    ok_inst = p3.probe(str(ok_root))
+    _build(tmp_path / "normal", p3, ok_inst, {"Hello there.": "Hallo."})
+    outside_target = tmp_path / "outside_victim.translation"
+    (ok_root / OUTPUT_DIR / "texts.en.translation").unlink()
+    os.symlink(str(outside_target), str(ok_root / OUTPUT_DIR / "texts.en.translation"))
+    ok_mods, ok_units = _scan(p3, ok_inst)
+    with pytest.raises(ValueError, match="Refusing to write outside"):
+        p3.build(ok_inst, ok_units, ok_mods, _memory(tmp_path / "normal", {"Hello there.": "Servus."}), "de", {})
+    assert not outside_target.exists()
+
+
+def test_lazy_key_recovery_and_pack_cache(tmp_path, monkeypatch):
+    import lokingual.plugins.godot as godot_mod
+
+    # Game where en & ko share keys/hash_table, while jp has an extra key (different hash_table)
+    jp_extra = {**JP, "MENU_EXTRA": "JP Extra"}
+    files = _game_files()
+    files[f"{TR_DIR}/texts.jp.translation"] = _translation(jp_extra, "jp")
+    files["scenes/menu.gd"] = (SCRIPT + '\t$Other.text = tr("MENU_EXTRA")\n').encode()
+    root = _make_game(tmp_path, embedded=False, files=files)
+
+    p = GodotPlugin()
+    inst = p.probe(str(root))
+    assert inst is not None
+
+    recover_calls = []
+    real_recover = KeyMatcher.recover
+
+    def counting_recover(self, candidates):
+        recover_calls.append(self)
+        return real_recover(self, candidates)
+
+    collect_calls = []
+    real_collect = godot_mod._collect_candidates
+
+    def counting_collect(pck_path):
+        collect_calls.append(pck_path)
+        return real_collect(pck_path)
+
+    monkeypatch.setattr(KeyMatcher, "recover", counting_recover)
+    monkeypatch.setattr(godot_mod, "_collect_candidates", counting_collect)
+
+    # _game() alone does not collect generic candidates or run KeyMatcher
+    data = p._game(inst)
+    assert data.keys == {}
+    assert len(recover_calls) == 0 and len(collect_calls) == 0
+
+    # A second _game() call hits cache without opening or probing the pack
+    monkeypatch.setattr(godot_mod.Pck, "open",
+                        classmethod(lambda cls, path: (_ for _ in ()).throw(AssertionError("Pck.open called"))))
+    monkeypatch.setattr(godot_mod, "find_pck_start",
+                        lambda path: (_ for _ in ()).throw(AssertionError("find_pck_start called")))
+    assert p._game(inst) is data
+    assert p.source_languages(inst) == ["en", "jp", "ko"]
+    monkeypatch.undo()
+
+    # Re-apply counters for scan assertions
+    monkeypatch.setattr(KeyMatcher, "recover", counting_recover)
+    monkeypatch.setattr(godot_mod, "_collect_candidates", counting_collect)
+
+    # Scanning source locale "en": matcher runs ONLY ONCE (not for ko or jp), candidates collected once
+    _mods_en, units_en = _scan(p, inst)
+    assert len(recover_calls) == 1
+    assert len(collect_calls) == 1
+    en_keys = [u.key for u in units_en["texts"]]
+    assert "Text/1a/text" in en_keys and "MENU_START" in en_keys and "Character/77/name" in en_keys
+    assert any(k.startswith("#") for k in en_keys)
+    # Big candidate set is not kept on _GameData
+    assert not hasattr(data, "generic") and not hasattr(data, "candidates")
+
+    # "ko" has identical hash_table to "en": already cached, zero extra matcher or candidate runs
+    _mods_ko, units_ko = _scan(p, inst, {"source_language": "ko"})
+    assert len(recover_calls) == 1
+    assert len(collect_calls) == 1
+    assert [u.key for u in units_ko["texts"]] == en_keys
+
+    # "jp" has a different hash_table: recollects candidates and recovers MENU_EXTRA as before
+    _mods_jp, units_jp = _scan(p, inst, {"source_language": "jp"})
+    assert len(recover_calls) == 2
+    assert len(collect_calls) == 2
+    jp_keys = {u.key for u in units_jp["texts"]}
+    assert "MENU_EXTRA" in jp_keys and set(en_keys).issubset(jp_keys)
+
+    # Plain-only game never collects generic candidates or runs KeyMatcher
+    def s(x):
+        b = x.encode() + b"\0"
+        return struct.pack("<I", len(b)) + b
+    plain_dict = (struct.pack("<II", 0, 26) + struct.pack("<I", 1)
+                  + struct.pack("<I", 5) + s("MENU_START") + struct.pack("<I", 5) + s("Start"))
+    plain_res = _resource(plain_dict, 1, ["messages"], rtype="Translation")
+    (tmp_path / "plain").mkdir()
+    plain_root = _make_game(tmp_path / "plain", embedded=False, files={
+        "project.binary": _project({"application/config/name": "Plain",
+                                    TRANSLATIONS: ["res://texts.en.translation"]}),
+        "texts.en.translation": plain_res,
+        "scenes/menu.gd": SCRIPT.encode(),
+    })
+    recover_calls.clear()
+    collect_calls.clear()
+    p_plain = GodotPlugin()
+    inst_plain = p_plain.probe(str(plain_root))
+    _m, plain_units = _scan(p_plain, inst_plain)
+    assert [(u.key, u.source) for u in plain_units["texts"]] == [("MENU_START", "Start")]
+    assert len(recover_calls) == 0 and len(collect_calls) == 0
+
+
+def _compress_block(mode: int, raw: bytes) -> bytes:
+    if mode == 1:
+        return zlib.compress(raw)
+    if mode == 3:
+        c = zlib.compressobj(wbits=31)
+        return c.compress(raw) + c.flush()
+    try:
+        from compression import zstd
+        return zstd.compress(raw)
+    except ImportError:
+        zstandard = pytest.importorskip("zstandard")
+        return zstandard.ZstdCompressor().compress(raw)
+
+
+@pytest.mark.parametrize("mode", [1, 2, 3])
+def test_uncompress_rscc_rejects_bombs_oversized_totals_and_truncated_streams(mode):
+    from lokingual.plugins.godot.gdres import _MAX_ITEMS
+
+    # Small bomb: 256 KB of zeros inside a block declared with block_size = 4096
+    bomb_block = _compress_block(mode, b"\0" * (256 * 1024))
+    bomb = b"RSCC" + struct.pack("<IIII", mode, 4096, 4096, len(bomb_block)) + bomb_block
+    with pytest.raises(GodotFormatError):
+        uncompress_rscc(bomb)
+
+    # Multi-block sum exceeding declared total (each block <= block_size, sum > total)
+    b4k = _compress_block(mode, b"A" * 4096)
+    over_total = (b"RSCC" + struct.pack("<III", mode, 4096, 5000)
+                  + struct.pack("<2I", len(b4k), len(b4k)) + b4k + b4k)
+    with pytest.raises(GodotFormatError):
+        uncompress_rscc(over_total)
+
+    # Header total exceeding _MAX_ITEMS
+    huge_total = b"RSCC" + struct.pack("<IIII", mode, _MAX_ITEMS + 10, _MAX_ITEMS + 1, 0)
+    with pytest.raises(GodotFormatError):
+        uncompress_rscc(huge_total)
+
+    # Header compressed sizes sum exceeding _MAX_ITEMS
+    huge_sum = b"RSCC" + struct.pack("<IIIII", mode, 4096, 4096, _MAX_ITEMS, 10)
+    with pytest.raises(GodotFormatError):
+        uncompress_rscc(huge_sum)
+
+    # Truncated compressed stream (header block size matches truncated byte length) stays an error
+    valid_comp = _compress_block(mode, b"hello world" * 20)
+    for cut in (1, 2, 5, len(valid_comp) // 2):
+        if cut < len(valid_comp):
+            trunc = valid_comp[:-cut]
+            rscc = b"RSCC" + struct.pack("<IIII", mode, 4096, 11 * 20, len(trunc)) + trunc
+            with pytest.raises(GodotFormatError):
+                uncompress_rscc(rscc)
+
+
+def test_plain_translation_non_string_keys_and_duplicate_key_rejection():
+    def s(x):
+        b = x.encode() + b"\0"
+        return struct.pack("<I", len(b)) + b
+
+    # Dictionary with int key 1 (type 3), String key "1" (type 5), and StringName key "two" (type 44)
+    props_blob = (
+        struct.pack("<II", 0, 26) + struct.pack("<I", 3)
+        + struct.pack("<Ii", 3, 1) + struct.pack("<I", 5) + s("int one")
+        + struct.pack("<I", 5) + s("1") + struct.pack("<I", 5) + s("str one")
+        + struct.pack("<I", 44) + s("two") + struct.pack("<I", 5) + s("zwei")
+    )
+    table = read_translation(_resource(props_blob, 1, ["messages"], rtype="Translation"))
+    assert [(e.key, e.text) for e in table.entries] == [("1", "str one"), ("two", "zwei")]
+    rebuilt = read_translation(write_optimized(table, ["Eins", "Zwei"], "de"))
+    assert _get_message(rebuilt, "1") == "Eins"
+    assert _get_message(rebuilt, "two") == "Zwei"
+
+    with pytest.raises(GodotFormatError, match="duplicate"):
+        generate_tables(["1", "1"])
+    with pytest.raises(GodotFormatError, match="duplicate"):
+        generate_tables(["a", "b", "a"])
+
+
+def test_build_warning_and_docs_mention_moving_or_updating(tmp_path):
+    root = _make_game(tmp_path)
+    p = GodotPlugin()
+    inst = p.probe(str(root))
+    res = _build(tmp_path, p, inst, {"Hello there.": "Hallo."})
+    assert any("Build again after moving or updating the game." in w for w in res.warnings)
+    games_md = (os.path.join(os.path.dirname(os.path.dirname(__file__)), "docs", "GAMES.md"))
+    with open(games_md, encoding="utf-8") as f:
+        assert "Build again after moving or updating the game." in f.read()

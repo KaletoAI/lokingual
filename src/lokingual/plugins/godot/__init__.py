@@ -14,6 +14,7 @@ game's scripts, scenes and Dialogic files only for context (speaker, order, refe
 """
 from __future__ import annotations
 
+import itertools
 import os
 import re
 import shutil
@@ -129,9 +130,9 @@ class _GameData:
     engine: tuple[int, int, int] = (4, 0, 0)   # Godot version the game runs on
 
 
-def _game_pck(folder: str) -> str | None:
-    """The file holding the game's resource pack in ``folder``: ``<name>.pck`` or an executable with
-    an embedded pack."""
+def _open_game_pck(folder: str) -> Pck | None:
+    """Opened resource pack of the game in ``folder``: ``<name>.pck`` or an executable with an
+    embedded pack."""
     try:
         names = sorted(os.listdir(folder))
     except OSError:
@@ -162,11 +163,19 @@ def _game_pck(folder: str) -> str | None:
         if find_pck_start(p) is None:
             continue
         try:
-            if "project.binary" in Pck.open(p).entries:
-                return p
+            pck = Pck.open(p)
+            if "project.binary" in pck.entries:
+                return pck
         except GodotFormatError:
             continue
     return None
+
+
+def _game_pck(folder: str) -> str | None:
+    """The file holding the game's resource pack in ``folder``: ``<name>.pck`` or an executable with
+    an embedded pack."""
+    pck = _open_game_pck(folder)
+    return pck.path if pck is not None else None
 
 
 def _signature(path: str) -> tuple:
@@ -187,8 +196,8 @@ def _gid(stem: str, taken: set[str]) -> str:
     return gid
 
 
-def _read_game(pck_path: str) -> _GameData:
-    pck = Pck.open(pck_path)
+def _read_game(pck_path: str, pck: Pck | None = None) -> _GameData:
+    pck = pck or Pck.open(pck_path)
     if pck.godot_version[0] != 4:
         raise GodotFormatError(f"Godot {pck.godot_version[0]} games are not supported (Godot 4 only)")
     if "project.binary" not in pck.entries:
@@ -223,9 +232,33 @@ def _read_game(pck_path: str) -> _GameData:
         grp.paths[table.locale] = path
         grp.tables[table.locale] = table
 
-    # Candidate keys: Dialogic keys (with line context) and strings from scripts, scenes and data files.
+    # Dialogic timelines and characters (for line context, speaker names and order).
     lines: dict[str, dialogic.DialogicLine] = {}
     characters: dict[str, str] = {}
+    for rel, entry in sorted(pck.entries.items()):
+        ext = rel.rsplit(".", 1)[-1].lower() if "." in rel.rsplit("/", 1)[-1] else ""
+        if entry.encrypted or entry.size > _MAX_CANDIDATE_FILE or ext not in ("dtl", "dch"):
+            continue
+        try:
+            text = pck.read(rel).decode("utf-8", errors="replace")
+        except GodotFormatError:
+            continue
+        if ext == "dtl":
+            name = rel.rsplit("/", 1)[-1][:-4]
+            for line in dialogic.parse_timeline(name, text):
+                for k in line.keys:
+                    lines.setdefault(k, line)
+        else:
+            ck = dialogic.character_keys(text)
+            if ck:
+                characters[rel.rsplit("/", 1)[-1][:-4]] = ck[0]
+    return _GameData(_signature(pck_path), pck_path, title, settings, groups, skipped, {}, lines, characters,
+                     pck.godot_version)
+
+
+def _collect_candidates(pck_path: str) -> set[str]:
+    """Candidate keys from scripts, scenes and data files of ``pck_path``."""
+    pck = Pck.open(pck_path)
     generic: set[str] = set()
     for rel, entry in sorted(pck.entries.items()):
         ext = rel.rsplit(".", 1)[-1].lower() if "." in rel.rsplit("/", 1)[-1] else ""
@@ -237,32 +270,58 @@ def _read_game(pck_path: str) -> _GameData:
             continue
         if ext in _BINARY_EXTS:
             generic |= candidates_from_binary(data)
+        else:
+            generic |= candidates_from_text(data.decode("utf-8", errors="replace"))
+    return generic
+
+
+def _same_keys(a: TranslationTable, b: TranslationTable) -> bool:
+    return (a.kind == b.kind == "optimized"
+            and len(a.entries) == len(b.entries)
+            and a.hash_table == b.hash_table
+            and signed_hash(a.version) == signed_hash(b.version)
+            and all(x.bucket == y.bucket and x.key_hash == y.key_hash
+                    and a.bucket_table[x.bucket + 1] == b.bucket_table[y.bucket + 1]
+                    for x, y in zip(a.entries, b.entries)))
+
+
+def _recover_keys(data: _GameData, grp: _Group, loc: str) -> dict[int, str]:
+    """Entry index -> recovered key for ``(grp, loc)``, computed on first use and cached in ``data``."""
+    cache_key = f"{grp.gid}|{loc}"
+    cached = data.keys.get(cache_key)
+    if cached is not None:
+        return cached
+    table = grp.tables.get(loc)
+    if table is None:
+        return {}
+    if table.kind == "plain" or not table.entries:
+        found = {i: e.key for i, e in enumerate(table.entries) if e.key} if table.kind == "plain" else {}
+        data.keys[cache_key] = found
+        return found
+    char_keys = [f"Character/{tid}/{prop}" for tid in data.characters.values() for prop in ("name", "nicknames")]
+    generic = _collect_candidates(data.pck_path)
+    done: list[tuple[TranslationTable, dict[int, str]]] = []
+    targets = list(data.groups.values()) if grp.gid in data.groups else [*data.groups.values(), grp]
+    for g in targets:
+        t = g.tables.get(loc)
+        if t is None or t.kind != "optimized" or f"{g.gid}|{loc}" in data.keys:
             continue
-        text = data.decode("utf-8", errors="replace")
-        if ext == "dtl":
-            name = rel.rsplit("/", 1)[-1][:-4]
-            for line in dialogic.parse_timeline(name, text):
-                for k in line.keys:
-                    lines.setdefault(k, line)
-        elif ext == "dch":
-            ck = dialogic.character_keys(text)
-            if ck:
-                characters[rel.rsplit("/", 1)[-1][:-4]] = ck[0]
-        generic |= candidates_from_text(text)
-    char_keys = [f"Character/{tid}/{prop}" for tid in characters.values() for prop in ("name", "nicknames")]
-    keys: dict[str, dict[int, str]] = {}
-    for grp in groups.values():
-        for loc, table in grp.tables.items():
-            if table.kind == "plain":
-                keys[f"{grp.gid}|{loc}"] = {i: e.key for i, e in enumerate(table.entries) if e.key}
-                continue
-            km = KeyMatcher(table)
-            found = km.recover(list(lines) + char_keys)
-            for i, k in km.recover(generic).items():
-                found.setdefault(i, k)
-            keys[f"{grp.gid}|{loc}"] = found
-    return _GameData(_signature(pck_path), pck_path, title, settings, groups, skipped, keys, lines, characters,
-                     pck.godot_version)
+        if not t.entries:
+            data.keys[f"{g.gid}|{loc}"] = {}
+            continue
+        prev = next((res for seen_t, res in done if _same_keys(seen_t, t)), None)
+        if prev is not None:
+            data.keys[f"{g.gid}|{loc}"] = dict(prev)
+            continue
+        res = KeyMatcher(t).recover(itertools.chain(data.lines, char_keys, generic))
+        data.keys[f"{g.gid}|{loc}"] = res
+        done.append((t, res))
+        for g2 in targets:
+            for loc2, t2 in g2.tables.items():
+                k2 = f"{g2.gid}|{loc2}"
+                if k2 not in data.keys and _same_keys(t, t2):
+                    data.keys[k2] = dict(res)
+    return data.keys[cache_key]
 
 
 def _is_ours_dir(folder: str) -> bool:
@@ -310,20 +369,33 @@ class GodotPlugin(GamePlugin):
 
     def __init__(self) -> None:
         self._cache: dict[str, _GameData] = {}
+        self._pck_paths: dict[str, str] = {}
         self._settings: dict = {}
 
     def _game(self, install: GameInstall) -> _GameData:
-        pck_path = _game_pck(install.path)
-        if pck_path is None:
+        inst_key = os.path.normpath(install.path)
+        cached_pck = self._pck_paths.get(inst_key)
+        if cached_pck is not None:
+            hit = self._cache.get(cached_pck)
+            sig = _signature(cached_pck)
+            if hit is not None and len(sig) == 3 and hit.signature == sig:
+                return hit
+        pck = _open_game_pck(install.path)
+        if pck is None:
+            self._pck_paths.pop(inst_key, None)
             raise ValueError(f"No Godot game (resource pack) in {install.path}")
+        pck_path = pck.path
         hit = self._cache.get(pck_path)
-        if hit is not None and hit.signature == _signature(pck_path):
+        sig = _signature(pck_path)
+        if hit is not None and len(sig) == 3 and hit.signature == sig:
+            self._pck_paths[inst_key] = pck_path
             return hit
         try:
-            data = _read_game(pck_path)
+            data = _read_game(pck_path, pck)
         except GodotFormatError as e:
             raise ValueError(f"{os.path.basename(pck_path)}: {e}") from e
         self._cache[pck_path] = data
+        self._pck_paths[inst_key] = pck_path
         return data
 
     # ------------------------------------------------------------- detect
@@ -343,11 +415,8 @@ class GodotPlugin(GamePlugin):
                 base = os.path.dirname(base)
             if not os.path.isdir(base):
                 return None
-            pck_path = _game_pck(base)
-            if pck_path is None:
-                return None
-            pck = Pck.open(pck_path)
-            if pck.godot_version[0] != 4 or "project.binary" not in pck.entries:
+            pck = _open_game_pck(base)
+            if pck is None or pck.godot_version[0] != 4:
                 return None
             settings = read_project_binary(pck.read("project.binary"))
         except (OSError, ValueError):
@@ -398,8 +467,7 @@ class GodotPlugin(GamePlugin):
 
     def source_languages(self, install: GameInstall) -> list[str]:
         """Locales the game ships, the default first (the settings dialog preselects the first one)."""
-        data = self._cache.get(_game_pck(install.path) or "")
-        data = data if data is not None else self._game(install)
+        data = self._game(install)
         locales = self._locales(data)
         if not locales:
             return []
@@ -441,7 +509,7 @@ class GodotPlugin(GamePlugin):
         for grp in data.groups.values():
             if src not in grp.tables:
                 continue
-            keys = data.keys.get(f"{grp.gid}|{src}", {})
+            keys = _recover_keys(data, grp, src)
             label = grp.stem.rsplit("/", 1)[-1]
             if any(k.startswith(("Text/", "Choice/")) for k in keys.values()):
                 label = f"Dialogue ({label})"
@@ -493,7 +561,7 @@ class GodotPlugin(GamePlugin):
             table = grp.tables.get(src)
             if table is None:
                 continue
-            keys = data.keys.get(f"{grp.gid}|{src}", {})
+            keys = _recover_keys(data, grp, src)
             by_key = {k: table.entries[i].text for i, k in keys.items()}
             for ident, tid in data.characters.items():
                 name = by_key.get(f"Character/{tid}/name")
@@ -599,6 +667,12 @@ class GodotPlugin(GamePlugin):
                              "source language or a game update?). Scan again, then build.")
         if not files:
             raise ValueError("Nothing is translated yet – nothing to build.")
+        for name in (README_NAME, *files):
+            target = os.path.join(out_dir, name)
+            if (not name or "/" in name or "\\" in name or os.path.islink(target)
+                    or not inside(target, out_dir)
+                    or os.path.realpath(target) == os.path.realpath(out_dir)):
+                raise ValueError(f"Refusing to write outside {out_dir}: {target}")
 
         os.makedirs(long_path(out_dir), exist_ok=True)
         if not os.path.exists(long_path(os.path.join(out_dir, README_NAME))):
@@ -642,7 +716,7 @@ class GodotPlugin(GamePlugin):
         warnings.append(
             f"In the game choose the language {locale_name(src)} – it now shows the {LANGUAGES[lang]} "
             f"translation. The game reads the translation only when it starts: restart it after each build. "
-            f"Build again after moving the game folder. To undo, delete {OVERRIDE_NAME} and the folder '{OUTPUT_DIR}' next to the game."
+            f"Build again after moving or updating the game. To undo, delete {OVERRIDE_NAME} and the folder '{OUTPUT_DIR}' next to the game."
         )
         total = sum(counts.values())
         result_mods = [(mods[m].name if m in mods else m, n) for m, n in counts.items()]
@@ -652,7 +726,7 @@ class GodotPlugin(GamePlugin):
     def _entry_keys(data: _GameData, grp: _Group, src: str) -> list[str]:
         """Unit key of every entry of the source table (as in :meth:`extract`)."""
         table = grp.tables[src]
-        keys = data.keys.get(f"{grp.gid}|{src}", {})
+        keys = _recover_keys(data, grp, src)
         out, seen = [], set()
         for i, e in enumerate(table.entries):
             key = keys.get(i) or f"#{e.key_hash:08x}"
