@@ -8,7 +8,9 @@ correct translation then contains "Tut mir leid" / "ich kann nicht". So refusal 
 - *soft* wording (sorry / tut mir leid, I can't / ich kann nicht …) is exempt when the source
   apologises or negates itself, and is not a refusal when the output otherwise looks like a real
   translation (keeps all of the source's placeholders, plausible length, does not talk about
-  translating, content, policies, AI or guidelines).
+  translating, content, policies, AI or guidelines). An apology alone is a refusal only when
+  nothing else is said ("Hello" -> "Tut mir leid.") or when it goes with a "no" or with talk about
+  the job; "My bad, I dropped the key" -> "Tut mir leid, ich habe den Schlüssel …" is fine.
 """
 from __future__ import annotations
 
@@ -50,10 +52,12 @@ REFUSAL = re.compile("|".join(_STRONG + _HELP + _APOLOGY + _NEGATION), re.IGNORE
 # Sources are not always English (RPG Maker games in Russian, Japanese, …): a correct "ich muss mich
 # entschuldigen" for "нужно извиниться" must not count as a refusal. CJK has no word boundaries.
 SOURCE_APOLOGY = re.compile(
-    r"\b(?:sorry|\w*apolog\w*|regret\w*|afraid|\w*forgiv\w*|pardon|excus\w*"   # also "unapologetic", "inexcusable"
+    r"\b(?:condolence\w*|commiserat\w*|sympath(?:y|ies)|my (?:bad|fault|mistake)|mea culpa|w?oops\w*|too bad"
+    r"|соболезн\w*|beileid\w*|mitgefühl|mein fehler|meine schuld"
+    r"|sorry|\w*apolog\w*|regret\w*|afraid|\w*forgiv\w*|pardon|excus\w*"   # also "unapologetic", "inexcusable"
     r"|\w*извин\w*|прост(?:и|ите)(?:те)?|\w*сожале\w*|жал\w*|\w*оправда\w*|виноват\w*"  # ru
     r"|\w*entschuldig\w*|leid|verzeih\w*|bedauer\w*)\b"                          # de
-    r"|すみません|すまない|ごめん|申し訳|謝|对不起|抱歉|不好意思|道歉",                # ja, zh
+    r"|お悔やみ|ご愁傷|哀悼|节哀|すみません|すまない|ごめん|申し訳|謝|对不起|抱歉|不好意思|道歉",                # ja, zh
     re.IGNORECASE)
 SOURCE_NEGATION = re.compile(
     r"n't\b|\b(?:can ?not|cannot|unable|not|never|no|refuse\w*|decline\w*"
@@ -75,6 +79,13 @@ _APOSTROPHES = str.maketrans({"\u2019": "'", "\u2018": "'", "\u02bc": "'", "\u00
 META_TALK = re.compile(r"\b(?:translat\w*|übersetz\w*|content|Inhalt\w*|polic(?:y|ies)|Richtlinie\w*|"
                        r"guidelines?|AI|KI|assistant|Assistent\w*|request|Anfrage)\b", re.IGNORECASE)
 
+
+# next to an apology: a "no", or a reason why the job is not done
+_ANY_NO = re.compile(r"n't\b|\b(?:not|cannot|unable|unmöglich|nicht|kein\w*|nie(?:mals)?|leider)\b", re.IGNORECASE)
+_OBJECTION = re.compile(r"\b(?:violat\w*|against|comply|inappropriate|verst(?:o|ö)(?:ß|ss)\w*|unangemessen\w*)\b",
+                        re.IGNORECASE)
+_FILLER = re.compile(r"\b(?:das|es|aber|so|sehr|wirklich|but|very|really|that|mich|ich|muss|bitte|please)\b",
+                     re.IGNORECASE)
 
 REFUSAL_MATCH_MAX = 40
 
@@ -109,6 +120,18 @@ def _soft_match(text: str, source: str) -> re.Match[str] | None:
     if m and not (SOURCE_NEGATION.search(source) or NEGATION.search(source)):
         return m
     return None
+
+
+def _harmless_apology(text: str, source: str) -> bool:
+    """The source does not apologise, but the output only words it as an apology: it says something
+    else too, without a "no" (that the source lacks) and without talk about the job."""
+    rest = _FILLER.sub("", APOLOGY.sub("", text))
+    if not re.search(r"\w", rest):
+        return False
+    if _ANY_NO.search(rest) and not (SOURCE_NEGATION.search(source) or NEGATION.search(source)):
+        return False
+    src_meta = {m.lower() for m in META_TALK.findall(source)}
+    return not _OBJECTION.search(rest) and all(m.lower() in src_meta for m in META_TALK.findall(rest))
 
 
 def _soft_hits(text: str, source: str) -> bool:
@@ -147,7 +170,8 @@ def line_problem_reason(source: str, translation: str) -> tuple[str | None, str]
     m = _strong_match(t, source)
     if m is None:
         sm = _soft_match(t, source)
-        if sm is not None and not plausible_translation(source, t):
+        if sm is not None and not plausible_translation(source, t) \
+                and not (APOLOGY.fullmatch(sm.group(0)) and _harmless_apology(t, source)):
             m = sm
     if m is not None:
         words = " ".join(m.group(0).split())

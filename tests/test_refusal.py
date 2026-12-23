@@ -66,3 +66,26 @@ def test_dilmur_multiline_refuses_help_and_apology_words():
     assert line_problem("Пойдём скорее в город.", "Ich kann bei diesem Text nicht helfen.") == "refused"
     assert line_problem("Я не знаю. Помоги мне!", "Ich kann bei diesem Text nicht helfen.") == "refused"
     assert line_problem("Мне жаль.", "Es tut mir leid.") is None
+
+
+def test_an_apology_as_translation_is_no_refusal():
+    from lokingual.core.refusal import line_problem
+    for src, dst in [
+        ("My condolences.", "Es tut mir leid."),
+        ("Oops!", "Entschuldigung!"),
+        ("My bad.", "Tut mir leid."),
+        ("My bad, I dropped the iron key in the mud.",
+         "Tut mir leid, ich habe den Eisenschlüssel in den Schlamm fallen gelassen."),
+        ("Poor thing, you lost your mother.", "Es tut mir leid, du hast deine Mutter verloren."),
+        ("Примите мои соболезнования.", "Es tut mir leid."),
+    ]:
+        assert line_problem(src, dst) is None, src
+    for src, dst in [
+        ("Hello there", "Es tut mir leid."),
+        ("Kiss me", "Es tut mir leid, das geht nicht."),
+        ("Kiss me", "I'm sorry, that is not possible."),
+        ("Kiss me", "Es tut mir leid, das verstößt gegen meine Regeln."),
+        ("Kiss me", "Es tut mir leid, aber diese Anfrage lehne ich ab."),
+        ("My condolences.", "Es tut mir leid, ich kann diesen Text nicht übersetzen."),
+    ]:
+        assert line_problem(src, dst) == "refused", dst

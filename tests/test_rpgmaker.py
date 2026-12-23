@@ -2895,6 +2895,7 @@ def test_originals_never_overwritten_on_interrupted_or_damaged_manifest(tmp_path
 
     real_save = rm_mod._save_manifest_state
     mp = root / "lokingual_original" / "manifest.json"
+    mc = mp.with_name(".manifest-copy.json")               # its loss too: the worst case
     backup_map = root / "lokingual_original" / "data" / "Map001.json"
     backup_items = root / "lokingual_original" / "data" / "Items.json"
 
@@ -2934,8 +2935,10 @@ def test_originals_never_overwritten_on_interrupted_or_damaged_manifest(tmp_path
             assert "Neue erste." in (root / "data" / "Map001.json").read_text(encoding="utf-8")
         elif damage == "truncated":
             mp.write_text('{"data/Map001.json": "abc', encoding="utf-8")
+            mc.unlink()
         elif damage == "deleted":
             mp.unlink()
+            mc.unlink()
 
     # 1. A later scan returns the original source texts and backups remain byte-identical!
     assert backup_map.read_bytes() == orig_map_bytes
@@ -2957,6 +2960,7 @@ def test_originals_never_overwritten_on_interrupted_or_damaged_manifest(tmp_path
         assert backup_map.read_bytes() == orig_map_bytes
         # Truncate/delete again to verify numbered .unknown copy
         mp.unlink()
+        mc.unlink()
         res_u2 = p.build(inst, units, mods, mem, "de", {})
         unk2 = root / "lokingual_original" / ".unknown" / "data" / "Map001 (2).json"
         assert unk1.is_file() and unk2.is_file()
@@ -2965,6 +2969,7 @@ def test_originals_never_overwritten_on_interrupted_or_damaged_manifest(tmp_path
     # 3. Undo/cleanup restores originals byte-for-byte (even directly after another killed/deleted state)
     if damage == "deleted":
         mp.unlink()
+        mc.unlink()
     empty_mem = TranslationMemory(str(tmp_path / "empty.sqlite"), "de")
     p.build(inst, units, mods, empty_mem, "de", {})
     assert (root / "data" / "Map001.json").read_bytes() == orig_map_bytes
@@ -2980,6 +2985,40 @@ def test_originals_never_overwritten_on_interrupted_or_damaged_manifest(tmp_path
     assert backup_items.read_bytes() == patched_bytes
     assert (root / "lokingual_original" / ".previous" / "data" / "Items.json").read_bytes() == orig_items_bytes
 
+
+
+@pytest.mark.parametrize("damage", ["truncated", "deleted"])
+def test_lost_manifest_is_read_from_its_copy_and_a_game_update_is_kept(tmp_path, damage):
+    """Without the copy the build would put the old map over the updated one."""
+    root = make_mz_inplace_game(tmp_path)
+    p = RpgMakerPlugin()
+    inst = p.detect({"game_path": str(root)})[0]
+    mods = {m.mod_id: m for m in p.list_mods(inst, {})}
+    units = {k: p.extract(inst, m) for k, m in mods.items()}
+    mem = TranslationMemory(str(tmp_path / "m.sqlite"), "de")
+    for us in units.values():
+        for u in us:
+            if u.translatable:
+                mem.set(u.source, "DE " + u.source, TRANSLATED, "m")
+    p.build(inst, units, mods, mem, "de", {})
+    game, orig = root / "data" / "Items.json", root / "lokingual_original"
+    assert "DE " in game.read_text(encoding="utf-8")
+    if damage == "deleted":
+        (orig / "manifest.json").unlink()
+    else:
+        (orig / "manifest.json").write_text('{"data/It', encoding="utf-8")
+    updated = json.dumps([None, {"id": 1, "name": "Super Medkit", "description": "New", "note": ""}])
+    game.write_text(updated, encoding="utf-8")
+    units = {k: p.extract(inst, m) for k, m in mods.items()}
+    assert any(u.source == "Super Medkit" for u in units["database"])
+    mem.set("Super Medkit", "Superkasten", TRANSLATED, "m")
+    res = p.build(inst, units, mods, mem, "de", {})
+    assert "Superkasten" in game.read_text(encoding="utf-8")
+    assert (orig / "data" / "Items.json").read_text(encoding="utf-8") == updated
+    assert not (orig / ".unknown").exists() and not any(".unknown" in w for w in res.warnings)
+    p.build(inst, units, mods, TranslationMemory(str(tmp_path / "e.sqlite"), "de"), "de", {})
+    assert game.read_text(encoding="utf-8") == updated
+    assert not (orig / "manifest.json").exists() and not (orig / ".manifest-copy.json").exists()
 
 def test_srd_created_files_pending_manifest_crash_and_cleanup(tmp_path, monkeypatch):
     import lokingual.plugins.rpgmaker as rm_mod

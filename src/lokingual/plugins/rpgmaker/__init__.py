@@ -100,6 +100,7 @@ _SCRIPT_SAMPLE_MESSAGES = 200
 
 ORIG_DIR_NAME = "lokingual_original"
 MANIFEST_NAME = "manifest.json"
+MANIFEST_COPY_NAME = ".manifest-copy.json"      # used when manifest.json is missing or damaged
 
 DB_FILES: tuple[str, ...] = (
     "Actors.json",
@@ -252,17 +253,26 @@ def _manifest_path(root: str) -> str:
     return mp
 
 
+def _manifest_copy_path(manifest_path: str) -> str:
+    return os.path.join(os.path.dirname(manifest_path), MANIFEST_COPY_NAME)
+
+
+def _read_manifest(path: str) -> dict | None:
+    if not os.path.isfile(path) or os.path.islink(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def _load_manifest_state(root: str) -> tuple[dict[str, str], set[str], dict[str, str]]:
     """Return ``(files_sha_map, created_set, pending_sha_map)`` from ``lokingual_original/manifest.json``."""
     mp = _manifest_path(root)
-    if not os.path.isfile(mp) or os.path.islink(mp):
-        return {}, set(), {}
-    try:
-        with open(mp, encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, ValueError):
-        return {}, set(), {}
-    if not isinstance(data, dict):
+    data = _read_manifest(mp) or _read_manifest(_manifest_copy_path(mp))
+    if not data:
         return {}, set(), {}
     raw_created = data.get("created")
     created = (
@@ -327,15 +337,19 @@ def _save_manifest_state(
     orig_root = os.path.join(root, ORIG_DIR_NAME)
     if os.path.lexists(mp) and os.path.islink(mp):
         raise ValueError(f"Refusing to overwrite symlink manifest: {mp}")
+    copy = _manifest_copy_path(mp)
+    if os.path.islink(copy):
+        raise ValueError(f"Refusing to overwrite symlink manifest: {copy}")
     clean_files = {k: v for k, v in files.items() if k not in _MANIFEST_RESERVED}
     clean_created = sorted(x for x in created if x not in _MANIFEST_RESERVED)
     clean_pending = {k: v for k, v in (pending or {}).items() if k not in _MANIFEST_RESERVED}
     if not clean_files and not clean_created and not clean_pending:
-        if os.path.isfile(mp):
-            try:
-                os.unlink(mp)
-            except OSError:
-                pass
+        for path in (copy, mp):
+            if os.path.isfile(path):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
         _prune_empty_dirs(orig_root, orig_root)
         return
     payload: dict = dict(clean_files)
@@ -343,6 +357,8 @@ def _save_manifest_state(
         payload["created"] = clean_created
     if clean_pending:
         payload["pending"] = clean_pending
+    # the copy first: an older copy would not know the newest files and take them for a game update
+    atomic_write_json(copy, payload, indent=2)
     atomic_write_json(mp, payload, indent=2)
 
 

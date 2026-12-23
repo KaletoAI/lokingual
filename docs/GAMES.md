@@ -16,7 +16,8 @@ Set the game folder with `lokingual set-path rpgmaker /path/to/game`.
   other games get their data files replaced (including map popup names from `displayName`). Every changed file
   is kept in `lokingual_original/` inside the game; when a game update replaces a file, the previous backup is
   kept in `lokingual_original/.previous/`, and live files without a manifest entry that differ from the backup
-  are saved to `lokingual_original/.unknown/` before being replaced.
+  are saved to `lokingual_original/.unknown/` before being replaced. The manifest has a copy (`.manifest-copy.json`),
+  so a game update is also recognised when `manifest.json` was lost or damaged.
 - Line breaks: Lokingual breaks message lines itself at the width of the game's own lines (less room next
   to a face portrait) and splits messages that get too long for the window. Settings → game → Word wrap can
   leave this to the game's word-wrap plugin (YEP_MessageCore `<WordWrap>`) or turn it off.

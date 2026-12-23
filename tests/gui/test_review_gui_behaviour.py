@@ -1,11 +1,13 @@
 """Behaviour fixes of the 2026-12 review: jobs that outlive their window, counters, save errors, sorting."""
+import random
 import sqlite3
 import threading
 import time
 
 import pytest
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtCore import QSortFilterProxyModel, Qt
+from PySide6.QtTest import QAbstractItemModelTester
+from PySide6.QtWidgets import QMessageBox, QTableView
 
 from lokingual.core.memory import REVIEWED, TRANSLATED
 from lokingual.core.reuse import ReuseIndex
@@ -221,25 +223,85 @@ def _rows(n=300):
     return out
 
 
-@pytest.mark.parametrize("col", range(len(COLUMNS)))
-@pytest.mark.parametrize("order", [Qt.SortOrder.AscendingOrder, Qt.SortOrder.DescendingOrder])
-def test_ranked_sorting_equals_comparing_row_by_row(qapp, col, order):
-    def shown(ranked):
-        model = ReviewModel(_rows())
-        proxy = ReviewFilter()
-        if not ranked:                         # compares the keys of two rows each time
-            proxy._update_ranks = lambda *_a: None
-        proxy.setSourceModel(model)
-        proxy.sort(col, order)
-        first = [proxy.mapToSource(proxy.index(r, 0)).row() for r in range(proxy.rowCount())]
-        model.update_row(5, source="zzz last", translation="zz", status="reviewed")
-        proxy.set_status("open")
-        proxy.set_status(rw.ALL)
-        keys = [ReviewFilter._sort_key(model.row_dict(proxy.mapToSource(proxy.index(r, 0)).row()), col)
-                for r in range(proxy.rowCount())]
-        assert keys == sorted(keys, reverse=order == Qt.SortOrder.DescendingOrder)
-        return first
-    assert shown(True) == shown(False)
+class QtFilter(QSortFilterProxyModel):
+    """What ReviewFilter was before: Qt's own sorting, as the reference."""
+    def __init__(self, ours):
+        super().__init__()
+        self.ours = ours
+
+    def lessThan(self, a, b):                      # noqa: N802
+        rows, col = self.sourceModel(), a.column()
+        return ReviewFilter._sort_key(rows.row_dict(a.row()), col) < ReviewFilter._sort_key(rows.row_dict(b.row()), col)
+
+    def filterAcceptsRow(self, row, _parent):      # noqa: N802
+        return self.ours.filterAcceptsRow(row)
+
+    def rows(self):
+        return [self.mapToSource(self.index(r, 0)).row() for r in range(self.rowCount())]
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_sorting_and_filtering_equal_qt_and_keep_the_selection(qtbot, seed):
+    rnd = random.Random(seed)
+    model, ours = ReviewModel(_rows(120)), ReviewFilter()
+    QAbstractItemModelTester(ours, QAbstractItemModelTester.FailureReportingMode.Fatal, ours)
+    ours.setSourceModel(model)
+    qt = QtFilter(ours)
+    qt.setSourceModel(model)
+    view = QTableView()
+    qtbot.addWidget(view)
+    view.setModel(ours)
+    for _ in range(150):
+        act = rnd.randrange(6)
+        if act == 0:
+            col, order = rnd.randrange(-1, len(COLUMNS)), rnd.choice(list(Qt.SortOrder))
+            ours.sort(col, order)
+            qt.sort(col, order)
+        elif act == 1:
+            ours.set_status(rnd.choice([rw.ALL, "open", "translated"]))
+            qt.invalidate()
+        elif act == 2:
+            ours.set_text(rnd.choice(["", "text 1", "t3", "nothing at all"]))
+            qt.invalidate()
+        elif act == 3 and ours.rowCount():
+            view.selectRow(rnd.randrange(ours.rowCount()))
+        else:
+            row = rnd.randrange(model.rowCount())
+            kept = {ours.mapToSource(i).row() for i in view.selectionModel().selectedRows()} - {row}
+            model.update_row(row, translation=rnd.choice(["", "T3", "zz", "aa"]),
+                             status=rnd.choice(["open", "translated"]))
+            assert kept <= {ours.mapToSource(i).row() for i in view.selectionModel().selectedRows()}
+        got = [ours.mapToSource(ours.index(r, 0)).row() for r in range(ours.rowCount())]
+        assert sorted(got) == sorted(qt.rows())
+        col = ours._sort_col
+        if col >= 0:
+            keys = [ReviewFilter._sort_key(model.row_dict(r), col) for r in got]
+            assert keys == sorted(keys, reverse=ours._desc)
+            assert keys == [ReviewFilter._sort_key(model.row_dict(r), col) for r in qt.rows()]
+        else:
+            assert got == sorted(got)
+        for r, s in enumerate(got):
+            assert ours.mapFromSource(model.index(s, 1)).row() == r
+
+
+def test_second_sort_keeps_the_first_as_order_within_equal_values(qapp):
+    model, proxy = ReviewModel(_rows()), ReviewFilter()
+    proxy.setSourceModel(model)
+    proxy.sort(rw.COL_SRC_CHARS, Qt.SortOrder.DescendingOrder)
+    proxy.sort(rw.COL_STATUS, Qt.SortOrder.AscendingOrder)
+    rows = [model.row_dict(proxy.mapToSource(proxy.index(r, 0)).row()) for r in range(proxy.rowCount())]
+    assert rows == sorted(rows, key=lambda r: (r["status"], -len(r["source"])))
+
+
+def test_sorting_100k_rows_is_fast(qapp):
+    model, proxy = ReviewModel(_rows(100_000)), ReviewFilter()
+    proxy.setSourceModel(model)
+    view = QTableView()
+    view.setModel(proxy)
+    t = time.perf_counter()
+    proxy.sort(rw.COL_SOURCE, Qt.SortOrder.AscendingOrder)
+    assert time.perf_counter() - t < 1.5
+    assert proxy.rowCount() == 100_000
 
 
 def test_glossary_filter_checks_many_rows_in_a_worker(qtbot, workspace, monkeypatch):

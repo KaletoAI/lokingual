@@ -7,8 +7,8 @@ import os
 import re
 from typing import Any
 
-from PySide6.QtCore import (QAbstractTableModel, QEvent, QItemSelectionModel, QModelIndex, QObject,
-                            QPersistentModelIndex, QSize, QSortFilterProxyModel, Qt, QTimer, Signal)
+from PySide6.QtCore import (QAbstractProxyModel, QAbstractTableModel, QEvent, QItemSelectionModel, QModelIndex, QObject,
+                            QPersistentModelIndex, QSize, Qt, QTimer, Signal)
 from PySide6.QtGui import (QAction, QBrush, QColor, QHelpEvent, QKeyEvent, QKeySequence, QShortcut, QTextLayout,
                            QTextOption)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFormLayout, QFrame, QHBoxLayout,
@@ -137,13 +137,11 @@ class ReviewModel(QAbstractTableModel):
         self._glossary = None                          # core.glossary.Glossary (filter "Glossary")
         self._gloss_cache: dict[tuple[str, str], str] = {}
         self.glossary_pending = False                  # a worker checks the translations: do not check them here
-        self.revision = 0                              # counts changes of the rows (sort ranks of ReviewFilter)
         self.set_rows(rows)
 
     # ---------------------------------------------------------------- data
     def set_rows(self, rows: list[dict]) -> None:
         self.beginResetModel()
-        self.revision += 1
         self._rows = rows
         self._haystack = None
         self._src_haystack = None
@@ -277,7 +275,6 @@ class ReviewModel(QAbstractTableModel):
             changes["dst_chars"] = count_chars(changes["translation"])
         r = self._rows[row]
         r.update(changes)
-        self.revision += 1
         if self._haystack is not None:
             self._haystack[row] = self._hay(r)
         if self._src_haystack is not None:
@@ -454,8 +451,12 @@ def keyword_at(text: str, column: int) -> str | None:
     return None
 
 
-class ReviewFilter(QSortFilterProxyModel):
-    """Status / text / scope / package / model filter on a ReviewModel."""
+class ReviewFilter(QAbstractProxyModel):
+    """Status / text / scope / package / model filter and sorting on a ReviewModel.
+
+    Not a QSortFilterProxyModel: that one calls lessThan() in Python about 900,000 times to sort
+    100,000 rows (3-5 s). Here Python's own sort does it at once. Rows with equal values keep the
+    order they had before (sort by Model, then by Status: the models stay grouped)."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -464,11 +465,14 @@ class ReviewFilter(QSortFilterProxyModel):
         self._model: str | None = ALL_MODELS
         self._src_min: int = 0
         self._src_max: int = 0
-        self._ranks: list[int] | None = None       # source row -> position class in the sorted column
-        self._ranks_for: tuple[int, int] | None = None      # (sort column, model revision) of _ranks
-        self._fast: list[int] | None = None        # _ranks while all rows are sorted or filtered
-        self.setDynamicSortFilter(True)
+        self._sort_col = -1
+        self._desc = False
+        self._keys: list | None = None             # source row -> value in the sorted column
+        self._tie: list[int] = []                  # source row -> position before the last sort
+        self._order: list[int] | None = None       # all source rows, sorted (None = has to be computed)
+        self._map: list[int] = []                  # proxy row -> source row
 
+    # --------------------------------------------------------------- order
     @staticmethod
     def _sort_key(r: dict, col: int):
         if col == COL_SRC_CHARS:
@@ -477,57 +481,190 @@ class ReviewFilter(QSortFilterProxyModel):
             return _dst_chars(r) if r.get("translation") else 0
         return ReviewModel._display(r, col)
 
-    def _update_ranks(self, col: int) -> None:
-        """Rank all rows by the sort column at once: comparing two numbers per lessThan() instead of
-        building two texts (seconds for 100k rows)."""
-        model = self.sourceModel()
-        if col < 0 or not isinstance(model, ReviewModel):
-            self._fast = None
+    def _read_keys(self) -> None:
+        model: ReviewModel = self.sourceModel()  # type: ignore[assignment]
+        self._keys = [self._sort_key(r, self._sort_col) for r in model._rows] if self._sort_col >= 0 else None
+        self._order = None
+
+    def _full_order(self) -> list[int]:
+        if self._order is None:
+            order = sorted(range(len(self._tie)), key=self._tie.__getitem__)
+            if self._keys is not None:
+                order.sort(key=self._keys.__getitem__, reverse=self._desc)       # stable, also in reverse
+            self._order = order
+        return self._order
+
+    def _before(self, a: int, b: int) -> bool:
+        if self._keys is not None:
+            ka, kb = self._keys[a], self._keys[b]
+            if ka != kb:
+                return (ka < kb) != self._desc
+        return self._tie[a] < self._tie[b]
+
+    def _find(self, source_row: int) -> int:
+        """Proxy row of ``source_row``; of the row that follows it when it is filtered out."""
+        lo, hi = 0, len(self._map)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if self._before(self._map[mid], source_row):
+                lo = mid + 1
+            else:
+                hi = mid
+        return lo
+
+    def _shown(self, source_row: int, proxy_row: int) -> bool:
+        return proxy_row < len(self._map) and self._map[proxy_row] == source_row
+
+    def nearest(self, source_row: int | None) -> int:
+        """Proxy row to go on with when ``source_row`` has left the filter (-1 = no rows)."""
+        if source_row is None or not 0 <= source_row < len(self._tie):
+            return 0 if self._map else -1
+        return min(self._find(source_row), len(self._map) - 1)
+
+    def _set_map(self, new: list[int]) -> None:
+        """Show ``new``; the current row and the selection stay with their strings."""
+        self.layoutAboutToBeChanged.emit()
+        old, self._map = self._map, new
+        kept = self.persistentIndexList()
+        if kept:
+            at = {s: p for p, s in enumerate(new)}
+            self.changePersistentIndexList(
+                kept, [self.index(at.get(old[i.row()], -1), i.column()) for i in kept])
+        self.layoutChanged.emit()
+
+    def _filtered(self) -> list[int]:
+        return [s for s in self._full_order() if self.filterAcceptsRow(s)]
+
+    def _refilter(self) -> None:
+        if self.sourceModel() is None:
             return
-        if self._ranks_for != (col, model.revision):
-            keys = [self._sort_key(r, col) for r in model._rows]
-            rank = {k: n for n, k in enumerate(sorted(set(keys)))}
-            self._ranks = [rank[k] for k in keys]
-            self._ranks_for = (col, model.revision)
-        self._fast = self._ranks
+        new = self._filtered()
+        if new != self._map:
+            self._set_map(new)
 
     def sort(self, column: int, order: Qt.SortOrder = Qt.SortOrder.AscendingOrder) -> None:
-        self._update_ranks(column)
-        try:
-            super().sort(column, order)
-        finally:
-            self._fast = None
+        desc = order == Qt.SortOrder.DescendingOrder
+        if (column, desc) == (self._sort_col, self._desc):
+            return
+        before = self._full_order() if column >= 0 else range(len(self._tie))
+        for pos, s in enumerate(before):
+            self._tie[s] = pos
+        self._sort_col, self._desc = column, desc
+        if self.sourceModel() is None:
+            return
+        self._read_keys()
+        shown = set(self._map)
+        self._set_map([s for s in self._full_order() if s in shown])
 
-    def beginFilterChange(self) -> None:           # noqa: N802 (Qt name)
-        super().beginFilterChange()
-        self._update_ranks(self.sortColumn())      # rows that come back are sorted in
+    # -------------------------------------------------------- source model
+    def setSourceModel(self, model) -> None:       # noqa: N802 (Qt name)
+        self.beginResetModel()
+        old = self.sourceModel()
+        if old is not None:
+            old.modelAboutToBeReset.disconnect(self.beginResetModel)
+            old.modelReset.disconnect(self._on_reset)
+            old.dataChanged.disconnect(self._on_data_changed)
+        super().setSourceModel(model)
+        model.modelAboutToBeReset.connect(self.beginResetModel)
+        model.modelReset.connect(self._on_reset)
+        model.dataChanged.connect(self._on_data_changed)
+        self._on_reset()
 
-    def endFilterChange(self, *args) -> None:      # noqa: N802 (Qt name)
-        try:
-            super().endFilterChange(*args)
-        finally:
-            self._fast = None
+    def _on_reset(self) -> None:
+        self._tie = list(range(self.sourceModel().rowCount()))
+        self._read_keys()
+        self._map = self._filtered()
+        self.endResetModel()
 
+    def _on_data_changed(self, top_left, bottom_right, _roles=()) -> None:
+        first, last = top_left.row(), bottom_right.row()
+        if first != last:
+            self._read_keys()
+            self._refilter()
+            if self._map:
+                self.dataChanged.emit(self.index(0, top_left.column()),
+                                      self.index(len(self._map) - 1, bottom_right.column()))
+            return
+        rows, root = self._map, QModelIndex()
+        p = self._find(first)                      # still with the old value
+        was = self._shown(first, p)
+        q = p
+        if self._keys is not None:
+            key = self._sort_key(self.sourceModel().row_dict(first), self._sort_col)
+            if key != self._keys[first]:
+                if was:
+                    rows.pop(p)
+                self._keys[first] = key
+                self._order = None
+                q = self._find(first)
+                if was:
+                    rows.insert(p, first)
+        if not self.filterAcceptsRow(first):
+            if was:
+                self.beginRemoveRows(root, p, p)
+                rows.pop(p)
+                self.endRemoveRows()
+            return
+        if not was:
+            self.beginInsertRows(root, q, q)
+            rows.insert(q, first)
+            self.endInsertRows()
+            return
+        if q != p:
+            self.beginMoveRows(root, p, p, root, q + 1 if q > p else q)
+            rows.insert(q, rows.pop(p))
+            self.endMoveRows()
+        self.dataChanged.emit(self.index(q, top_left.column()), self.index(q, bottom_right.column()))
+
+    # ------------------------------------------------------- Qt interface
+    def rowCount(self, parent=QModelIndex()) -> int:                # noqa: N802 (Qt name)
+        return 0 if parent.isValid() else len(self._map)
+
+    def columnCount(self, parent=QModelIndex()) -> int:             # noqa: N802 (Qt name)
+        return 0 if parent.isValid() else len(COLUMNS)
+
+    def index(self, row: int, column: int, parent=QModelIndex()) -> QModelIndex:
+        if parent.isValid() or not (0 <= row < len(self._map) and 0 <= column < len(COLUMNS)):
+            return QModelIndex()
+        return self.createIndex(row, column)
+
+    def parent(self, index=None):
+        return super().parent() if index is None else QModelIndex()
+
+    def mapToSource(self, index) -> QModelIndex:                    # noqa: N802 (Qt name)
+        if not index.isValid() or index.row() >= len(self._map):
+            return QModelIndex()
+        return self.sourceModel().index(self._map[index.row()], index.column())
+
+    def mapFromSource(self, index) -> QModelIndex:                  # noqa: N802 (Qt name)
+        if not index.isValid() or index.row() >= len(self._tie):
+            return QModelIndex()
+        p = self._find(index.row())
+        return self.index(p, index.column()) if self._shown(index.row(), p) else QModelIndex()
+
+    def headerData(self, section: int, orientation: Qt.Orientation,  # noqa: N802 (Qt name)
+                   role: int = Qt.ItemDataRole.DisplayRole):
+        model = self.sourceModel()                 # the default asks for a cell: no titles without rows
+        return model.headerData(section, orientation, role) if model is not None else None
+
+    # -------------------------------------------------------------- filter
     def set_src_length(self, lo: int | None = None, hi: int | None = None) -> None:
         """Only rows whose ``src_chars`` is within ``[lo, hi]`` (0 / None = unbounded)."""
         clean_lo = lo if isinstance(lo, int) and not isinstance(lo, bool) and lo > 0 else 0
         clean_hi = hi if isinstance(hi, int) and not isinstance(hi, bool) and hi > 0 else 0
         if (clean_lo, clean_hi) == (self._src_min, self._src_max):
             return
-        self.beginFilterChange()
         self._src_min, self._src_max = clean_lo, clean_hi
-        self.endFilterChange()
+        self._refilter()
 
     def set_model(self, model: str | None) -> None:
         """Only rows whose current translation was made by `model` (None = any; "" = no model recorded)."""
-        self.beginFilterChange()
         self._model = model
-        self.endFilterChange()
+        self._refilter()
 
     def set_status(self, status: str) -> None:
-        self.beginFilterChange()
         self._status = status
-        self.endFilterChange()
+        self._refilter()
 
     def set_scope(self, scope: str) -> None:
         clean = scope if scope in (SCOPE_BOTH, SCOPE_SOURCE, SCOPE_TRANSLATION) else SCOPE_BOTH
@@ -535,9 +672,8 @@ class ReviewFilter(QSortFilterProxyModel):
             model = self.sourceModel()
             if isinstance(model, ReviewModel):
                 model._ensure_haystack(clean)
-        self.beginFilterChange()
         self._scope = clean
-        self.endFilterChange()
+        self._refilter()
 
     def set_text(self, text: str) -> None:
         needle = text.strip().lower()
@@ -545,29 +681,14 @@ class ReviewFilter(QSortFilterProxyModel):
             model = self.sourceModel()
             if isinstance(model, ReviewModel):
                 model._ensure_haystack(self._scope)
-        self.beginFilterChange()
         self._text = needle
-        self.endFilterChange()
+        self._refilter()
 
     def set_package(self, package: str, *, literal: bool = False) -> None:
-        self.beginFilterChange()
         self._package = package if literal else ("" if package == ALL_PACKAGES else package)
-        self.endFilterChange()
+        self._refilter()
 
-    def lessThan(
-        self,
-        source_left: QModelIndex | QPersistentModelIndex,
-        source_right: QModelIndex | QPersistentModelIndex,
-    ) -> bool:
-        ranks = self._fast
-        if ranks is not None:
-            return ranks[source_left.row()] < ranks[source_right.row()]
-        col = source_left.column()
-        model: ReviewModel = self.sourceModel()  # type: ignore[assignment]
-        return (self._sort_key(model.row_dict(source_left.row()), col)
-                < self._sort_key(model.row_dict(source_right.row()), col))
-
-    def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex | QPersistentModelIndex) -> bool:
+    def filterAcceptsRow(self, source_row: int, _parent=None) -> bool:     # noqa: N802
         model: ReviewModel = self.sourceModel()  # type: ignore[assignment]
         lo, hi = self._src_min, self._src_max
         if self._status == ALL and not self._package and self._model is None and not lo and not hi:     # search only (fast path)
@@ -1344,7 +1465,7 @@ class ReviewWindow(QWidget):
             self._next_target, self._next_hint = None, 0
         elif self.proxy.rowCount():
             idx = self.table.currentIndex()
-            self.select_proxy_row(idx.row() if idx.isValid() else 0)
+            self.select_proxy_row(idx.row() if idx.isValid() else self.proxy.nearest(self._current))
         else:
             self._set_current_index(-1)
             self._show_row(None)
