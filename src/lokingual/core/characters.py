@@ -44,9 +44,16 @@ def speaker_counts(units: Iterable[TextUnit]) -> list[tuple[str, int]]:
 
 def evidence(names: list[str], units: list[TextUnit]) -> dict[str, list[str]]:
     """name -> up to EVIDENCE_LINES lines: half said by the character, half mentioning it."""
+    if not names:
+        return {}
     said: dict[str, list[str]] = {n: [] for n in names}
     about: dict[str, list[str]] = {n: [] for n in names}
-    pats = {n: re.compile(r"(?<!\w)" + re.escape(n) + r"(?!\w)", re.IGNORECASE) for n in names}
+    unique_names = list(dict.fromkeys(names))
+    pats = {n: re.compile(r"(?<!\w)" + re.escape(n) + r"(?!\w)", re.IGNORECASE) for n in unique_names}
+    ordered = sorted(unique_names, key=len, reverse=True)
+    combined = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(n) for n in ordered) + r")(?!\w)", re.IGNORECASE)
+    hits_cache: dict[str, list[str]] = {}
+    need_about = len(unique_names)
     half = EVIDENCE_LINES // 2
     for u in units:
         text = masking.to_line(" ".join((u.source or "").split()))[:EVIDENCE_LINE_MAX]
@@ -55,9 +62,20 @@ def evidence(names: list[str], units: list[TextUnit]) -> dict[str, list[str]]:
         sp = speaker_of(u)
         if sp in said and len(said[sp]) < half and text not in said[sp]:
             said[sp].append(text)
-        for n, pat in pats.items():
-            if len(about[n]) < EVIDENCE_LINES and n != sp and pat.search(text) and text not in about[n]:
-                about[n].append(text)
+        if need_about == 0:
+            continue
+        m = combined.search(text)
+        while m is not None:
+            hit = m.group(0)
+            matched = hits_cache.get(hit)
+            if matched is None:
+                matched = hits_cache[hit] = [n for n, pat in pats.items() if pat.search(hit)]
+            for n in matched:
+                if len(about[n]) < EVIDENCE_LINES and n != sp and text not in about[n]:
+                    about[n].append(text)
+                    if len(about[n]) == EVIDENCE_LINES:
+                        need_about -= 1
+            m = combined.search(text, m.start() + 1)
     out = {}
     for n in names:
         lines = [f"says: {t}" for t in said[n]]

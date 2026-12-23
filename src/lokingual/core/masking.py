@@ -7,7 +7,13 @@ from collections import Counter
 PLACEHOLDER = re.compile(r"\[[^\[\]\s]+\]|\{[^{}]+\}|\\n|</?(?:color(?:=[^>]*)?|b|i|size(?:=[^>]*)?)>")
 _LONG_PREFIX = re.compile(r"\[([A-Z][A-Z0-9]{2,})_")
 _SHORT_PREFIX = re.compile(r"\[([A-Z])_")
+_CURLY_SHORT_PREFIX = re.compile(r"\{([A-Z])_")
 _UNMASK_PREFIX = re.compile(r"([\[{])([A-Z])_")
+
+
+class _InverseMap(dict):
+    """Inverse prefix map remembering any ``{X_`` prefixes already present in the source."""
+    curly: frozenset[str] = frozenset()
 
 
 def mask(text: str) -> tuple[str, dict[str, str]]:
@@ -22,13 +28,28 @@ def mask(text: str) -> tuple[str, dict[str, str]]:
 
     if _SHORT_PREFIX.search(text):          # text already uses one-letter prefixes – leave it alone
         return text, {}
-    return _LONG_PREFIX.sub(rep, text), {v: k for k, v in mapping.items()}
+    masked = _LONG_PREFIX.sub(rep, text)
+    inv = _InverseMap({v: k for k, v in mapping.items()})
+    curly = frozenset(_CURLY_SHORT_PREFIX.findall(text))
+    if curly:
+        inv.curly = curly
+    return masked, inv
 
 
-def unmask(text: str, inverse: dict[str, str]) -> str:
+def unmask(text: str, inverse: dict[str, str], source: str = "") -> str:
     if not inverse:
         return text
-    return _UNMASK_PREFIX.sub(lambda m: m.group(1) + inverse.get(m.group(2), m.group(2)) + "_", text)
+    kept = getattr(inverse, "curly", frozenset())
+    if source:
+        kept = kept | frozenset(_CURLY_SHORT_PREFIX.findall(source))
+
+    def rep(m: re.Match) -> str:
+        br, ch = m.group(1), m.group(2)
+        if br == "{" and ch in kept:
+            return m.group(0)
+        return br + inverse.get(ch, ch) + "_"
+
+    return _UNMASK_PREFIX.sub(rep, text)
 
 
 def placeholders(text: str) -> set[str]:
@@ -269,10 +290,7 @@ def _edge_runs(source: str) -> tuple[str, list[str], str, list[str]]:
         tok = m.group(0)
         if not _is_control_code(tok):
             break
-        if start_end == 0:
-            if m.start() != 0:
-                break
-        elif source[start_end:m.start()].strip():
+        if source[start_end:m.start()].strip():
             break
         start_codes.append(tok)
         start_end = m.end()
@@ -284,10 +302,7 @@ def _edge_runs(source: str) -> tuple[str, list[str], str, list[str]]:
         tok = m.group(0)
         if not _is_control_code(tok):
             break
-        if end_start == len(source):
-            if m.end() != len(source):
-                break
-        elif source[m.end():end_start].strip():
+        if source[m.end():end_start].strip():
             break
         end_codes.append(tok)
         end_start = m.start()
@@ -302,13 +317,15 @@ def _restore_quotes(source_text: str, translation: str) -> str:
     """The model dropped a leading code together with the quotes around the line ("{fi}«…»" ->
     "…"): put back the source's opening/closing quote marks when the translation has none."""
     src, out = source_text.strip(), translation.strip()
+    lead = translation[:len(translation) - len(translation.lstrip())]
+    trail = translation[len(translation.rstrip()):]
     for op, cl in _QUOTES:
         if src.startswith(op) and src.endswith(cl) and len(src) > 1:
             if not out.startswith(op) and not out.startswith(tuple(q for pair in _QUOTES for q in pair)):
                 out = op + out
             if not out.endswith(cl) and not out.endswith(tuple(q for pair in _QUOTES for q in pair)):
                 out = out + cl
-            return out
+            return lead + out + trail
     return translation
 
 
@@ -337,20 +354,22 @@ def restore_edge_codes(source: str, translation: str) -> str:
         dst_run, dst_codes, _, _ = _edge_runs(out)
         kept = len(dst_codes) if dst_codes == start_codes[:len(dst_codes)] else 0
         rest = start_codes[kept:]
-        lead = PLACEHOLDER.match(out[len(dst_run):] if kept else out)
+        body = out[len(dst_run):] if kept else (out.lstrip() if start_run[0].isspace() else out)
+        lead = PLACEHOLDER.match(body if kept else body.lstrip())
         if rest and _dropped(rest, source, translation) and (
                 lead is None or lead.group(0) in src_codes or "?" in lead.group(0)
                 or _pawn_symbol(lead.group(0))):
-            body = out[len(dst_run):] if kept else out
-            out = start_run + _restore_quotes(source[len(start_run):], body)
+            inner_src = source[len(start_run):len(source) - len(end_run)]
+            out = start_run + _restore_quotes(inner_src, body)
     if end_run and not out.endswith(end_run):
         _, _, dst_run, dst_codes = _edge_runs(out)
         kept = len(dst_codes) if dst_codes and dst_codes == end_codes[len(end_codes) - len(dst_codes):] else 0
         rest = end_codes[:len(end_codes) - kept]
-        body = out[:len(out) - len(dst_run)] if kept else out
+        body = out[:len(out) - len(dst_run)] if kept else (out.rstrip() if end_run[-1].isspace() else out)
+        check_body = body if kept else body.rstrip()
         tail = None
-        for m in PLACEHOLDER.finditer(body):
-            tail = m if m.end() == len(body) else None
+        for m in PLACEHOLDER.finditer(check_body):
+            tail = m if m.end() == len(check_body) else None
         if rest and _dropped(rest, source, translation) and (
                 tail is None or tail.group(0) in src_codes or "?" in tail.group(0)
                 or _pawn_symbol(tail.group(0))):
@@ -358,22 +377,61 @@ def restore_edge_codes(source: str, translation: str) -> str:
     return out
 
 
+def restore_edge_whitespace(source: str, translation: str) -> str:
+    """Give ``translation`` exactly the leading and trailing whitespace runs of ``source``
+    (only if both have non-whitespace content)."""
+    if not source.strip() or not translation.strip():
+        return translation
+    lead = source[:len(source) - len(source.lstrip())]
+    trail = source[len(source.rstrip()):]
+    return lead + translation.strip() + trail
+
+
 # A real line break is sent as <br> – NOT as \n, because RimWorld texts also contain a literal
 # backslash-n (an escaped line break) that must come back unchanged.
 LINE_BREAK = "<br>"
+ALT_LINE_BREAK = "{br}"
 _LINE_SEPS = ("\n", "\u2028", "\u2029", "\x85")
 _BR = re.compile(r"<br\s*/?>", re.IGNORECASE)
 
 
+def _line_break_token(text: str) -> str:
+    if not _BR.search(text):
+        return LINE_BREAK
+    tok = ALT_LINE_BREAK
+    low = text.lower()
+    n = 2
+    while tok.lower() in low:
+        tok = f"{{br{n}}}"
+        n += 1
+    return tok
+
+
+def _newline_of(original: str) -> str:
+    if "\r\n" in original:
+        rest = original.replace("\r\n", "")
+        if not any(c in rest for c in ("\n", "\r", "\u2028", "\u2029", "\x85")):
+            return "\r\n"
+    return "\n"
+
+
 def to_line(text: str) -> str:
-    return (text.replace("\r", "")
-            .replace("\n", LINE_BREAK)
-            .replace("\u2028", LINE_BREAK)
-            .replace("\u2029", LINE_BREAK)
-            .replace("\x85", LINE_BREAK)
+    tok = _line_break_token(text)
+    return (text.replace("\r\n", "\n")
+            .replace("\r", "")
+            .replace("\n", tok)
+            .replace("\u2028", tok)
+            .replace("\u2029", tok)
+            .replace("\x85", tok)
             .replace("\t", " "))
 
 
 def from_line(line: str, original: str) -> str:
-    """Undo to_line: <br> back to real line breaks (only if the original had any)."""
-    return _BR.sub("\n", line) if any(c in original for c in _LINE_SEPS) else line
+    """Undo to_line: line-break token back to real line breaks (only if the original had any)."""
+    if not any(c in original for c in _LINE_SEPS):
+        return line
+    sep = _newline_of(original)
+    tok = _line_break_token(original)
+    if tok == LINE_BREAK:
+        return _BR.sub(lambda _: sep, line)
+    return re.sub(re.escape(tok), lambda _: sep, line, flags=re.IGNORECASE)

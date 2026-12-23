@@ -1,6 +1,8 @@
 """LLM providers. Only stdlib; OpenAI-compatible chat completions for now."""
 from __future__ import annotations
 
+import datetime
+import email.utils
 import http.client
 import json
 import math
@@ -38,13 +40,34 @@ def _redact(text: str, api_key: str = "") -> str:
     if not text:
         return text
     out = str(text)
-    if api_key:
+    if api_key and len(api_key) >= 8:
         out = out.replace(api_key, "[REDACTED]")
     out = _BEARER_RE.sub("Bearer [REDACTED]", out)
     out = _X_API_KEY_RE.sub(r"\1[REDACTED]", out)
     out = _SK_KEY_RE.sub("[REDACTED]", out)
     out = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", out)
     return out
+
+
+def _is_ctl(ch: str) -> bool:
+    o = ord(ch)
+    return o < 0x20 or 0x7F <= o <= 0x9F
+
+
+def _clean_api_key(api_key: str) -> str:
+    """Strip edge whitespace/control chars; reject interior control chars without echoing the key."""
+    if not api_key:
+        return ""
+    s = str(api_key)
+    i, j = 0, len(s)
+    while i < j and (s[i].isspace() or _is_ctl(s[i])):
+        i += 1
+    while j > i and (s[j - 1].isspace() or _is_ctl(s[j - 1])):
+        j -= 1
+    s = s[i:j]
+    if any(_is_ctl(ch) for ch in s):
+        raise AuthError("the API key contains invalid characters")
+    return s
 
 
 class ProviderError(Exception):
@@ -60,18 +83,112 @@ class ContentBlocked(ProviderError):
     Treated like a refusal of the texts in the request."""
 
 
-_POLICY = ("policy", "safety", "content_filter", "content filter", "moderation", "flagged")
+_POLICY_CODES = frozenset({
+    "content_filter",
+    "content_policy_violation",
+    "content_policy",
+    "policy_violation",
+    "responsibleaipolicyviolation",
+    "moderation_blocked",
+    "content_moderation",
+    "invalid_prompt",
+    "safety",
+    "prohibited_content",
+})
+_POLICY_PHRASES = (
+    "content policy",
+    "content management policy",
+    "content_filter",
+    "content filter",
+    "usage policy",
+    "usage policies",
+    "flagged as",
+    "was flagged",
+    "blocked by",
+    "safety system",
+)
+_POLICY_NOT_PHRASES = (
+    "unknown name",
+    "unknown field",
+    "unknown parameter",
+    "unrecognized",
+    "invalid field",
+    "unsupported parameter",
+)
+
+
+def _policy_code_hit(obj: dict) -> bool:
+    err = obj.get("error") if isinstance(obj.get("error"), dict) else {}
+    meta = err.get("metadata") if isinstance(err.get("metadata"), dict) else None
+    if meta is not None and (meta.get("reasons") is not None or meta.get("flagged_input") is not None):
+        return True
+    candidates = [
+        err.get("code"), err.get("type"), err.get("status"),
+        obj.get("code"), obj.get("type"), obj.get("status"),
+    ]
+    for container in (err, obj):
+        inner = container.get("innererror")
+        while isinstance(inner, dict):
+            candidates.append(inner.get("code"))
+            inner = inner.get("innererror")
+    for val in candidates:
+        if isinstance(val, str) and val.strip().lower() in _POLICY_CODES:
+            return True
+    return False
 
 
 def _is_policy_block(status: int, body: str) -> bool:
-    if status not in (400, 403, 422, 451):
+    if status == 451:
+        return True
+    if status not in (400, 403, 422):
         return False
-    low = body.lower()
-    return any(word in low for word in _POLICY)
+    parsed = None
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        pass
+    if isinstance(parsed, dict):
+        if _policy_code_hit(parsed):
+            return True
+        msgs: list[str] = []
+        err = parsed.get("error")
+        if isinstance(err, dict):
+            if isinstance(err.get("message"), str):
+                msgs.append(err["message"])
+            inner = err.get("innererror")
+            if isinstance(inner, dict) and isinstance(inner.get("message"), str):
+                msgs.append(inner["message"])
+        elif isinstance(err, str):
+            msgs.append(err)
+        for k in ("message", "detail"):
+            if isinstance(parsed.get(k), str):
+                msgs.append(parsed[k])
+        msg_text = "\n".join(msgs) if msgs else body
+    else:
+        msg_text = body
+    low_msg = msg_text.lower()
+    low_body = body.lower()
+    if any(p in low_msg or p in low_body for p in _POLICY_NOT_PHRASES):
+        return False
+    return any(p in low_msg for p in _POLICY_PHRASES)
 
 
 class BadRequest(ProviderError):
-    pass
+    def __init__(self, message: str = "", status: int | None = None, detail: str | None = None):
+        super().__init__(message)
+        self.status = status
+        self.detail = detail
+
+
+_TRANSIENT_STATUSES = frozenset({408, 409, 425, 429, 500, 502, 503, 504, 529})
+
+
+class TransientError(ProviderError):
+    def __init__(self, message: str = "", retry_after: float | None = None,
+                 status: int | None = None):
+        super().__init__(message)
+        self.retry_after = retry_after
+        self.status = status
 
 
 @dataclass
@@ -81,6 +198,7 @@ class Usage:
     reasoning_tokens: int = 0          # part of completion_tokens spent on hidden "thinking"
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
+    truncated: bool = False
 
 
 @dataclass
@@ -346,7 +464,42 @@ def _error_detail(raw_text: str) -> str:
         err = parsed.get("error")
         if isinstance(err, dict) and isinstance(err.get("message"), str) and err["message"].strip():
             return err["message"].strip()
+        if isinstance(err, str) and err.strip():
+            return err.strip()
+        for k in ("message", "detail"):
+            if isinstance(parsed.get(k), str) and parsed[k].strip():
+                return parsed[k].strip()
     return raw_text
+
+
+def _parse_retry_after(headers, now: float | None = None) -> float | None:
+    if headers is None:
+        return None
+    raw = None
+    if isinstance(headers, dict):
+        for k, v in headers.items():
+            if isinstance(k, str) and k.lower() == "retry-after":
+                raw = v
+                break
+    elif hasattr(headers, "get"):
+        raw = headers.get("Retry-After")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    s = raw.strip()
+    try:
+        val = float(s)
+    except ValueError:
+        val = None
+    if val is not None:
+        return max(0.0, val) if math.isfinite(val) else None
+    try:
+        dt = email.utils.parsedate_to_datetime(s)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    ref = time.time() if now is None else now
+    return max(0.0, dt.timestamp() - ref)
 
 
 def _send_json(opener: urllib.request.OpenerDirector, base_url: str, path: str, body: dict | None,
@@ -359,9 +512,17 @@ def _send_json(opener: urllib.request.OpenerDirector, base_url: str, path: str, 
         headers["Content-Type"] = "application/json"
     if extra_headers:
         headers.update(extra_headers)
+    full_url = base_url + path
     try:
-        req = urllib.request.Request(base_url + path, headers=headers,
+        parts = urlsplit(full_url)
+        _ = parts.port
+        req = urllib.request.Request(full_url,
                                      data=None if body is None else json.dumps(body).encode())
+    except (http.client.InvalidURL, ValueError) as e:
+        raise ProviderError(_redact(f"invalid URL {base_url!r}: {e}", api_key)) from None
+    try:
+        for k, v in headers.items():
+            req.add_header(k, v)
         if secret_header is not None:
             req.add_unredirected_header(secret_header[0], secret_header[1])
         with opener.open(req, timeout=timeout) as r:
@@ -375,6 +536,7 @@ def _send_json(opener: urllib.request.OpenerDirector, base_url: str, path: str, 
             except Exception:
                 pass
         full = err_bytes.decode("utf-8", "replace")
+        detail = _redact(_error_detail(full), api_key).strip()[:300] or f"HTTP {e.code}"
         msg = _redact(_error_detail(full) if json_error_message else full, api_key)[:300]
         if _is_policy_block(e.code, full):
             raise ContentBlocked(_redact(f"blocked by the provider's content policy ({e.code}): {msg}", api_key)) from None
@@ -386,17 +548,25 @@ def _send_json(opener: urllib.request.OpenerDirector, base_url: str, path: str, 
                     f"request rejected (404) – the URL probably needs /v1 at the end "
                     f"(e.g. http://host:port/v1); check model/URL: {msg}",
                     api_key,
-                )) from None
-            raise BadRequest(_redact(f"request rejected ({e.code}) – check model/URL: {msg}", api_key)) from None
+                ), status=e.code, detail=detail) from None
+            raise BadRequest(_redact(f"request rejected ({e.code}) – check model/URL: {msg}", api_key),
+                             status=e.code, detail=detail) from None
+        if e.code in _TRANSIENT_STATUSES:
+            raise TransientError(_redact(f"HTTP {e.code}: {msg}", api_key),
+                                 retry_after=_parse_retry_after(e.headers), status=e.code) from None
         raise ProviderError(_redact(f"HTTP {e.code}: {msg}", api_key)) from None
     except ProviderError as e:
-        raise type(e)(_redact(str(e), api_key)) from None
+        re_err = type(e)(_redact(str(e), api_key))
+        re_err.__dict__.update(e.__dict__)
+        raise re_err from None
     except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
-        raise ProviderError(_redact(f"connection failed: {e}", api_key)) from None
-    except (http.client.InvalidURL, ValueError) as e:      # e.g. a space in the host, bad port
+        raise TransientError(_redact(f"connection failed: {e}", api_key)) from None
+    except http.client.InvalidURL as e:                    # e.g. a space in the host
         raise ProviderError(_redact(f"invalid URL {base_url!r}: {e}", api_key)) from None
+    except ValueError:                                     # invalid header name/value: never echo the text
+        raise ProviderError("invalid HTTP header") from None
     except (http.client.HTTPException, OSError) as e:      # broken/incomplete HTTP response
-        raise ProviderError(_redact(f"connection failed: {e}", api_key)) from None
+        raise TransientError(_redact(f"connection failed: {e}", api_key)) from None
     if len(raw) > MAX_RESPONSE_BYTES:
         raise ProviderError("response too large")
     try:
@@ -505,13 +675,70 @@ def attach_run(client, should_stop: Callable[[], bool] | None, log: Callable[[st
         f"  waiting {math.ceil(sec)} s for the provider's request limit ({per_minute} per minute)"))
 
 
+_REASONING_PART_TYPES = frozenset({"thinking", "redacted_thinking", "reasoning", "reasoning_text", "thought"})
+
+
+def _raise_body_error(data: dict, api_key: str) -> None:
+    """Classify an HTTP 200 JSON body that reports an ``error`` instead of choices."""
+    err = data.get("error")
+    raw_code = err.get("code") if isinstance(err, dict) else None
+    status = raw_code if isinstance(raw_code, int) and not isinstance(raw_code, bool) else None
+    if isinstance(err, dict) and isinstance(err.get("message"), str) and err["message"].strip():
+        msg = _redact(err["message"].strip(), api_key)[:300]
+    elif isinstance(err, str) and err.strip():
+        msg = _redact(err.strip(), api_key)[:300]
+    else:
+        msg = _redact(json.dumps(err), api_key)[:300]
+    raw_json = json.dumps(data)
+    policy_status = status if status is not None else 400
+    if policy_status in (400, 403, 422, 451) and _is_policy_block(policy_status, raw_json):
+        tag = f" ({status})" if status is not None else ""
+        raise ContentBlocked(_redact(f"blocked by the provider's content policy{tag}: {msg}", api_key))
+    if status in (401, 403):
+        raise AuthError(_redact(f"access denied ({status}): {msg}", api_key))
+    if status is not None and (status in _TRANSIENT_STATUSES or 500 <= status < 600):
+        raise TransientError(_redact(f"HTTP {status}: {msg}", api_key), status=status)
+    raise ProviderError(_redact(f"HTTP {status}: {msg}" if status is not None else msg, api_key))
+
+
+def _extract_message_content(raw_content, data, api_key: str) -> str:
+    if raw_content is None:
+        return ""
+    if isinstance(raw_content, str):
+        return raw_content
+    if isinstance(raw_content, list):
+        parts: list[str] = []
+        for item in raw_content:
+            if not isinstance(item, dict):
+                raise ProviderError(
+                    _redact(f"unexpected response: {_redact(str(data), api_key)[:200]}", api_key)
+                )
+            ptype = item.get("type")
+            if ptype in ("text", "output_text"):
+                t = item.get("text")
+                if not isinstance(t, str):
+                    raise ProviderError(
+                        _redact(f"unexpected response: {_redact(str(data), api_key)[:200]}", api_key)
+                    )
+                parts.append(t)
+            elif ptype in _REASONING_PART_TYPES:
+                continue
+            else:
+                raise ProviderError(
+                    _redact(f"unexpected response: {_redact(str(data), api_key)[:200]}", api_key)
+                )
+        return "".join(parts)
+    raise ProviderError(_redact(f"unexpected response: {_redact(str(data), api_key)[:200]}", api_key))
+
+
 class OpenAICompatible(_Limited):
     """Works with OpenAI, LiteLLM proxies, Ollama, LM Studio, koboldcpp, vLLM …"""
 
     def __init__(self, base_url: str, api_key: str = "", temperature: float | None = DEFAULT_TEMPERATURE,
                  timeout: int = 900, extra_body: dict | None = None, prompt_suffix: str = ""):
-        self.api_key, self.temperature, self.timeout = api_key, temperature, timeout
-        self.base_url = _validate_base_url(base_url, api_key)
+        self.api_key = _clean_api_key(api_key)
+        self.temperature, self.timeout = temperature, timeout
+        self.base_url = _validate_base_url(base_url, self.api_key)
         self.extra_body = dict(extra_body or {})   # e.g. {"thinking": {"type": "disabled"}} to switch reasoning off
         self.prompt_suffix = prompt_suffix or ""   # e.g. "/no_think", appended to the user message
         self._opener = _build_opener()
@@ -542,14 +769,32 @@ class OpenAICompatible(_Limited):
             {"role": "user", "content": user + ("\n" + self.prompt_suffix if self.prompt_suffix else "")},
         ]
         data = self._request("/chat/completions", body, timeout=self.timeout)
+        if isinstance(data, dict) and not data.get("choices") and data.get("error"):
+            _raise_body_error(data, self.api_key)
         try:
-            text = data["choices"][0]["message"]["content"] or ""
+            choice = data["choices"][0]
+            if not isinstance(choice, dict):
+                raise TypeError
+            finish_reason = choice.get("finish_reason")
+            if isinstance(finish_reason, str) and finish_reason.lower() == "content_filter":
+                raise ContentBlocked("blocked by the provider's content policy (finish_reason: content_filter)")
+            msg_obj = choice["message"]
+            if not isinstance(msg_obj, dict) or "content" not in msg_obj:
+                raise KeyError("content")
+            raw_content = msg_obj["content"]
+        except ContentBlocked:
+            raise
         except (KeyError, IndexError, TypeError):
             raise ProviderError(_redact(f"unexpected response: {_redact(str(data), self.api_key)[:200]}", self.api_key)) from None
+        text = _extract_message_content(raw_content, data, self.api_key)
         u = data.get("usage") or {}
         details = u.get("completion_tokens_details") or {}
-        return text, Usage(u.get("prompt_tokens", 0) or 0, u.get("completion_tokens", 0) or 0,
-                           details.get("reasoning_tokens", 0) or 0)
+        return text, Usage(
+            u.get("prompt_tokens", 0) or 0,
+            u.get("completion_tokens", 0) or 0,
+            details.get("reasoning_tokens", 0) or 0,
+            truncated=(finish_reason == "length"),
+        )
 
     def list_model_infos(self, timeout: int = 20) -> list[ModelInfo]:
         """Models offered by the server (GET {base_url}/models), sorted and unique by id, with prices
@@ -590,8 +835,9 @@ class AnthropicMessages(_Limited):
     def __init__(self, base_url: str = "https://api.anthropic.com", api_key: str = "",
                  max_tokens: int = ANTHROPIC_MAX_TOKENS, timeout: int = 900,
                  extra_body: dict | None = None, prompt_suffix: str = ""):
-        self.api_key, self.max_tokens, self.timeout = api_key, max_tokens, timeout
-        validated = _validate_base_url(base_url, api_key)
+        self.api_key = _clean_api_key(api_key)
+        self.max_tokens, self.timeout = max_tokens, timeout
+        validated = _validate_base_url(base_url, self.api_key)
         if urlsplit(validated).path.endswith("/v1"):
             validated = validated[:-3].rstrip("/")
         self.base_url = validated
@@ -634,6 +880,8 @@ class AnthropicMessages(_Limited):
             raise ContentBlocked(_redact(f"refused by Claude ({why})", self.api_key))
         blocks = data.get("content")
         if not isinstance(blocks, list):
+            if data.get("error"):
+                _raise_body_error(data, self.api_key)
             raise ProviderError(_redact(f"unexpected response: {_redact(str(data), self.api_key)[:200]}", self.api_key))
         texts: list[str] = []
         for block in blocks:
@@ -646,12 +894,14 @@ class AnthropicMessages(_Limited):
         out_tok = int(u.get("output_tokens", 0) or 0)
         cache_write = int(u.get("cache_creation_input_tokens", 0) or 0)
         cache_read = int(u.get("cache_read_input_tokens", 0) or 0)
+        truncated = data.get("stop_reason") in ("max_tokens", "model_context_window_exceeded")
         return "".join(texts), Usage(
             prompt_tokens=in_tok + cache_write + cache_read,
             completion_tokens=out_tok,
             reasoning_tokens=0,
             cache_read_tokens=cache_read,
             cache_write_tokens=cache_write,
+            truncated=truncated,
         )
 
     def list_model_infos(self, timeout: int = 20) -> list[ModelInfo]:

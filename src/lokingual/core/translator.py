@@ -4,18 +4,21 @@
 and CLI always pass exactly one model (one provider = one model, no automatic fallback)."""
 from __future__ import annotations
 
+import json
 import math
+import queue
 import re
 import threading
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+import time
+from concurrent.futures import FIRST_COMPLETED, Future, wait
 from dataclasses import dataclass, field
 from itertools import groupby
 from typing import Callable
 
 from . import masking, refusal
 from .length import count_chars, is_too_long
-from .llm import (AuthError, BadRequest, ContentBlocked, OpenAICompatible, ProviderError, RunStopped, Usage,
-                  attach_run)
+from .llm import (AuthError, BadRequest, ContentBlocked, OpenAICompatible, ProviderError, RunStopped,
+                  TransientError, Usage, attach_run)
 from .memory import BLOCKED_PREFIX, FAILED, REFUSED, TRANSLATED, Selection, TranslationMemory
 from .rules import RuleIndex
 from .units import text_hash
@@ -63,11 +66,19 @@ CONTEXT_MAX_SOURCE = 40        # max source length (chars) that receives per-tex
 CONTEXT_LINE_MAX = 160         # max chars per context line
 MAX_TEXT_CONTEXTS = 2          # max distinct context / reference lines per source text
 REFERENCE_LINE_MAX = 200       # max chars per reference line
+MAX_BATCH_TEXTS = 400          # max source texts per batch
 MAX_FAIL_LOG = 5               # max failure lines appended after the run summary
 FAIL_SOURCE_PREVIEW = 60       # max chars of source preview in a failure log line
 REASON_NO_LINE = "no translation line in the answer"
+REASON_TRUNCATED = "answer cut off (output limit)"
 REASON_BATCH_REFUSED = "the whole answer was a refusal"
 REASON_BLOCKED = "blocked by the provider's content policy"
+RETRY_STATUSES = frozenset({429, 503, 529})
+RETRY_DELAYS = (5.0, 15.0, 45.0)
+RETRY_MAX_DELAY = 120.0
+RETRY_STEP = 0.5
+MAX_BAD_SPLITS = 3
+MAX_SKIPPED_BATCHES = 5
 _ID_LETTERS = "abcdefghijkmnpqrstuvwxyz"
 _ID_DIGITS = "23456789"
 _ID_SPACE = len(_ID_LETTERS) * len(_ID_DIGITS) * len(_ID_LETTERS)
@@ -145,27 +156,170 @@ def batch_payload(batch: "Batch", rules, memory, similar=None, target: str = "",
                          gloss)
 
 
+_RETRY_STATUS_RE = re.compile(r"(?<!:)\b(?:429|503|529)\b")
+_BAD_REQ_PREFIX_RE = re.compile(r"^request rejected \(\d+\)[^:]*:\s*")
+_THINK_TAG_RE = re.compile(r"</?think(?:ing)?\b[^>]*>", re.IGNORECASE)
+_THINK_CLOSED_RE = re.compile(r"<(think|thinking)\b[^>]*>.*?</\1\s*>", re.DOTALL | re.IGNORECASE)
+_THINK_UNCLOSED_START_RE = re.compile(r"^\s*<(think|thinking)\b[^>]*>.*\Z", re.DOTALL | re.IGNORECASE)
+
+
+def _sleep(seconds: float) -> None:
+    time.sleep(seconds)
+
+
+def _is_retryable_transient(err: BaseException) -> bool:
+    if not isinstance(err, TransientError):
+        return False
+    if err.status is not None:
+        return err.status in RETRY_STATUSES
+    return bool(_RETRY_STATUS_RE.search(str(err)))
+
+
+def _retry_delay(err: TransientError, attempt: int) -> float:
+    if err.retry_after is not None and math.isfinite(err.retry_after):
+        return min(max(0.0, float(err.retry_after)), RETRY_MAX_DELAY)
+    return RETRY_DELAYS[attempt]
+
+
+def _wait_retry(delay: float, should_stop: Callable[[], bool]) -> bool:
+    remaining = max(0.0, delay)
+    while remaining > 0:
+        if should_stop():
+            return False
+        step = min(remaining, RETRY_STEP)
+        _sleep(step)
+        remaining = round(remaining - step, 6)
+    return not should_stop()
+
+
+def _chat_with_retry(provider, model: str, system: str, payload: str,
+                     log: Callable[[str], None], should_stop: Callable[[], bool]) -> tuple[str, Usage]:
+    attempt = 0
+    while True:
+        try:
+            return provider.chat(model, system, payload)
+        except TransientError as e:
+            if not _is_retryable_transient(e) or attempt >= len(RETRY_DELAYS):
+                raise
+            if should_stop():
+                raise RunStopped("stopped while waiting to retry") from None
+            delay = _retry_delay(e, attempt)
+            log(f"  waiting {math.ceil(delay)} s before retry {attempt + 1}/{len(RETRY_DELAYS)} ({e})")
+            if not _wait_retry(delay, should_stop):
+                raise RunStopped("stopped while waiting to retry") from None
+            attempt += 1
+
+
+def _bad_request_reason(err: Exception) -> str:
+    detail = getattr(err, "detail", None)
+    if isinstance(detail, str) and detail.strip():
+        return detail.strip()[:300]
+    raw = _BAD_REQ_PREFIX_RE.sub("", str(err)).strip()
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict):
+        e = parsed.get("error")
+        if isinstance(e, dict) and isinstance(e.get("message"), str) and e["message"].strip():
+            return e["message"].strip()[:300]
+        if isinstance(e, str) and e.strip():
+            return e.strip()[:300]
+        for k in ("message", "detail"):
+            if isinstance(parsed.get(k), str) and parsed[k].strip():
+                return parsed[k].strip()[:300]
+    return (raw or str(err).strip() or "request rejected")[:300]
+
+
+def _strip_thinking(response: str, sources: list[str]) -> str:
+    if any(_THINK_TAG_RE.search(s) for s in sources):
+        return response
+    if _THINK_CLOSED_RE.search(response):
+        return _THINK_CLOSED_RE.sub("", response)
+    if _THINK_UNCLOSED_START_RE.match(response):
+        return ""
+    return response
+
+
+class _DaemonPool:
+    """Executor backed by daemon threads so Ctrl-C never hangs in concurrent.futures' atexit join."""
+
+    def __init__(self, max_workers: int):
+        self._queue: queue.Queue[tuple[Future, Callable, tuple] | None] = queue.Queue()
+        self._threads: list[threading.Thread] = []
+        self._closed = False
+        for i in range(max_workers):
+            t = threading.Thread(target=self._worker, name=f"lokingual-worker-{i}", daemon=True)
+            t.start()
+            self._threads.append(t)
+
+    def _worker(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            fut, fn, args = item
+            if not fut.set_running_or_notify_cancel():
+                continue
+            try:
+                res = fn(*args)
+            except BaseException as exc:
+                fut.set_exception(exc)
+            else:
+                fut.set_result(res)
+
+    def submit(self, fn: Callable, *args) -> Future:
+        if self._closed:
+            raise RuntimeError("cannot schedule new futures after shutdown")
+        fut: Future = Future()
+        self._queue.put((fut, fn, args))
+        return fut
+
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        self._closed = True
+        if cancel_futures:
+            while True:
+                try:
+                    item = self._queue.get_nowait()
+                except queue.Empty:
+                    break
+                if item is not None:
+                    item[0].cancel()
+        for _ in self._threads:
+            self._queue.put(None)
+        if wait:
+            for t in self._threads:
+                t.join()
+
+
 def _split_blocked(batch: "Batch", error: Exception, provider, model: str, system: str, rules, memory,
                    provider_name: str, include_reviewed: bool, outcomes: dict, log,
                    similar=None, target: str = "",
                    should_stop: Callable[[], bool] = lambda: False,
                    too_long: set | None = None, glossary=None,
                    speakers: dict[str, str] | None = None) -> tuple[int, int, int, Usage]:
-    """A content filter blocked the whole batch, usually because of one or a few texts. Halve
-    it until the blocked texts stand alone: those become REFUSED (a refusal by this model),
-    the others are translated normally."""
+    """A content filter or recoverable 400/422 rejected the whole batch, usually because of one or
+    a few texts. Halve it until the offending texts stand alone: content-blocked texts become
+    REFUSED, 400/422 texts become FAILED, and the others are translated normally."""
     ok = ref = bad = 0
     total = Usage()
-    stack = [batch.items]
+    initial_blocked = isinstance(error, ContentBlocked)
+    stack: list[tuple[list, Exception]] = [(batch.items, error)]
     stopped = False
     while stack:
-        items = stack.pop()
+        items, item_err = stack.pop()
         if len(items) == 1:
             src = items[0][1]
-            memory.set(src, f"{BLOCKED_PREFIX} {error}", REFUSED, model, provider_name,
-                       overwrite_reviewed=include_reviewed, reason=REASON_BLOCKED)
-            outcomes[src] = REFUSED
-            ref += 1
+            if isinstance(item_err, ContentBlocked):
+                memory.set(src, f"{BLOCKED_PREFIX} {item_err}", REFUSED, model, provider_name,
+                           overwrite_reviewed=include_reviewed, reason=REASON_BLOCKED)
+                outcomes[src] = REFUSED
+                ref += 1
+            else:
+                memory.set(src, None, FAILED, model, provider_name,
+                           overwrite_reviewed=include_reviewed, reason=_bad_request_reason(item_err))
+                outcomes[src] = FAILED
+                bad += 1
             continue
         if stopped:
             continue
@@ -179,29 +333,38 @@ def _split_blocked(batch: "Batch", error: Exception, provider, model: str, syste
             sub_refs = {i: batch.references[i] for i, *_ in part if i in batch.references} if batch.references else None
             sub_lit = {i: batch.literal[i] for i, *_ in part if i in batch.literal} if batch.literal else None
             sub = Batch(part, sub_limits or None, sub_ctxs or None, sub_refs or None, literal=sub_lit or None)
+            payload = batch_payload(sub, rules, memory, similar, target, glossary, speakers)
             try:
-                answer, usage = provider.chat(model, system, batch_payload(sub, rules, memory, similar, target,
-                                                                           glossary, speakers))
+                answer, usage = _chat_with_retry(provider, model, system, payload, log, should_stop)
             except ContentBlocked as e:
-                error = e
-                stack.append(part)
+                stack.append((part, e))
                 continue
-            except (AuthError, BadRequest):
+            except BadRequest as e:
+                if e.status in (400, 422):
+                    stack.append((part, e))
+                    continue
+                raise
+            except AuthError:
                 raise
             except RunStopped:
                 continue
             except ProviderError as e:
                 log(f"    part of the batch failed: {e} – skipped, will be retried next run")
                 continue
+            trunc = bool(getattr(usage, "truncated", False))
             o, r, b = apply_response(sub, answer, memory, model, provider_name, include_reviewed, outcomes,
-                                     too_long=too_long)
+                                     too_long=too_long, truncated=trunc)
             ok, ref, bad = ok + o, ref + r, bad + b
             total.prompt_tokens += usage.prompt_tokens
             total.completion_tokens += usage.completion_tokens
             total.reasoning_tokens += usage.reasoning_tokens
             total.cache_read_tokens += usage.cache_read_tokens
             total.cache_write_tokens += usage.cache_write_tokens
-    log(f"    → {ref} text{'s' if ref != 1 else ''} blocked, {ok} translated, {bad} failed")
+            total.truncated = total.truncated or trunc
+    if initial_blocked:
+        log(f"    → {ref} text{'s' if ref != 1 else ''} blocked, {ok} translated, {bad} failed")
+    else:
+        log(f"    → {bad} text{'s' if bad != 1 else ''} failed, {ok} translated, {ref} refused")
     return ok, ref, bad, total
 
 
@@ -547,7 +710,7 @@ def count_batches(texts: list[str], token_budget: int, rules: RuleIndex | None =
     levels = rules.plan(texts, memory) if rules and memory is not None else [texts]
     total = 0
     for level in levels:
-        n, cur = 0, False
+        n, count = 0, 0
         for text in level:
             t = cost(text)
             if contexts or references:
@@ -556,12 +719,12 @@ def count_batches(texts: list[str], token_budget: int, rules: RuleIndex | None =
                 t += _hint_cost(ctxs, refs)
             if max_chars is not None and _valid_limit(max_chars(text)) is not None:
                 t += 2
-            if cur and n + t > token_budget:
+            if count and (n + t > token_budget or count >= MAX_BATCH_TEXTS):
                 total += 1
-                n = 0
-            cur = True
+                n, count = 0, 0
+            count += 1
             n += t
-        total += cur
+        total += bool(count)
     return total
 
 
@@ -596,7 +759,7 @@ def make_batches(texts: list[str], token_budget: int,
         ctxs = _clean_context_lines(contexts.get(text)) if contexts else []
         refs = _clean_reference_lines(references.get(text)) if references else []
         t = estimate_tokens(masked) + (5 if lim is not None else 3) + _hint_cost(ctxs, refs)
-        if cur and n + t > token_budget:
+        if cur and (n + t > token_budget or len(cur) >= MAX_BATCH_TEXTS):
             out.append(Batch(cur, limits or None, batch_ctxs or None, batch_refs or None,
                              literal=batch_lit or None))
             cur, used, limits, batch_ctxs, batch_refs, n = [], set(), {}, {}, {}, 0
@@ -630,7 +793,7 @@ def _strip_echoed_max(raw: str, source: str) -> str:
 
 def apply_response(batch: Batch, response: str, memory: TranslationMemory, model: str, provider: str = "",
                    overwrite_reviewed: bool = False, outcomes: dict | None = None,
-                   too_long: set | None = None) -> tuple[int, int, int]:
+                   too_long: set | None = None, truncated: bool = False) -> tuple[int, int, int]:
     """Parse an answer into the memory. Returns (ok, refused, failed). ``outcomes`` (if given)
     receives source -> "translated" / "refused" / "failed" for every text of the batch."""
     kw = {"provider": provider, "overwrite_reviewed": overwrite_reviewed}
@@ -639,8 +802,15 @@ def apply_response(batch: Batch, response: str, memory: TranslationMemory, model
     limits = {k.lower(): v for k, v in batch.limits.items()} if batch.limits else {}
     contexts = {k.lower(): v for k, v in batch.contexts.items()} if batch.contexts else {}
     literal = {k.lower(): v for k, v in batch.literal.items()} if batch.literal else {}
+    cleaned = _strip_thinking(response, batch.sources)
+    raw_lines = cleaned.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if truncated:
+        while raw_lines and not raw_lines[-1].strip():
+            raw_lines.pop()
+        if raw_lines:
+            raw_lines.pop()
     parsed: dict[str, str] = {}
-    lines = [line.strip("` ") for line in response.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    lines = [line.strip("` ") for line in raw_lines]
     for pat in (_STRICT_LINE, _LINE):
         if len(parsed) == len(expected):
             break
@@ -652,9 +822,9 @@ def apply_response(batch: Batch, response: str, memory: TranslationMemory, model
                 k = m.group(1).lower()
                 if k in expected and k not in parsed:
                     parsed[k] = m.group(2).strip()
-    if refusal.batch_refused(response, len(parsed), len(expected)):
+    if refusal.batch_refused(cleaned, len(parsed), len(expected), truncated=truncated):
         for src, _ in expected.values():
-            memory.set(src, response[:300], REFUSED, model, reason=REASON_BATCH_REFUSED, **kw)
+            memory.set(src, cleaned[:300], REFUSED, model, reason=REASON_BATCH_REFUSED, **kw)
             outcomes[src] = REFUSED
         return 0, len(expected), 0
     raw_results: dict[str, tuple[str, str, str | None, str]] = {}   # id -> (src, dst, problem, reason)
@@ -664,12 +834,12 @@ def apply_response(batch: Batch, response: str, memory: TranslationMemory, model
             continue
         raw = parsed[i]
         raw = _strip_echoed_max(raw, src)
-        raw_dst = masking.from_line(masking.unmask(raw, inv), src)
+        raw_dst = masking.restore_edge_whitespace(src, masking.from_line(masking.unmask(raw, inv, src), src))
         raw_prob, raw_reason = check_line_reason(src, raw_dst, literal.get(i))
         if raw_prob is None and contexts.get(i) and _context_translated(src, raw_dst, contexts[i]):
             raw_prob, raw_reason = FAILED, REASON_CONTEXT
         raw_results[i] = (src, raw_dst, raw_prob, raw_reason)
-        dst = masking.restore_edge_codes(src, raw_dst)
+        dst = masking.restore_edge_whitespace(src, masking.restore_edge_codes(src, raw_dst))
         if dst != raw_dst:
             problem, reason = check_line_reason(src, dst, literal.get(i))
             if problem is None and contexts.get(i) and _context_translated(src, dst, contexts[i]):
@@ -681,9 +851,10 @@ def apply_response(batch: Batch, response: str, memory: TranslationMemory, model
     if shifted:
         results = raw_results
     ok = ref = bad = 0
+    missing_reason = REASON_TRUNCATED if truncated else REASON_NO_LINE
     for i, (src, inv) in expected.items():
         if i not in results:
-            memory.set(src, None, FAILED, model, reason=REASON_NO_LINE, **kw)
+            memory.set(src, None, FAILED, model, reason=missing_reason, **kw)
             outcomes[src] = FAILED
             bad += 1
             continue
@@ -750,7 +921,8 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
     submitted_total = 0
     rate_limit_warned = False
     halt = threading.Event()        # parallel run ends (error, budget): queued requests stop waiting
-    attach_run(provider, lambda: halt.is_set() or should_stop(), log)
+    stop_now = lambda: halt.is_set() or should_stop()
+    attach_run(provider, stop_now, log)
 
     def finish() -> RunStats:
         stats.refused_texts = [s for s, o in outcomes.items() if o == REFUSED]
@@ -765,9 +937,7 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
         stats.failures = failures
         return stats
 
-    def _apply_ok(n: int, plan_len: int, batch_count: int, model: str, done_no: int,
-                  ok: int, ref: int, bad: int, usage: Usage, batch_over: set[str]) -> None:
-        memory.save()
+    def _record_stats(model: str, ok: int, ref: int, bad: int, usage: Usage, batch_over: set[str]) -> int:
         too_long_set.update(batch_over)
         over = len(batch_over)
         stats.ok, stats.refused, stats.failed = stats.ok + ok, stats.refused + ref, stats.failed + bad
@@ -781,6 +951,14 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
         m = stats.by_model.setdefault(model, [0, 0])
         m[0] += usage.prompt_tokens
         m[1] += usage.completion_tokens
+        return over
+
+    def _apply_ok(n: int, plan_len: int, batch_count: int, model: str, done_no: int,
+                  ok: int, ref: int, bad: int, usage: Usage, batch_over: set[str]) -> None:
+        memory.save()
+        over = _record_stats(model, ok, ref, bad, usage, batch_over)
+        if getattr(usage, "truncated", False):
+            log(f"  batch {n}/{plan_len}: answer cut off by the output limit – use a smaller batch size")
         log(f"  batch {n}/{plan_len}: {ok} ok, {ref} refused, {bad} failed"
             + (f", {over} too long" if over else "")
             + f" (tokens {usage.prompt_tokens}+{usage.completion_tokens}"
@@ -803,6 +981,11 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
         if on_batch:                          # progress still moves on (stats unchanged)
             on_batch(stats, done_no, batch_count, model)
 
+    def _delayed_chat(delay: float, model: str, sys_prompt: str, payload: str) -> tuple[str, Usage]:
+        if not _wait_retry(delay, stop_now):
+            raise RunStopped("stopped while waiting to retry")
+        return provider.chat(model, sys_prompt, payload)
+
     for i, model in enumerate(models):
         texts = memory.select(units, selection, model)
         if i:                                         # fallback: only what this run refused
@@ -817,6 +1000,107 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
         log(f"[{model}] {len(texts)} texts ({src_log} -> {language}) in {len(plan)} batches"
             + (f", running {len(batches)} of {len(plan)} batches (limit)" if len(batches) < len(plan) else "")
             + (f", {workers} parallel" if workers > 1 else ""))
+
+        plan_len = len(plan)
+        batch_count = len(batches)
+        done_count = 0
+        any_answered = False
+        has_succeeded = False
+        deferred_bad: tuple[int, Batch, BadRequest] | None = None
+        bad_splits_in_a_row = 0
+        skipped_in_a_row = 0
+
+        def _split_and_apply(n: int, b: Batch, err: Exception, *, is_bad_req: bool) -> None:
+            nonlocal done_count, bad_splits_in_a_row, skipped_in_a_row
+            if is_bad_req:
+                bad_splits_in_a_row += 1
+                if bad_splits_in_a_row > MAX_BAD_SPLITS:
+                    raise err
+                log(f"  batch {n}/{plan_len}: request rejected ({getattr(err, 'status', '')}) – "
+                    f"splitting it to find the bad texts")
+            else:
+                log(f"  batch {n}/{plan_len}: blocked by the provider's content policy – "
+                    f"splitting it to find the blocked texts")
+            batch_over: set[str] = set()
+            ok, ref, bad, usage = _split_blocked(
+                b, err, provider, model, system, rules, memory,
+                provider_name, selection.include_reviewed, outcomes, log,
+                similar, target, stop_now, too_long=batch_over,
+                glossary=glossary, speakers=speakers,
+            )
+            if not is_bad_req or ok > 0:
+                skipped_in_a_row = 0
+            done_count += 1
+            _apply_ok(n, plan_len, batch_count, model, done_count, ok, ref, bad, usage, batch_over)
+
+        def _flush_deferred_bad() -> None:
+            nonlocal deferred_bad
+            if deferred_bad is not None:
+                n_def, b_def, err_def = deferred_bad
+                deferred_bad = None
+                _split_and_apply(n_def, b_def, err_def, is_bad_req=True)
+
+        def _on_chat_success(n: int, b: Batch, answer: str, usage: Usage) -> None:
+            nonlocal done_count, any_answered, has_succeeded, bad_splits_in_a_row, skipped_in_a_row
+            any_answered = True
+            has_succeeded = True
+            skipped_in_a_row = 0
+            _flush_deferred_bad()
+            bad_splits_in_a_row = 0
+            batch_over: set[str] = set()
+            trunc = bool(getattr(usage, "truncated", False))
+            ok, ref, bad = apply_response(
+                b, answer, memory, model, provider_name,
+                selection.include_reviewed, outcomes, too_long=batch_over, truncated=trunc,
+            )
+            done_count += 1
+            _apply_ok(n, plan_len, batch_count, model, done_count, ok, ref, bad, usage, batch_over)
+
+        def _on_content_blocked(n: int, b: Batch, err: ContentBlocked) -> None:
+            nonlocal any_answered, has_succeeded, bad_splits_in_a_row
+            any_answered = True
+            has_succeeded = True
+            _flush_deferred_bad()
+            bad_splits_in_a_row = 0
+            _split_and_apply(n, b, err, is_bad_req=False)
+
+        def _on_bad_request(n: int, b: Batch, err: BadRequest, *, has_more_batches: bool) -> None:
+            nonlocal any_answered, deferred_bad
+            if err.status not in (400, 422):
+                raise err
+            if deferred_bad is not None:
+                first_err = deferred_bad[2]
+                deferred_bad = None
+                raise first_err
+            if not has_succeeded and not any_answered:
+                any_answered = True
+                if not has_more_batches:
+                    raise err
+                deferred_bad = (n, b, err)
+                return
+            any_answered = True
+            _split_and_apply(n, b, err, is_bad_req=True)
+
+        def _on_provider_error(n: int, err: ProviderError) -> bool:
+            nonlocal done_count, any_answered, skipped_in_a_row
+            if not isinstance(err, RunStopped):
+                any_answered = True
+                skipped_in_a_row += 1
+            done_count += 1
+            _skip_batch(n, plan_len, batch_count, model, done_count, err)
+            return skipped_in_a_row >= MAX_SKIPPED_BATCHES
+
+        def _finalize_deferred() -> None:
+            nonlocal deferred_bad
+            if deferred_bad is not None:
+                first_err = deferred_bad[2]
+                deferred_bad = None
+                raise first_err
+
+        def _save_if_dirty() -> None:
+            if memory._dirty or memory._removed or memory._units_changed:
+                memory.save()
+
         if workers == 1:
             for n, b in enumerate(batches, 1):
                 if should_stop():
@@ -829,45 +1113,58 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
                     memory.save()
                     return finish()
                 submitted_total += 1
-                batch_over: set[str] = set()
+                payload = batch_payload(b, rules, memory, similar, target, glossary, speakers)
                 try:
-                    answer, usage = provider.chat(model, system,
-                                                  batch_payload(b, rules, memory, similar, target, glossary,
-                                                                speakers))
-                    ok, ref, bad = apply_response(b, answer, memory, model, provider_name,
-                                                  selection.include_reviewed, outcomes, too_long=batch_over)
-                except (AuthError, BadRequest):
-                    memory.save()
-                    raise
+                    answer, usage = _chat_with_retry(provider, model, system, payload, log, stop_now)
+                    _on_chat_success(n, b, answer, usage)
                 except ContentBlocked as e:
-                    log(f"  batch {n}/{len(plan)}: blocked by the provider's content policy – "
-                        f"splitting it to find the blocked texts")
                     try:
-                        ok, ref, bad, usage = _split_blocked(b, e, provider, model, system, rules, memory,
-                                                             provider_name, selection.include_reviewed, outcomes, log,
-                                                             similar, target, should_stop, too_long=batch_over,
-                                                             glossary=glossary, speakers=speakers)
+                        _on_content_blocked(n, b, e)
                     except BaseException:
-                        memory.save()
+                        _save_if_dirty()
                         raise
+                except BadRequest as e:
+                    try:
+                        _on_bad_request(n, b, e, has_more_batches=(n < batch_count))
+                    except BaseException:
+                        _save_if_dirty()
+                        raise
+                except AuthError:
+                    _save_if_dirty()
+                    raise
                 except ProviderError as e:
-                    _skip_batch(n, len(plan), len(batches), model, n, e)
-                    continue
-                _apply_ok(n, len(plan), len(batches), model, n, ok, ref, bad, usage, batch_over)
+                    if _on_provider_error(n, e):
+                        if deferred_bad is not None and not has_succeeded:
+                            _save_if_dirty()
+                            _finalize_deferred()
+                        log(f"{MAX_SKIPPED_BATCHES} batches in a row failed – stopped")
+                        memory.save()
+                        return finish()
+                    if isinstance(e, RunStopped) and should_stop():
+                        log("stopped")
+                        memory.save()
+                        return finish()
+            if deferred_bad is not None:
+                _save_if_dirty()
+                _finalize_deferred()
         else:
-            done_count = 0
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                for _, group in groupby(enumerate(batches, 1), key=lambda nb: nb[1].level):
-                    level_batches = list(group)
+            pool = _DaemonPool(max_workers=workers)
+            in_flight: dict[Future, tuple[int, Batch, str, int, int]] = {}
+            aborted_unwaited = False
+            fatal_error: BaseException | None = None
+            current_wave = 0
+            level_groups = [(lv, list(grp)) for lv, grp in groupby(enumerate(batches, 1), key=lambda nb: nb[1].level)]
+            try:
+                for level_idx, (_, level_batches) in enumerate(level_groups):
+                    has_later_levels = (level_idx + 1 < len(level_groups))
                     idx = 0
-                    in_flight: dict[Future, tuple[int, Batch]] = {}
                     stop_reason: str | None = None
-                    fatal_error: BaseException | None = None
 
                     def refill() -> None:
                         nonlocal idx, submitted_total, stop_reason
+                        limit = 1 if deferred_bad is not None else workers
                         while (idx < len(level_batches) and stop_reason is None
-                               and fatal_error is None and len(in_flight) < workers):
+                               and fatal_error is None and len(in_flight) < limit):
                             if should_stop():
                                 stop_reason = "stop"
                                 break
@@ -879,57 +1176,84 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
                             submitted_total += 1
                             payload = batch_payload(b_sub, rules, memory, similar, target, glossary, speakers)
                             fut = pool.submit(provider.chat, model, system, payload)
-                            in_flight[fut] = (n_sub, b_sub)
+                            in_flight[fut] = (n_sub, b_sub, payload, 0, current_wave)
 
                     refill()
                     while in_flight:
                         done_futs, _ = wait(in_flight, return_when=FIRST_COMPLETED)
                         for fut in sorted(done_futs, key=lambda f: in_flight[f][0]):
-                            n, b = in_flight.pop(fut)
-                            batch_over = set()
+                            n, b, payload, attempt, sent_wave = in_flight.pop(fut)
                             try:
                                 answer, usage = fut.result()
-                                ok, ref, bad = apply_response(b, answer, memory, model, provider_name,
-                                                              selection.include_reviewed, outcomes,
-                                                              too_long=batch_over)
-                            except (AuthError, BadRequest) as e:
+                            except TransientError as e:
+                                if (_is_retryable_transient(e) and attempt < len(RETRY_DELAYS)
+                                        and fatal_error is None and stop_reason is None and not stop_now()):
+                                    delay = _retry_delay(e, attempt)
+                                    if sent_wave == current_wave:
+                                        current_wave += 1
+                                        log(f"  waiting {math.ceil(delay)} s before retry "
+                                            f"{attempt + 1}/{len(RETRY_DELAYS)} ({e})")
+                                    rfut = pool.submit(_delayed_chat, delay, model, system, payload)
+                                    in_flight[rfut] = (n, b, payload, attempt + 1, current_wave)
+                                    continue
+                                if _on_provider_error(n, e) and stop_reason is None:
+                                    stop_reason = "skipped"
+                                refill()
+                                continue
+                            except AuthError as e:
                                 if fatal_error is None:
                                     fatal_error = e
+                                continue
+                            except BadRequest as e:
+                                if fatal_error is not None:
+                                    continue
+                                has_more = bool(in_flight) or idx < len(level_batches) or has_later_levels
+                                try:
+                                    _on_bad_request(n, b, e, has_more_batches=has_more)
+                                except BaseException as bad_err:
+                                    fatal_error = bad_err
+                                    continue
+                                refill()
                                 continue
                             except ContentBlocked as e:
                                 if fatal_error is not None:
                                     continue
-                                log(f"  batch {n}/{len(plan)}: blocked by the provider's content policy – "
-                                    f"splitting it to find the blocked texts")
                                 try:
-                                    ok, ref, bad, usage = _split_blocked(
-                                        b, e, provider, model, system, rules, memory,
-                                        provider_name, selection.include_reviewed, outcomes, log,
-                                        similar, target, should_stop, too_long=batch_over, glossary=glossary,
-                                        speakers=speakers,
-                                    )
+                                    _on_content_blocked(n, b, e)
                                 except BaseException as split_err:
-                                    if fatal_error is None:
-                                        fatal_error = split_err
+                                    fatal_error = split_err
                                     continue
+                                refill()
+                                continue
                             except ProviderError as e:
-                                done_count += 1
-                                _skip_batch(n, len(plan), len(batches), model, done_count, e)
+                                if _on_provider_error(n, e) and stop_reason is None:
+                                    stop_reason = "skipped"
                                 refill()
                                 continue
                             except BaseException as e:
                                 if fatal_error is None:
                                     fatal_error = e
                                 continue
-                            done_count += 1
-                            _apply_ok(n, len(plan), len(batches), model, done_count, ok, ref, bad, usage, batch_over)
+                            try:
+                                _on_chat_success(n, b, answer, usage)
+                            except BaseException as apply_err:
+                                if fatal_error is None:
+                                    fatal_error = apply_err
+                                continue
                             refill()
                         if fatal_error is not None or stop_reason is not None:
                             halt.set()
 
                     if fatal_error is not None:
-                        memory.save()
+                        _save_if_dirty()
                         raise fatal_error
+                    if stop_reason == "skipped":
+                        if deferred_bad is not None and not has_succeeded:
+                            _save_if_dirty()
+                            _finalize_deferred()
+                        log(f"{MAX_SKIPPED_BATCHES} batches in a row failed – stopped")
+                        memory.save()
+                        return finish()
                     if stop_reason == "stop":
                         log("stopped")
                         memory.save()
@@ -939,6 +1263,33 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
                         stats.budget_reached = True
                         memory.save()
                         return finish()
+                if deferred_bad is not None:
+                    _save_if_dirty()
+                    _finalize_deferred()
+            except BaseException as exc:
+                if exc is not fatal_error:
+                    aborted_unwaited = True
+                    halt.set()
+                    for fut in list(in_flight):
+                        fut.cancel()
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    for fut in sorted(list(in_flight), key=lambda f: in_flight[f][0]):
+                        _, b_fin, *_ = in_flight.pop(fut)
+                        if fut.done() and not fut.cancelled() and fut.exception() is None:
+                            ans_fin, usg_fin = fut.result()
+                            over_fin: set[str] = set()
+                            trunc_fin = bool(getattr(usg_fin, "truncated", False))
+                            ok_f, ref_f, bad_f = apply_response(
+                                b_fin, ans_fin, memory, model, provider_name,
+                                selection.include_reviewed, outcomes, too_long=over_fin,
+                                truncated=trunc_fin,
+                            )
+                            _record_stats(model, ok_f, ref_f, bad_f, usg_fin, over_fin)
+                    memory.save()
+                raise
+            finally:
+                if not aborted_unwaited:
+                    pool.shutdown(wait=True)
         if max_batches is not None and submitted_total >= max_batches:
             break
     return finish()

@@ -166,6 +166,9 @@ def line_problem(source: str, translation: str) -> str | None:
     return line_problem_reason(source, translation)[0]
 
 
-def batch_refused(response: str, parsed_count: int, expected: int) -> bool:
-    """True if the whole answer is a refusal (few or no usable lines + refusal wording)."""
+def batch_refused(response: str, parsed_count: int, expected: int, truncated: bool = False) -> bool:
+    """True if the whole answer is a refusal (few or no usable lines + refusal wording). An answer
+    cut off by the output limit has few lines anyway: there only one without any line counts."""
+    if truncated:
+        return parsed_count == 0 and looks_like_refusal(response)
     return parsed_count < max(1, expected // 4) and looks_like_refusal(response)
