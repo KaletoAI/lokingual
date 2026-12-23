@@ -77,7 +77,8 @@ RETRY_STATUSES = frozenset({429, 503, 529})
 RETRY_DELAYS = (5.0, 15.0, 45.0)
 RETRY_MAX_DELAY = 120.0
 RETRY_STEP = 0.5
-MAX_BAD_SPLITS = 3
+MAX_BAD_SPLITS = 3                  # rejected (400/422) batches in a row of which no part was accepted
+MAX_REJECTED_PARTS = 8              # a rejected batch is given up when that many parts and no other were rejected
 MAX_SKIPPED_BATCHES = 5
 _ID_LETTERS = "abcdefghijkmnpqrstuvwxyz"
 _ID_DIGITS = "23456789"
@@ -297,16 +298,25 @@ def _split_blocked(batch: "Batch", error: Exception, provider, model: str, syste
                    similar=None, target: str = "",
                    should_stop: Callable[[], bool] = lambda: False,
                    too_long: set | None = None, glossary=None,
-                   speakers: dict[str, str] | None = None) -> tuple[int, int, int, Usage]:
+                   speakers: dict[str, str] | None = None,
+                   works: bool = True) -> tuple[int, int, int, Usage]:
     """A content filter or recoverable 400/422 rejected the whole batch, usually because of one or
     a few texts. Halve it until the offending texts stand alone: content-blocked texts become
-    REFUSED, 400/422 texts become FAILED, and the others are translated normally."""
+    REFUSED, 400/422 texts become FAILED, and the others are translated normally.
+    When only rejections come back the texts are not the cause (no credit left, wrong setting):
+    after MAX_REJECTED_PARTS, or at the end if the model never worked in this run (``works``),
+    nothing is marked."""
     ok = ref = bad = 0
     total = Usage()
     initial_blocked = isinstance(error, ContentBlocked)
     stack: list[tuple[list, Exception]] = [(batch.items, error)]
     stopped = False
+    rejected = 0                                   # 400/422 answers
+    rejected_texts: list[tuple[str, str]] = []     # (source, reason), marked at the end
     while stack:
+        if rejected >= MAX_REJECTED_PARTS and not (ok or ref or bad):
+            log("    every part was rejected – skipped, will be retried next run")
+            return 0, 0, 0, total
         items, item_err = stack.pop()
         if len(items) == 1:
             src = items[0][1]
@@ -316,10 +326,7 @@ def _split_blocked(batch: "Batch", error: Exception, provider, model: str, syste
                 outcomes[src] = REFUSED
                 ref += 1
             else:
-                memory.set(src, None, FAILED, model, provider_name,
-                           overwrite_reviewed=include_reviewed, reason=_bad_request_reason(item_err))
-                outcomes[src] = FAILED
-                bad += 1
+                rejected_texts.append((src, _bad_request_reason(item_err)))
             continue
         if stopped:
             continue
@@ -341,6 +348,7 @@ def _split_blocked(batch: "Batch", error: Exception, provider, model: str, syste
                 continue
             except BadRequest as e:
                 if e.status in (400, 422):
+                    rejected += 1
                     stack.append((part, e))
                     continue
                 raise
@@ -361,6 +369,11 @@ def _split_blocked(batch: "Batch", error: Exception, provider, model: str, syste
             total.cache_read_tokens += usage.cache_read_tokens
             total.cache_write_tokens += usage.cache_write_tokens
             total.truncated = total.truncated or trunc
+    if works or ok or ref or bad:
+        for src, reason in rejected_texts:
+            memory.set(src, None, FAILED, model, provider_name, overwrite_reviewed=include_reviewed, reason=reason)
+            outcomes[src] = FAILED
+            bad += 1
     if initial_blocked:
         log(f"    → {ref} text{'s' if ref != 1 else ''} blocked, {ok} translated, {bad} failed")
     else:
@@ -1009,8 +1022,11 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
         deferred_bad: tuple[int, Batch, BadRequest] | None = None
         bad_splits_in_a_row = 0
         skipped_in_a_row = 0
+        last_sent = 0                              # number of the batch sent last
+        skip_mark = 0                              # batches up to this one were under way at the last counted failure
 
-        def _split_and_apply(n: int, b: Batch, err: Exception, *, is_bad_req: bool) -> None:
+        def _split_and_apply(n: int, b: Batch, err: Exception, *, is_bad_req: bool) -> bool:
+            """Returns True when the provider accepted a part (or refused it for its content)."""
             nonlocal done_count, bad_splits_in_a_row, skipped_in_a_row
             if is_bad_req:
                 bad_splits_in_a_row += 1
@@ -1026,12 +1042,15 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
                 b, err, provider, model, system, rules, memory,
                 provider_name, selection.include_reviewed, outcomes, log,
                 similar, target, stop_now, too_long=batch_over,
-                glossary=glossary, speakers=speakers,
+                glossary=glossary, speakers=speakers, works=has_succeeded,
             )
             if not is_bad_req or ok > 0:
                 skipped_in_a_row = 0
+            if ok > 0:
+                bad_splits_in_a_row = 0
             done_count += 1
             _apply_ok(n, plan_len, batch_count, model, done_count, ok, ref, bad, usage, batch_over)
+            return ok + ref > 0
 
         def _flush_deferred_bad() -> None:
             nonlocal deferred_bad
@@ -1045,7 +1064,6 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
             any_answered = True
             has_succeeded = True
             skipped_in_a_row = 0
-            _flush_deferred_bad()
             bad_splits_in_a_row = 0
             batch_over: set[str] = set()
             trunc = bool(getattr(usage, "truncated", False))
@@ -1055,6 +1073,7 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
             )
             done_count += 1
             _apply_ok(n, plan_len, batch_count, model, done_count, ok, ref, bad, usage, batch_over)
+            _flush_deferred_bad()                  # after saving the paid answer: this can raise
 
         def _on_content_blocked(n: int, b: Batch, err: ContentBlocked) -> None:
             nonlocal any_answered, has_succeeded, bad_splits_in_a_row
@@ -1065,13 +1084,16 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
             _split_and_apply(n, b, err, is_bad_req=False)
 
         def _on_bad_request(n: int, b: Batch, err: BadRequest, *, has_more_batches: bool) -> None:
-            nonlocal any_answered, deferred_bad
+            nonlocal any_answered, has_succeeded, deferred_bad
             if err.status not in (400, 422):
                 raise err
             if deferred_bad is not None:
-                first_err = deferred_bad[2]
+                n_first, b_first, first_err = deferred_bad
                 deferred_bad = None
-                raise first_err
+                # two bad texts, or a wrong setting? In the second case no part is accepted either
+                if not _split_and_apply(n_first, b_first, first_err, is_bad_req=True):
+                    raise first_err
+                has_succeeded = True
             if not has_succeeded and not any_answered:
                 any_answered = True
                 if not has_more_batches:
@@ -1082,10 +1104,12 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
             _split_and_apply(n, b, err, is_bad_req=True)
 
         def _on_provider_error(n: int, err: ProviderError) -> bool:
-            nonlocal done_count, any_answered, skipped_in_a_row
+            nonlocal done_count, any_answered, skipped_in_a_row, skip_mark
             if not isinstance(err, RunStopped):
                 any_answered = True
-                skipped_in_a_row += 1
+                if n > skip_mark:                  # one short outage hits all parallel requests: counts once
+                    skipped_in_a_row += 1
+                    skip_mark = max(n, last_sent)
             done_count += 1
             _skip_batch(n, plan_len, batch_count, model, done_count, err)
             return skipped_in_a_row >= MAX_SKIPPED_BATCHES
@@ -1113,10 +1137,10 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
                     memory.save()
                     return finish()
                 submitted_total += 1
+                last_sent = n
                 payload = batch_payload(b, rules, memory, similar, target, glossary, speakers)
                 try:
                     answer, usage = _chat_with_retry(provider, model, system, payload, log, stop_now)
-                    _on_chat_success(n, b, answer, usage)
                 except ContentBlocked as e:
                     try:
                         _on_content_blocked(n, b, e)
@@ -1144,6 +1168,12 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
                         log("stopped")
                         memory.save()
                         return finish()
+                else:
+                    try:
+                        _on_chat_success(n, b, answer, usage)
+                    except BaseException:
+                        _save_if_dirty()
+                        raise
             if deferred_bad is not None:
                 _save_if_dirty()
                 _finalize_deferred()
@@ -1161,7 +1191,7 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
                     stop_reason: str | None = None
 
                     def refill() -> None:
-                        nonlocal idx, submitted_total, stop_reason
+                        nonlocal idx, submitted_total, stop_reason, last_sent
                         limit = 1 if deferred_bad is not None else workers
                         while (idx < len(level_batches) and stop_reason is None
                                and fatal_error is None and len(in_flight) < limit):
@@ -1174,6 +1204,7 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
                             n_sub, b_sub = level_batches[idx]
                             idx += 1
                             submitted_total += 1
+                            last_sent = n_sub
                             payload = batch_payload(b_sub, rules, memory, similar, target, glossary, speakers)
                             fut = pool.submit(provider.chat, model, system, payload)
                             in_flight[fut] = (n_sub, b_sub, payload, 0, current_wave)

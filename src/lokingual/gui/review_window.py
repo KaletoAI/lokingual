@@ -1811,6 +1811,7 @@ class ReviewWindow(QWidget):
             self.ws.memory.entries.pop(h, None)
         else:
             self.ws.memory.entries[h] = entry
+        getattr(self.ws.memory, "_dirty_reviews", set()).discard(h)      # the change was never saved
         overwrote = getattr(self.ws.memory, "_overwrote", None)
         if isinstance(overwrote, dict):
             if had_overwrote:

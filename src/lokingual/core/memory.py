@@ -227,6 +227,7 @@ class TranslationMemory:
         self._lock = threading.RLock()
         self._dirty: set[str] = set()
         self._dirty_limits: set[str] = set()
+        self._dirty_reviews: set[str] = set()      # unsaved human reviews (not: a limit set on a saved one)
         self._removed: set[str] = set()
         self._dirty_units: set[str] = set()
         self._removed_units: set[str] = set()
@@ -570,7 +571,7 @@ class TranslationMemory:
             if mine != theirs:
                 self._dirty.add(h)
             return changed                                    # my change is newer (e.g. a reset or review)
-        if mine.get("status") == REVIEWED and theirs.get("status") != REVIEWED and h in self._dirty:
+        if mine.get("status") == REVIEWED and theirs.get("status") != REVIEWED and h in self._dirty_reviews:
             return False                                      # unsaved local review beats a later machine result
         # A newer non-reviewed row on disk over a saved review can only be another process's reset / overwrite.
         return self._take_theirs(h, mine, theirs)
@@ -628,6 +629,7 @@ class TranslationMemory:
 
                 dirty_snap = set(self._dirty)
                 dirty_limits_snap = set(self._dirty_limits)
+                dirty_reviews_snap = set(self._dirty_reviews)
                 removed_snap = set(self._removed)
                 dirty_units_snap = set(self._dirty_units)
                 removed_units_snap = set(self._removed_units)
@@ -701,6 +703,7 @@ class TranslationMemory:
                 self._seen = new_seq
                 self._dirty.difference_update(dirty_snap)
                 self._dirty_limits.difference_update(dirty_limits_snap)
+                self._dirty_reviews.difference_update(dirty_reviews_snap)
                 self._removed.difference_update(removed_snap)
                 self._dirty_units.difference_update(dirty_units_snap)
                 self._removed_units.difference_update(removed_units_snap)
@@ -809,6 +812,8 @@ class TranslationMemory:
             e.update(status=status, ts=time.time())
             _count(e)
             self._dirty.add(h)
+            if status == REVIEWED:
+                self._dirty_reviews.add(h)
             self.rev += 1
 
     def migrate_entry(self, source: str, dst: str, status: str, model: str, provider: str,
@@ -826,6 +831,8 @@ class TranslationMemory:
             e = {"src": source, "dst": dst, "status": status, "model": model or "",
                  "provider": provider or "", "migrated_from": migrated_from, "ts": time.time()}
             self.entries[h] = e
+            if status == REVIEWED:
+                self._dirty_reviews.add(h)
             _count(e)
             self._dirty.add(h)
             self.rev += 1
@@ -844,6 +851,7 @@ class TranslationMemory:
                 e.pop(k, None)
             _count(e)
             self._dirty.add(h)
+            self._dirty_reviews.add(h)
             self.rev += 1
 
     def edit_dst(self, source: str, dst: str, expected: str | None = None,
@@ -872,6 +880,8 @@ class TranslationMemory:
             e.pop("revalidated", None)
             _count(e)
             self._dirty.add(h)
+            if e["status"] == REVIEWED:
+                self._dirty_reviews.add(h)
             self.rev += 1
             return True
 

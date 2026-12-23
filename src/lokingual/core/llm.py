@@ -100,13 +100,14 @@ _POLICY_PHRASES = (
     "content management policy",
     "content_filter",
     "content filter",
-    "usage policy",
-    "usage policies",
-    "flagged as",
-    "was flagged",
-    "blocked by",
     "safety system",
 )
+# Wordings that also occur in answers about the account, the region or a firewall count only together
+# with the text they are about.
+_POLICY_RE = re.compile(
+    r"\b(?:prompt|input|content|request|message|text)s?\b[^.\n]{0,60}\b(?:violat\w+|flagged)\b"
+    r"|violat\w+[^.\n]{0,60}\busage polic(?:y|ies)\b"
+    r"|\bblocked by [^.\n]{0,40}\b(?:safety|moderation|content)\b", re.I)
 _POLICY_NOT_PHRASES = (
     "unknown name",
     "unknown field",
@@ -138,9 +139,7 @@ def _policy_code_hit(obj: dict) -> bool:
 
 
 def _is_policy_block(status: int, body: str) -> bool:
-    if status == 451:
-        return True
-    if status not in (400, 403, 422):
+    if status not in (400, 403, 422, 451):         # 451 alone is usually a blocked region
         return False
     parsed = None
     try:
@@ -170,7 +169,7 @@ def _is_policy_block(status: int, body: str) -> bool:
     low_body = body.lower()
     if any(p in low_msg or p in low_body for p in _POLICY_NOT_PHRASES):
         return False
-    return any(p in low_msg for p in _POLICY_PHRASES)
+    return any(p in low_msg for p in _POLICY_PHRASES) or bool(_POLICY_RE.search(msg_text))
 
 
 class BadRequest(ProviderError):

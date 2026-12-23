@@ -504,6 +504,21 @@ def _is_ours(path: str) -> bool:
         return False
 
 
+def _older_builds(root: str, target: str) -> list[str]:
+    """Other ``tl/`` languages whose file has the old Shift+L code (original <-> one language)."""
+    tl = os.path.join(_game_dir(root), "tl")
+    out = []
+    for name in sorted(os.listdir(long_path(tl))) if os.path.isdir(long_path(tl)) else []:
+        path = os.path.join(tl, name, OUTPUT_NAME)
+        if name == target or not inside(path, root) or not os.path.isfile(long_path(path)) or not _is_ours(path):
+            continue
+        with open(long_path(path), encoding="utf-8-sig", errors="replace") as f:
+            head = f.read(4000)
+        if "lokingual_toggle" in head and "_lokingual_languages" not in head:
+            out.append(name)
+    return out
+
+
 def _archived_tl_languages(root: str) -> list[str]:
     """Languages with scripts below ``tl/`` inside the top-level archives (reads archive indexes:
     run it in the isolated reader only)."""
@@ -1070,14 +1085,17 @@ class RenPyPlugin(GamePlugin):
                  f"        if persistent._lokingual_language != {q_target}:",
                  f"            _preferences.language = {q_target}",
                  "",
-                 "    if not hasattr(config, '_lokingual_languages'):",
-                 "        config._lokingual_languages = []",
-                 f"    if {q_target} not in config._lokingual_languages:",
-                 f"        config._lokingual_languages.append({q_target})",
+                 # not in config: reading an unknown config variable is an error in Ren'Py
+                 "    try:",
+                 "        _lokingual_languages",
+                 "    except NameError:",
+                 "        _lokingual_languages = []",
+                 f"    if {q_target} not in _lokingual_languages:",
+                 f"        _lokingual_languages.append({q_target})",
                  "",
                  "    if 'lokingual_toggle' not in config.keymap:",
                  "        def _lokingual_toggle():",
-                 "            _langs = list(config._lokingual_languages) + [None]",
+                 "            _langs = list(_lokingual_languages) + [None]",
                  "            try:",
                  "                _idx = _langs.index(_preferences.language)",
                  "            except ValueError:",
@@ -1205,6 +1223,10 @@ class RenPyPlugin(GamePlugin):
                 os.rmdir(long_path(other_dir))
             except OSError:
                 pass
+        older = _older_builds(root, target)
+        if older:
+            warnings.append(f"{', '.join(older)}: built with an older Lokingual version. Build it again, otherwise "
+                            "Shift+L does not switch between all languages.")
         if data.stale or data.loose_rpy_only:
             names = (data.stale + data.loose_rpy_only)[:3]
             warnings.append(f"{len(data.stale) + len(data.loose_rpy_only)} script(s) are not compiled or changed "

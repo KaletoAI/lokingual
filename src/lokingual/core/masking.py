@@ -360,7 +360,12 @@ def restore_edge_codes(source: str, translation: str) -> str:
                 lead is None or lead.group(0) in src_codes or "?" in lead.group(0)
                 or _pawn_symbol(lead.group(0))):
             inner_src = source[len(start_run):len(source) - len(end_run)]
-            out = start_run + _restore_quotes(inner_src, body)
+            # the source's trailing codes stand behind its closing quote: keep them there
+            _, _, tail_run, tail_codes = _edge_runs(body)
+            if not tail_codes or tail_codes != end_codes[-len(tail_codes):]:
+                tail_run = ""
+            core = body[:len(body) - len(tail_run)]
+            out = start_run + _restore_quotes(inner_src, core) + tail_run
     if end_run and not out.endswith(end_run):
         _, _, dst_run, dst_codes = _edge_runs(out)
         kept = len(dst_codes) if dst_codes and dst_codes == end_codes[len(end_codes) - len(dst_codes):] else 0

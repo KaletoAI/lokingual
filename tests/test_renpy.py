@@ -803,9 +803,15 @@ def test_multi_language_persistent_flags_and_single_cycling_toggle(tmp_path, R):
         def __getattr__(self, _name):
             return None
 
+    class Config:
+        """Like Ren'Py's: an unknown variable is a plain Exception, which hasattr() does not catch."""
+        def __getattr__(self, name):
+            raise Exception(f"config.{name} is not a known configuration variable.")
+
     def make_runtime(persistent_obj, cur_lang=None):
         prefs = types.SimpleNamespace(language=cur_lang)
-        cfg = types.SimpleNamespace(keymap={}, underlay=[])
+        cfg = Config()
+        cfg.__dict__.update(keymap={}, underlay=[])
 
         def change_language(new_lang):
             prefs.language = new_lang

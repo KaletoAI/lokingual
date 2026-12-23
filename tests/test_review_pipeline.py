@@ -239,14 +239,14 @@ def test_2_first_batch_400_probed_then_split_and_3_split_limit(tmp_path, paralle
     for i in range(1, 6):
         assert mem.translation(f"good {i}") == f"DE good {i}"
 
-    # Limit: > 3 batches in a row needing splitting without a clean batch success raises BadRequest
+    # One bad text in every batch: splitting works each time, so the run goes on to the end
     bad_batches = ["clean 0", "clean 1"] + [
         t for k in range(1, 5) for t in (f"POISON_{k}", f"ok_{k}")
     ]
     mem_lim = TranslationMemory(str(tmp_path / f"lim_{parallel}.sqlite"), "de")
-    with pytest.raises(BadRequest):
-        translate(_units(*bad_batches), mem_lim, PoisonTextProvider(), ["m1"], language="German",
-                  token_budget=13, log=lambda *_: None, parallel=parallel)
+    st = translate(_units(*bad_batches), mem_lim, PoisonTextProvider(), ["m1"], language="German",
+                   token_budget=13, log=lambda *_: None, parallel=parallel)
+    assert (st.ok, st.failed) == (6, 4)
 
 
 # ------------------------------------------------------------------ 3. Edge whitespace
@@ -309,8 +309,16 @@ def test_4_is_policy_block_structured_codes_and_schema_exclusions():
     for body in true_bodies:
         assert _is_policy_block(400, body) is True
 
-    # Status 451 is always a block, even with an empty body
-    assert _is_policy_block(451, "") is True
+    # Region, firewall and account answers say nothing about the text
+    assert _is_policy_block(451, "") is False
+    assert _is_policy_block(451, json.dumps({"error": {"code": "content_filter"}})) is True
+    for msg in ("Request blocked by Cloudflare WAF", "Your request was blocked by our firewall",
+                "Not available in your region. See usage policies.", "Project has been flagged as suspicious",
+                "Invalid value for 'max_tokens': blocked by provider settings"):
+        assert _is_policy_block(403, json.dumps({"error": {"message": msg}})) is False, msg
+    for msg in ("Your prompt was flagged as potentially violating our usage policy.",
+                "Your input was flagged by moderation", "The answer was blocked by the safety filter"):
+        assert _is_policy_block(400, json.dumps({"error": {"message": msg}})) is True, msg
     assert _is_policy_block(500, true_bodies[0]) is False
 
 
