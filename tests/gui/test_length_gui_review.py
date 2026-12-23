@@ -103,8 +103,8 @@ def test_columns_headers_alignment_and_numeric_sort(qtbot, workspace, monkeypatc
     assert w.model.headerData(COL_DST_CHARS, Qt.Orientation.Horizontal, Qt.ItemDataRole.ToolTipRole) == (
         "Characters of the translation (red: longer than its limit)"
     )
-    assert w.table.columnWidth(COL_SRC_CHARS) == 70
-    assert w.table.columnWidth(COL_DST_CHARS) == 70
+    assert w.table.columnWidth(COL_SRC_CHARS) == 90
+    assert w.table.columnWidth(COL_DST_CHARS) == 90
 
     right_vcenter = int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
     assert w.model.index(0, COL_SRC_CHARS).data(Qt.ItemDataRole.TextAlignmentRole) == right_vcenter

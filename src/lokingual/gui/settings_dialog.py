@@ -1370,7 +1370,9 @@ class ProvidersTab(QWidget):
 
     def show_probe_result(self, result: reasoning.ProbeResult) -> None:
         """Result table (tests patch this to avoid the modal dialog)."""
-        ProbeResultDialog(result, self).exec()
+        dialog = ProbeResultDialog(result, self)
+        dialog.exec()
+        dialog.deleteLater()
 
     def _on_probe_failed(self, message: str) -> None:
         if self._closed:

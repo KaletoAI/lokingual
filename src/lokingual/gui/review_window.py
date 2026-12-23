@@ -136,6 +136,7 @@ class ReviewModel(QAbstractTableModel):
         self._length_tiers: tuple[Tier, ...] = DEFAULT_TIERS
         self._glossary = None                          # core.glossary.Glossary (filter "Glossary")
         self._gloss_cache: dict[tuple[str, str], str] = {}
+        self.glossary_pending = False                  # a worker checks the translations: do not check them here
         self.revision = 0                              # counts changes of the rows (sort ranks of ReviewFilter)
         self.set_rows(rows)
 
@@ -189,6 +190,8 @@ class ReviewModel(QAbstractTableModel):
             return ""
         key = (r["source"], r["translation"])
         if key not in self._gloss_cache:
+            if self.glossary_pending:
+                return ""
             self._gloss_cache[key] = self._problem_text(self._glossary, key)
         return self._gloss_cache[key]
 
@@ -727,7 +730,7 @@ class _ClampedLabel(QLabel):
 
 
 class _CompactSpinBox(QSpinBox):
-    """QSpinBox that shrinks cleanly in narrow windows while keeping its full sizeHint when wide."""
+    """QSpinBox that shrinks cleanly in narrow windows and gets its full width when there is room."""
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -736,6 +739,11 @@ class _CompactSpinBox(QSpinBox):
     def minimumSizeHint(self) -> QSize:                            # noqa: N802 (Qt name)
         h = super().minimumSizeHint()
         return QSize(min(h.width(), 64), h.height())
+
+    def sizeHint(self) -> QSize:                                   # noqa: N802 (Qt name)
+        h = super().sizeHint()
+        self.setMaximumWidth(h.width())
+        return QSize(min(h.width(), 92), h.height())               # the rest comes from its stretch factor
 
 
 EDITOR_HEIGHT_KEY = "review/editor_height"
@@ -770,6 +778,7 @@ class ReviewWindow(QWidget):
         self._similar_lookup = None                # Workspace.similar_snapshot, made on first use
         self._similar_job: Job | None = None       # builds a large reuse index off the GUI thread
         self._similar_pending = False              # ... and its result has not arrived yet
+        self._glossary_row: int | None = None      # the row that was open when that check started
         self._glossary_job: Job | None = None      # checks many translations for the "Glossary" filter
         self._similar_checked: set[int] = set()    # source rows looked up already
         # source rows built without memory entry (as no entry); _sync_rows_from_memory skips them
@@ -926,7 +935,7 @@ class ReviewWindow(QWidget):
         self.scope_combo.currentIndexChanged.connect(
             lambda _i: self._on_filter_scope(self.scope_combo.currentData() or SCOPE_BOTH)
         )
-        self.package_combo = ElidedCombo(self, max_width=260)
+        self.package_combo = ElidedCombo(self, max_width=260, hint_width=118)     # grows when there is room
         self.package_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.package_combo.setMinimumContentsLength(6)     # shrinks at 700 px also with Windows fonts
         self.package_combo.currentIndexChanged.connect(
@@ -963,11 +972,11 @@ class ReviewWindow(QWidget):
         for label, w in (("Status:", self.status_combo), ("Model:", self.model_combo),
                          ("Package:", self.package_combo)):
             row.addWidget(QLabel(label, self))
-            row.addWidget(w)
+            row.addWidget(w, 100 if w is self.package_combo else 0)
         row.addWidget(QLabel("Length:", self))
-        row.addWidget(self.src_min_spin)
+        row.addWidget(self.src_min_spin, 20)
         row.addWidget(QLabel("to", self))
-        row.addWidget(self.src_max_spin)
+        row.addWidget(self.src_max_spin, 20)
         row.addStretch(1)
         box = QVBoxLayout()
         box.addLayout(search_row)
@@ -995,8 +1004,8 @@ class ReviewWindow(QWidget):
             (COL_STATUS, 90),
             (COL_SOURCE, 380),
             (COL_TRANSLATION, 380),
-            (COL_SRC_CHARS, 70),
-            (COL_DST_CHARS, 70),
+            (COL_SRC_CHARS, 90),
+            (COL_DST_CHARS, 90),
             (COL_MODEL, 120),
         ):
             self.table.setColumnWidth(col, width)
@@ -1261,26 +1270,33 @@ class ReviewWindow(QWidget):
         self._stop_glossary_job()
         if status == GLOSSARY:
             pairs = self.model.unchecked_pairs()
-            if len(pairs) >= GLOSSARY_JOB_ROWS:    # seconds for 100k rows: the filter follows when it is done
+            if len(pairs) >= GLOSSARY_JOB_ROWS:    # seconds for 100k rows: the table fills when it is done
                 job = Job(self.model.glossary_check(pairs))
                 job.done.connect(self._on_glossary_checked)
                 job.failed.connect(lambda _msg: self._on_glossary_checked(None))
                 self._glossary_job = job
-                self._update_count()
+                self._glossary_row = self._current
+                self.model.glossary_pending = True
                 job.start()
-                return
         self._apply_filter(self.proxy.set_status, status)
 
     def _on_glossary_checked(self, result) -> None:
         self._glossary_job = None
+        self.model.glossary_pending = False
         if result is not None:
             self.model.add_glossary_check(result)
         self._apply_filter(self.proxy.set_status, GLOSSARY)
+        row = self._proxy_of(self._glossary_row)
+        if self._current is not None and self._current != self._glossary_row and row >= 0 and not self.is_dirty():
+            self.select_proxy_row(row)
+        elif self._current is not None:
+            self._show_info(self.current_row())
 
     def _stop_glossary_job(self) -> None:
         if self._glossary_job is not None:
             detach(self._glossary_job)
             self._glossary_job = None
+            self.model.glossary_pending = False
 
     def _on_filter_text(self, text: str) -> None:
         if text.strip() and self.model.rowCount() >= SEARCH_DELAY_ROWS:      # filtering 100k rows per keystroke: wait for a pause
@@ -2060,6 +2076,8 @@ class ReviewWindow(QWidget):
             self._show_row(row)
         elif self._current is not None:
             self._update_length_line()
+            self._fill_similar(self._current)      # its lookup was reset above
+            self._show_info(self.current_row())
         self._fill_models()
         self._update_count()
 
@@ -2171,9 +2189,11 @@ class ReviewWindow(QWidget):
         everything = self._done_pairs(range(self.model.rowCount()))
         find = self.search_edit.text() if self.proxy._scope != SCOPE_SOURCE else ""
         dlg = self._replace_dialog(shown, everything, find)
-        if not dlg.exec():
-            return
-        changes = dlg.changes()
+        try:
+            changes = dlg.changes() if dlg.exec() else []
+        finally:
+            if isinstance(dlg, QObject):
+                dlg.deleteLater()                  # holds all texts
         if not any(not c.skip for c in changes):
             return
         try:

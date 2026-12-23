@@ -130,9 +130,11 @@ class ElidedCombo(QComboBox):
     """Non-editable combo whose shown text is shortened in the middle when it does not fit
     (e.g. "fake — trustedrouter/ab…-flash — In $0.50 / Out $1.50": the price at the end stays)."""
 
-    def __init__(self, parent: QWidget | None = None, *, max_width: int | None = None):
+    def __init__(self, parent: QWidget | None = None, *, max_width: int | None = None,
+                 hint_width: int | None = None):
         super().__init__(parent)
         self._max_width = max_width
+        self._hint_width = hint_width or max_width     # asked for at first; a stretch factor gives more
         if max_width is not None:
             self.setMaximumWidth(max_width)
             model = self.model()
@@ -156,7 +158,7 @@ class ElidedCombo(QComboBox):
             QStyle.ComplexControl.CC_ComboBox, opt, QStyle.SubControl.SC_ComboBoxEditField, self
         )
         chrome = max(28, 200 - field.width())
-        wanted = min(self._max_width, max(min_h.width(), widest + chrome + 6))
+        wanted = min(self._hint_width, max(min_h.width(), widest + chrome + 6))
         return QSize(wanted, hint.height())
 
     def paintEvent(self, _event) -> None:                # noqa: N802 (Qt name)

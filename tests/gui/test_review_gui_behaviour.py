@@ -313,3 +313,99 @@ def test_general_tab_keeps_a_big_batch_size(qtbot, cfg):
     tab = GeneralTab({"batch_tokens": 50000}, {})
     qtbot.addWidget(tab)
     assert tab.batch_spin.value() == 50000
+
+
+def _alpha_glossary():
+    class Term:
+        term = "alpha"
+
+        def expected(self):
+            return "Alpha"
+
+    class Glossary:
+        def problems(self, source, translation):
+            assert threading.current_thread() is not threading.main_thread()
+            gate.wait(5)
+            return [Term()] if "alpha" in source else []
+
+    gate = threading.Event()
+    return Glossary(), gate
+
+
+def test_running_glossary_check_shows_nothing_and_never_checks_in_the_window(qtbot, workspace, monkeypatch):
+    """"Re-translate all shown" must not get the rows of the filter before."""
+    glossary, gate = _alpha_glossary()
+    for r in workspace.strings():
+        workspace.memory.set(r["source"], "DE " + r["source"], TRANSLATED, "m")
+    monkeypatch.setattr(ReviewWindow, "_load_glossary", lambda self: glossary)
+    monkeypatch.setattr(rw, "GLOSSARY_JOB_ROWS", 1)
+    monkeypatch.setattr(ReviewWindow, "_show_info", lambda self, r: None)
+    review = ReviewWindow(workspace, None)
+    qtbot.addWidget(review)
+    review.status_combo.setCurrentIndex(0)
+    row = next(i for i in range(review.model.rowCount()) if "alpha" in review.model.row_dict(i)["source"])
+    review.select_source_row(row)
+    review.status_combo.setCurrentIndex(review.status_combo.findData(GLOSSARY))
+    assert review.shown_sources() == [] and review.count_label.text() == "checking…"
+    review.src_min_spin.setValue(2)                        # another filter meanwhile: no check in this thread
+    gate.set()
+    qtbot.waitUntil(lambda: review._glossary_job is None, timeout=5000)
+    assert review.shown_sources() and all("alpha" in s for s in review.shown_sources())
+    assert review._current == row                          # the open row is open again
+    gate.clear()
+    review.glossary_changed()                              # saved glossary: checked in the worker again
+    review.src_min_spin.setValue(0)
+    assert review.shown_sources() == []
+    review.status_combo.setCurrentIndex(0)                 # leaving the filter stops the check
+    assert not review.model.glossary_pending and review.proxy.rowCount() == review.model.rowCount()
+    gate.set()
+    qtbot.waitUntil(lambda: not running_jobs(), timeout=5000)
+
+
+def test_similar_suggestion_arrives_for_a_row_with_unsaved_text(qtbot, workspace, monkeypatch):
+    monkeypatch.setattr(rw, "SYNC_INDEX_MAX", 0)
+    src = next(r["source"] for r in workspace.strings()
+               if r["source"].startswith("[INITIATOR_nameDef] waved at alpha"))
+    workspace.memory.set("[INITIATOR_nameDef] waved at the alpha.", "[INITIATOR_nameDef] winkte dem Alpha zu.",
+                         TRANSLATED, "m")
+    review = ReviewWindow(workspace, None)
+    qtbot.addWidget(review)
+    review.select_source_row(_row(review, src))
+    review.translation_edit.setPlainText("angefangen")
+    review.reload_from_memory()                            # the first index is still being built
+    qtbot.waitUntil(lambda: review.current_row().get("suggestion_source") == "similar", timeout=5000)
+    assert review.translation_edit.toPlainText() == "angefangen"
+
+
+@pytest.mark.parametrize("mode", ["light", "dark"])
+def test_progress_text_is_readable_and_focus_is_visible(qapp, qtbot, mode):
+    from PySide6.QtWidgets import QCheckBox, QLineEdit, QProgressBar, QRadioButton, QTabBar, QVBoxLayout, QWidget
+
+    from lokingual.gui import theme
+    theme.apply_theme(qapp, mode)
+    try:
+        box = QWidget()
+        qtbot.addWidget(box)
+        lay = QVBoxLayout(box)
+        other, bar, tabs = QLineEdit(), QProgressBar(), QTabBar()
+        tabs.addTab("One")
+        tabs.addTab("Two")
+        bar.setValue(100)
+        bar.setTextVisible(False)
+        targets = [QCheckBox("a"), QRadioButton("b"), tabs]
+        for w in (other, bar, *targets):
+            lay.addWidget(w)
+        box.show()
+        qtbot.waitExposed(box)
+        chunk = bar.grab().toImage().pixelColor(bar.width() // 2, bar.height() // 2).name()
+        a, b = sorted(map(theme.relative_luminance, (chunk, theme.current_tokens().text)))
+        assert (b + 0.05) / (a + 0.05) >= 4.5
+        for w in targets:
+            other.setFocus()
+            qapp.processEvents()
+            before = w.grab().toImage()
+            w.setFocus(Qt.FocusReason.TabFocusReason)
+            qapp.processEvents()
+            assert w.grab().toImage() != before, type(w).__name__
+    finally:
+        theme.apply_theme(qapp, "light")

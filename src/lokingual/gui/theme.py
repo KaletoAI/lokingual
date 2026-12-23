@@ -245,13 +245,16 @@ QTabBar::tab:selected {{
     color: {t.accent};
     border-bottom: 2px solid {t.accent};
 }}
+QTabBar::tab:selected:focus {{
+    background-color: {nav_checked_bg};
+}}
 QHeaderView::section, QTableCornerButton::section {{
     background-color: {t.surface_alt};
     color: {t.text};
     border: none;
     border-bottom: 1px solid {t.border};
     border-right: 1px solid {t.border};
-    padding: 4px 6px;
+    padding: 4px 18px 4px 6px;
 }}
 QTableView, QTableWidget {{
     background-color: {t.surface};
@@ -270,7 +273,7 @@ QProgressBar {{
     text-align: center;
 }}
 QProgressBar::chunk {{
-    background-color: {t.accent_fill};
+    background-color: {_blend(t.surface, t.accent_fill, 0.45)};
     border-radius: {RADIUS - 1}px;
 }}
 QGroupBox {{
@@ -398,6 +401,14 @@ QRadioButton::indicator:checked:hover {{
         stop:0.48 {t.accent_fill_hover}, stop:1 {t.accent_fill_hover}
     );
 }}
+QCheckBox::indicator:focus, QRadioButton::indicator:focus {{
+    width: 12px;
+    height: 12px;
+    border: 2px solid {t.accent};
+}}
+QCheckBox::indicator:checked:focus, QRadioButton::indicator:checked:focus {{
+    border: 2px solid {t.text};
+}}
 QCheckBox::indicator:disabled, QRadioButton::indicator:disabled {{
     background-color: {t.surface_alt};
     border-color: {t.border};
@@ -467,7 +478,7 @@ QPushButton[role="primary"]:hover {{
     border-color: {t.accent_fill_hover};
 }}
 QPushButton[role="primary"]:focus {{
-    border-color: {t.accent_hover};
+    border-color: {t.text};
 }}
 QPushButton[role="primary"]:disabled {{
     background-color: {t.surface_alt};
