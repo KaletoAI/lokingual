@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QDialogBut
 from ..core import glossary as g
 from ..core.errors import LokingualError
 from .theme import set_role
-from .workers import Job
+from .workers import Job, detach
 
 COL_TERM, COL_TRANSLATION, COL_KEEP, COL_CASE, COL_GENDER, COL_NOTE = range(6)
 HEADERS = ["Term (source)", "Translation", "Keep as is", "Match case", "Character", "Note for the model"]
@@ -337,7 +337,8 @@ class GlossaryDialog(QDialog):
     def _stop_job(self) -> None:
         self._closed = True
         if self._job is not None:
-            self._job.cancel()
+            detach(self._job)
+            self._job = None
 
     def reject(self) -> None:
         self._stop_job()

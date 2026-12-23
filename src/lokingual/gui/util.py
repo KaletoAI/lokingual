@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import sqlite3
 
 from PySide6.QtCore import QRect, QSize, Qt
 from PySide6.QtGui import QGuiApplication
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+SAVE_ERRORS = (OSError, ValueError, sqlite3.Error)       # what saving the translation memory can raise
 OUTPUT_FACTOR = 1.3          # expected output tokens per input token (translations are a bit longer)
 
 

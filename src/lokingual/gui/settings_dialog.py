@@ -1954,10 +1954,11 @@ class GeneralTab(QWidget):
         self.lang_combo.setCurrentIndex(max(0, self.lang_combo.findData(current)))
         self.lang_combo.setMaximumWidth(460)
         self.batch_spin = QSpinBox()
-        self.batch_spin.setRange(BATCH_MIN, BATCH_MAX)
+        batch = int(draft.get("batch_tokens", 2000))
+        self.batch_spin.setRange(min(BATCH_MIN, max(1, batch)), max(BATCH_MAX, batch))   # keep a size set elsewhere
         self.batch_spin.setSingleStep(100)
         self.batch_spin.setSuffix(" tokens")
-        self.batch_spin.setValue(int(draft.get("batch_tokens", 2000)))
+        self.batch_spin.setValue(batch)
         self.batch_spin.setMaximumWidth(460)
         raw_limit = draft.get("length_limit", True)
         limit_on = raw_limit if isinstance(raw_limit, bool) else bool(raw_limit)

@@ -9,7 +9,7 @@ from __future__ import annotations
 import html
 from dataclasses import dataclass, field
 
-from PySide6.QtCore import QCoreApplication, Qt, Signal
+from PySide6.QtCore import QCoreApplication, Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QLabel,
                                QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
@@ -22,14 +22,15 @@ from ..core.workspace import ProviderInfo, Workspace, WorkspaceError
 from .icons import icon
 from .settings_dialog import BATCH_HINT, BATCH_MAX, BATCH_MIN, LENGTH_TOOLTIP
 from .theme import set_role
-from .util import NO_MODEL, OUTPUT_FACTOR, ElidedCombo, FitScrollBody, approx_cost, model_label, plural, provider_label
+from .util import NO_MODEL, OUTPUT_FACTOR, SAVE_ERRORS, ElidedCombo, FitScrollBody, approx_cost, model_label, plural, provider_label
 from .widgets import BannerLabel
-from .workers import Job
+from .workers import Job, detach
 
 NO_PROVIDER_TEXT = "No LLM provider configured – open Settings → Providers to add one."
 STATUS_CHOICES = ((OPEN, "Open"), (FAILED, "Failed"), (STALE, "Stale"), (REFUSED, "Refused"),
                   (TRANSLATED, "Translated"), (REVIEWED, "Reviewed"))
 MODEL_ROLE = Qt.ItemDataRole.UserRole + 2
+REUSE_DELAY_MS = 300               # an option changed while a slow check runs: wait for further changes
 REUSE_GRACE_MS = 150               # wait this long for the reuse check before showing "checking…"
 REASONING_WARN_SHARE = 0.3          # warn when reasoning tokens exceed this share of the output tokens
 REASONING_WARNING = ("This model spends most output tokens on reasoning. Turn reasoning off: "
@@ -61,6 +62,7 @@ class RunResult:
     build: object | None = None        # BuildResult when deployed
     stopped: bool = False
     provider: str = ""
+    deploy_error: str = ""             # the translation finished, the deploy after it failed
 
 
 class TranslateDialog(QDialog):
@@ -200,6 +202,11 @@ class TranslateDialog(QDialog):
         self._reuse = None                             # last ReuseReport
         self.reuse_job: Job | None = None              # the running reuse check (latest selection)
         self._reuse_jobs: list[Job] = []               # all reuse checks whose thread may still run
+        self._reuse_args: tuple[str | None, list[str] | None] = (None, None)
+        self._reuse_timer = QTimer(self)
+        self._reuse_timer.setSingleShot(True)
+        self._reuse_timer.setInterval(REUSE_DELAY_MS)
+        self._reuse_timer.timeout.connect(self._check_reuse)
         self._status_row_widgets = [self.status_checks[s] for s in self.status_checks]
         self._setup_selected_mode()
         return box
@@ -702,11 +709,21 @@ class TranslateDialog(QDialog):
 
     def _update_reuse(self, provider: str | None = None, texts: list[str] | None = None) -> None:
         """Check the reuse of the current selection in a worker (seconds for ~100k strings the
-        first time); a fast check is shown at once, a slow one says "checking…" meanwhile."""
-        self._stop_reuse(wait=False)
+        first time); a fast check is shown at once, a slow one says "checking…" meanwhile. While a
+        slow one runs, further changes are collected before the next check starts."""
+        slow = self._reuse_timer.isActive() or any(j.is_running() for j in self._reuse_jobs)
+        self._stop_reuse()
         self._reuse = None
         self.reuse_btn.setEnabled(False)
         self.reuse_label.setText("Reuse: checking existing translations…")
+        self._reuse_args = (provider, texts)
+        if slow:
+            self._reuse_timer.start()
+        else:
+            self._check_reuse()
+
+    def _check_reuse(self) -> None:
+        provider, texts = self._reuse_args
         ws, selection = self.ws, self.selection()
         job = Job(lambda log, should_stop: ws.reuse_report(selection, provider, should_stop=should_stop,
                                                            texts=texts), self)
@@ -736,15 +753,15 @@ class TranslateDialog(QDialog):
         if job is self.reuse_job:
             self.reuse_job = None
 
-    def _stop_reuse(self, wait: bool) -> None:
-        """Cancel the running reuse checks; with ``wait`` until their threads have ended (before
-        the dialog is destroyed: destroying a running QThread aborts the process)."""
+    def _stop_reuse(self) -> list[Job]:
+        """Cancel the running and the planned reuse check without waiting. Returns the jobs
+        whose threads may still be ending."""
+        self._reuse_timer.stop()
         self.reuse_job = None
-        for job in list(self._reuse_jobs):
-            job.cancel()
-            if wait:
-                while not job.wait():              # stops within one chunk of strings
-                    pass
+        jobs, self._reuse_jobs[:] = list(self._reuse_jobs), []
+        for job in jobs:
+            detach(job)
+        return jobs
 
     def _show_reuse(self, rep) -> None:
         self._reuse = rep
@@ -766,8 +783,8 @@ class TranslateDialog(QDialog):
             return 0
         try:
             n = self.ws.apply_reuse(self.selection())
-        except (WorkspaceError, OSError) as e:
-            self._show_error(str(e))
+        except (WorkspaceError, *SAVE_ERRORS) as e:
+            self._show_error(str(e), "Could not reuse translations")
             return 0
         self.log_view.appendPlainText(f"Reused existing translations for {plural(n, 'string')}.")
         self._fill_models()
@@ -810,10 +827,18 @@ class TranslateDialog(QDialog):
             return
         if not secrets.get_key(provider) and not self._confirm_missing_key(provider):
             return
-        self._stop_reuse(wait=True)
+        ending = self._stop_reuse()
         info = self.provider_info(provider)
         self._reset_progress()
-        job = Job(self._make_job(provider, selection), self)
+        translate = self._make_job(provider, selection)
+
+        def run(log, should_stop, progress) -> RunResult:
+            for check in ending:                   # cancelled reuse checks: let them end first
+                while not check.wait(200):
+                    pass
+            return translate(log, should_stop, progress)
+
+        job = Job(run, self)
         job.log.connect(self.log_view.appendPlainText)
         job.progress.connect(self._on_progress)
         job.done.connect(self._on_done)
@@ -855,7 +880,10 @@ class TranslateDialog(QDialog):
             build = None
             if deploy:
                 log("Deploying translation …")
-                build = ws.build()
+                try:
+                    build = ws.build()
+                except Exception as e:             # the paid translations are saved: still show the result
+                    return RunResult(stats, provider=provider, deploy_error=str(e) or type(e).__name__)
             return RunResult(stats, build, provider=provider)
         return run
 
@@ -924,6 +952,9 @@ class TranslateDialog(QDialog):
         refused = list(getattr(result.stats, "refused_texts", []) or [])
         if refused:
             self._offer_retry(refused, result.provider)
+        if result.deploy_error:
+            self._show_error("The translation is finished and saved, but it could not be deployed:\n\n"
+                             f"{result.deploy_error}", "Deploy failed")
 
     def _summary(self, r: RunResult) -> str:
         st = r.stats
@@ -938,6 +969,8 @@ class TranslateDialog(QDialog):
             parts.append("The token budget was reached – the run stopped early.")
         if r.build is not None:
             parts.append(self._build_summary(r.build))
+        if r.deploy_error:
+            parts.append(f"Deploy failed: {r.deploy_error}")
         over = getattr(st, "too_long", 0) or 0
         if over > 0:
             if over == 1:
@@ -1016,8 +1049,8 @@ class TranslateDialog(QDialog):
         self.summary.setText("The run failed – see the log.")
         self._show_error(message)
 
-    def _show_error(self, message: str) -> None:
-        QMessageBox.critical(self, "Translation failed", message)
+    def _show_error(self, message: str, title: str = "Translation failed") -> None:
+        QMessageBox.critical(self, title, message)
 
     def _on_finished(self) -> None:
         job, self.job = self.job, None
@@ -1091,7 +1124,7 @@ class TranslateDialog(QDialog):
             if self._confirm_stop():
                 self.stop()
             return
-        self._stop_reuse(wait=True)
+        self._stop_reuse()
         super().closeEvent(event)
 
     def reject(self) -> None:                      # Escape key
@@ -1102,6 +1135,6 @@ class TranslateDialog(QDialog):
         super().reject()
 
     def done(self, result: int) -> None:
-        self._stop_reuse(wait=True)
+        self._stop_reuse()
         super().done(result)
 

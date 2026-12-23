@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox, QFi
 
 from ..core import fonts
 from .theme import current_tokens, set_role
-from .workers import Job
+from .workers import Job, detach
 
 
 def suggestion_chars(needed) -> set[str]:
@@ -191,8 +191,8 @@ class FontDialog(QDialog):
 
     def reject(self) -> None:
         if self._job is not None:
-            self._job.cancel()
-            self._job.wait(5000)
+            detach(self._job)
+            self._job = None
         super().reject()
 
 

@@ -11,10 +11,12 @@ Usage::
     job.cancel()                       # cooperative: should_stop() becomes True
 
 All signals are delivered on the GUI thread (queued connections), so slots may
-touch widgets. Keep a reference to the Job until ``finished`` fires.
+touch widgets. A started Job is kept alive until its thread has ended; a window that closes earlier
+calls ``detach(job)``.
 """
 from __future__ import annotations
 
+import atexit
 import inspect
 import re
 import threading
@@ -22,6 +24,7 @@ import time
 import traceback
 from typing import Any, Callable
 
+import shiboken6
 from PySide6.QtCore import QCoreApplication, QObject, Qt, QThread, QTimer, Signal
 
 from ..core.llm import AuthError, BadRequest, ProviderError
@@ -139,6 +142,35 @@ def _wants_progress(fn: Callable) -> bool:
     return sum(1 for p in params if p.kind in pos) >= 3
 
 
+_jobs: set["Job"] = set()       # started jobs whose thread has not ended (destroying a running QThread aborts)
+
+
+def running_jobs() -> list["Job"]:
+    """All started jobs, detached ones too, whose thread still runs."""
+    return [job for job in list(_jobs) if job.is_running()]
+
+
+def detach(job: "Job") -> None:
+    """Cancel ``job`` and forget it: its signals no longer arrive and its owner may go away at
+    once; the thread ends by itself. ``MainWindow.shutdown`` waits for what is left at the end."""
+    job.cancel()
+    if not shiboken6.isValid(job):
+        return
+    job.blockSignals(True)
+    job.setParent(None)
+    if job in _jobs:
+        job.detached = True                    # _release deletes it
+    else:
+        job.deleteLater()
+
+
+@atexit.register
+def _end_jobs() -> None:
+    for job in running_jobs():
+        job.cancel()
+        job._thread.wait(10000)
+
+
 class Job(QObject):
     """Owns a QThread. ``fn(log, should_stop)`` or ``fn(log, should_stop, progress)``."""
     log = Signal(str)
@@ -151,6 +183,7 @@ class Job(QObject):
     def __init__(self, fn: Callable[..., Any], parent: QObject | None = None):
         super().__init__(parent)
         self._stop = threading.Event()
+        self.detached = False
         self._thread = QThread()
         self._runner = _Runner(fn, self._stop)
         self._runner.moveToThread(self._thread)
@@ -172,7 +205,16 @@ class Job(QObject):
         if beat is not None:
             beat.acquire()
             self._thread.finished.connect(beat.release)
+        _jobs.add(self)
+        self._thread.finished.connect(self._release)
         self._thread.start()
+
+    def _release(self) -> None:
+        """The thread has ended (GUI thread)."""
+        self._thread.wait(1000)
+        _jobs.discard(self)
+        if self.detached:
+            self.deleteLater()
 
     def cancel(self) -> None:
         self._stop.set()

@@ -32,7 +32,7 @@ from .util import (
     format_cost,
 )
 from .widgets import ElidedLabel, EmptyState, WaitDialog
-from .workers import Job
+from .workers import Job, running_jobs
 
 SETTINGS_ORG = "Lokingual"
 SETTINGS_APP = "Lokingual"
@@ -1068,6 +1068,15 @@ class MainWindow(QMainWindow):
         if dialog in self._dialogs:
             self._dialogs.remove(dialog)
 
+    def _exec(self, dialog: Any) -> int:
+        """Run a modal dialog and delete it afterwards."""
+        self._keep(dialog)
+        try:
+            return dialog.exec()
+        finally:
+            self._forget(dialog)
+            dialog.deleteLater()
+
     def open_translate(
         self,
         texts: list[str] | None = None,
@@ -1132,8 +1141,7 @@ class MainWindow(QMainWindow):
         if ws is None:
             return
         from .glossary_dialog import GlossaryDialog
-        dialog = GlossaryDialog(ws, self)
-        if dialog.exec() and self._review is not None and shiboken6.isValid(self._review):
+        if self._exec(GlossaryDialog(ws, self)) and self._review is not None and shiboken6.isValid(self._review):
             self._review.glossary_changed()
 
     def open_fonts(self) -> None:
@@ -1142,7 +1150,7 @@ class MainWindow(QMainWindow):
         if ws is None or self.is_busy():
             return
         from .font_dialog import FontDialog
-        FontDialog(ws, self).exec()
+        self._exec(FontDialog(ws, self))
 
     def open_backfill(self) -> None:
         """Tools > Assign model to translations without model…: count first, then the user confirms."""
@@ -1244,6 +1252,9 @@ class MainWindow(QMainWindow):
         self._update_status_bar()
         review = self._review
         change = getattr(review, "_last_row_change", None) if review is not None else None
+        if change is not None and getattr(review, "packages", None) and self.workspace is not None:
+            # a review of some packages does not know the others that have the same string
+            change = (*change[:3], self.workspace.packages_of(change[0]))
         if change is not None and self._scanned and self._apply_single_row_change(*change):
             return
         if self.central_stack.currentWidget() is self.stack:
@@ -1472,7 +1483,7 @@ class MainWindow(QMainWindow):
         job = self._job
         translating = self._running_dialog_jobs()
         # background checks (reuse) are stopped without asking, but must be waited for too
-        if job is not None or self._running_dialog_jobs(checks=True):
+        if job is not None or self._running_dialog_jobs(checks=True) or running_jobs():
             confirm = bool(translating) or (self._job_cancellable and self._job_confirm)
             if confirm and not self._confirm_cancel():
                 event.ignore()
@@ -1516,6 +1527,10 @@ class MainWindow(QMainWindow):
             else:
                 msg = "Waiting for background task to finish…"
             self._wait_for(dialog_job, msg)
+        for left in running_jobs():                  # detached by windows that are closed already
+            if left is not self._job:
+                left.cancel()
+                self._wait_for(left, "Waiting for background task to finish…")
         job = self._job
         if job is None:
             return

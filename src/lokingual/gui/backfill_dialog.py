@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFormLayout
 from ..core.workspace import Workspace, WorkspaceError
 from .icons import icon
 from .theme import set_role
-from .util import provider_label
+from .util import SAVE_ERRORS, provider_label
 
 
 class BackfillDialog(QDialog):
@@ -77,7 +77,7 @@ class BackfillDialog(QDialog):
             return
         try:
             self.assigned = self.ws.backfill_model(provider)
-        except (WorkspaceError, OSError, ValueError) as e:
+        except (WorkspaceError, *SAVE_ERRORS) as e:
             QMessageBox.warning(self, "Assign model", f"Could not assign the model.\n\n{e}")
             return
         super().accept()

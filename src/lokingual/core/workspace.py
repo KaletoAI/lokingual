@@ -231,6 +231,8 @@ class Workspace:
         # (memory state, index, its similar lookups, its exact lookups): caches belong to one index,
         # so a worker that still uses an older index never fills the caches of a newer one
         self._reuse: tuple[tuple, ReuseIndex, dict, dict] | None = None
+        self._reuse_lock = threading.Lock()                     # one thread builds the index, others wait for it
+        self._reuse_urgent = False                              # the main thread waits: build without pauses
         # failed entries whose last output passes the current checks (e.g. after a rule change)
         self.revalidated = self.revalidate()
 
@@ -591,12 +593,39 @@ class Workspace:
             return {}
 
     # ---------------------------------------------------------------- reuse
-    def reuse_index(self) -> ReuseIndex:
-        """Index of the translated/reviewed strings (rebuilt when the memory changed)."""
-        key = self._reuse_key()
-        if self._reuse is None or self._reuse[0] != key:
-            self._reuse = (key, ReuseIndex.from_memory(self.memory, _Breather().tick), {}, {})
-        return self._reuse[1]
+    def reuse_index(self, should_stop: Callable[[], bool] = lambda: False) -> ReuseIndex:
+        """Index of the translated/reviewed strings (rebuilt when the memory changed). Built by one
+        thread at a time; ``should_stop`` cancels building and waiting (WorkspaceError)."""
+        cur = self._reuse
+        if cur is not None and cur[0] == self._reuse_key():
+            return cur[1]
+        main = threading.current_thread() is threading.main_thread()
+        if main:
+            self._reuse_urgent = True
+        try:
+            while not self._reuse_lock.acquire(timeout=0.05):
+                if should_stop():
+                    raise WorkspaceError("Reuse check cancelled.")
+        finally:
+            if main:
+                self._reuse_urgent = False
+        try:
+            key = self._reuse_key()
+            cur = self._reuse
+            if cur is not None and cur[0] == key:      # built while this thread waited
+                return cur[1]
+            breather = _Breather(lambda: self._reuse_urgent or should_stop())
+
+            def tick() -> None:
+                if should_stop():
+                    raise WorkspaceError("Reuse check cancelled.")
+                breather.tick()
+
+            index = ReuseIndex.from_memory(self.memory, tick)
+            self._reuse = (key, index, {}, {})
+            return index
+        finally:
+            self._reuse_lock.release()
 
     def _reuse_key(self) -> tuple:
         return self.memory.state()
@@ -649,7 +678,7 @@ class Workspace:
         Takes seconds for ~100k strings the first time (results are cached until the memory
         changes): the GUI runs it in a worker. ``should_stop`` cancels (WorkspaceError).
         ``texts``: strings_for(selection, provider) when the caller has it already."""
-        index = self.reuse_index()
+        index = self.reuse_index(should_stop)
         todo = self.strings_for(selection, provider) if texts is None else texts
         rep = ReuseReport()
         literal = self._literals()
@@ -946,6 +975,12 @@ class Workspace:
         }
         fields["suggestion_source"], fields["suggestion_text"] = _suggestion(fields, source)
         return fields
+
+    def packages_of(self, source: str) -> list[str]:
+        """Names of all scanned packages with the text ``source``."""
+        mods, units = self.load_scan()
+        return [mods[mid].name for mid, us in units.items()
+                if any(u.source == source and u.translatable for u in us)]
 
     def strings(self, packages=None, similar: bool = True) -> list[dict]:
         """Unique strings of the selection with their memory entry, for the review view.

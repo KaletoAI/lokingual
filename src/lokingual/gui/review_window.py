@@ -5,7 +5,6 @@ import copy
 import html
 import os
 import re
-import sqlite3
 from typing import Any
 
 from PySide6.QtCore import (QAbstractTableModel, QEvent, QItemSelectionModel, QModelIndex, QObject,
@@ -26,13 +25,13 @@ from ..core.length import (
 from ..core.masking import placeholders, placeholders_ok
 from ..core.memory import DONE, LEGACY, REUSE, STATUSES
 from ..core.units import text_hash
-from ..core.workspace import Workspace, WorkspaceError
+from ..core.workspace import Workspace, WorkspaceError, _Breather
 from .icons import icon
 from .replace_dialog import ReplaceDialog
 from .theme import DARK, LIGHT, current_tokens, set_role, status_colors
-from .util import NO_MODEL, ElidedCombo, FitScrollBody, available_screen_geometry, model_label
+from .util import NO_MODEL, SAVE_ERRORS, ElidedCombo, FitScrollBody, available_screen_geometry, model_label
 from .widgets import CompactEdit
-from .workers import Job
+from .workers import Job, detach
 
 COLUMNS = ("Status", "Source", "Translation", "Src chars", "Tr chars", "Model", "Packages")
 (
@@ -73,6 +72,7 @@ RULE_TIP_VALUES = 12                               # values shown per keyword in
 RULE_INFO_VALUES = 4                               # ... and in the info panel
 SEARCH_DELAY_ROWS = 20000                          # from this many rows the search waits for a typing pause
 SEARCH_DELAY_MS = 250
+GLOSSARY_JOB_ROWS = 5000                           # from this many unchecked translations the "Glossary" filter uses a worker
 SUGGESTION_BUTTONS = {                             # suggestion_source -> (button text, what it is)
     "previous": ("Use previous translation", "The translation before it was replaced or reset"),
     "stale": ("Use stale suggestion", "The translation of the old source text (the source changed since)"),
@@ -136,11 +136,13 @@ class ReviewModel(QAbstractTableModel):
         self._length_tiers: tuple[Tier, ...] = DEFAULT_TIERS
         self._glossary = None                          # core.glossary.Glossary (filter "Glossary")
         self._gloss_cache: dict[tuple[str, str], str] = {}
+        self.revision = 0                              # counts changes of the rows (sort ranks of ReviewFilter)
         self.set_rows(rows)
 
     # ---------------------------------------------------------------- data
     def set_rows(self, rows: list[dict]) -> None:
         self.beginResetModel()
+        self.revision += 1
         self._rows = rows
         self._haystack = None
         self._src_haystack = None
@@ -187,9 +189,39 @@ class ReviewModel(QAbstractTableModel):
             return ""
         key = (r["source"], r["translation"])
         if key not in self._gloss_cache:
-            self._gloss_cache[key] = ", ".join(
-                f"{t.term} → {t.expected()}" for t in self._glossary.problems(*key))
+            self._gloss_cache[key] = self._problem_text(self._glossary, key)
         return self._gloss_cache[key]
+
+    @staticmethod
+    def _problem_text(glossary, key: tuple[str, str]) -> str:
+        return ", ".join(f"{t.term} → {t.expected()}" for t in glossary.problems(*key))
+
+    def unchecked_pairs(self) -> list[tuple[str, str]]:
+        """(source, translation) of the finished rows glossary_problem() has not looked at yet."""
+        if not self._glossary:
+            return []
+        keys = ((r["source"], r["translation"]) for r in self._rows if r.get("status") in DONE and r.get("translation"))
+        return [k for k in keys if k not in self._gloss_cache]
+
+    def glossary_check(self, pairs: list[tuple[str, str]]):
+        """Job function: the problems of ``pairs`` with the glossary of now, for add_glossary_check."""
+        glossary = self._glossary
+
+        def check(_log, should_stop):
+            out: dict[tuple[str, str], str] = {}
+            breather = _Breather(should_stop)
+            for key in pairs:
+                if should_stop():
+                    break
+                breather.tick()
+                out[key] = self._problem_text(glossary, key)
+            return glossary, out
+        return check
+
+    def add_glossary_check(self, result) -> None:
+        glossary, problems = result
+        if glossary is self._glossary:
+            self._gloss_cache.update(problems)
 
     @staticmethod
     def _hay(row: dict) -> str:
@@ -242,6 +274,7 @@ class ReviewModel(QAbstractTableModel):
             changes["dst_chars"] = count_chars(changes["translation"])
         r = self._rows[row]
         r.update(changes)
+        self.revision += 1
         if self._haystack is not None:
             self._haystack[row] = self._hay(r)
         if self._src_haystack is not None:
@@ -428,7 +461,49 @@ class ReviewFilter(QSortFilterProxyModel):
         self._model: str | None = ALL_MODELS
         self._src_min: int = 0
         self._src_max: int = 0
+        self._ranks: list[int] | None = None       # source row -> position class in the sorted column
+        self._ranks_for: tuple[int, int] | None = None      # (sort column, model revision) of _ranks
+        self._fast: list[int] | None = None        # _ranks while all rows are sorted or filtered
         self.setDynamicSortFilter(True)
+
+    @staticmethod
+    def _sort_key(r: dict, col: int):
+        if col == COL_SRC_CHARS:
+            return _src_chars(r)
+        if col == COL_DST_CHARS:
+            return _dst_chars(r) if r.get("translation") else 0
+        return ReviewModel._display(r, col)
+
+    def _update_ranks(self, col: int) -> None:
+        """Rank all rows by the sort column at once: comparing two numbers per lessThan() instead of
+        building two texts (seconds for 100k rows)."""
+        model = self.sourceModel()
+        if col < 0 or not isinstance(model, ReviewModel):
+            self._fast = None
+            return
+        if self._ranks_for != (col, model.revision):
+            keys = [self._sort_key(r, col) for r in model._rows]
+            rank = {k: n for n, k in enumerate(sorted(set(keys)))}
+            self._ranks = [rank[k] for k in keys]
+            self._ranks_for = (col, model.revision)
+        self._fast = self._ranks
+
+    def sort(self, column: int, order: Qt.SortOrder = Qt.SortOrder.AscendingOrder) -> None:
+        self._update_ranks(column)
+        try:
+            super().sort(column, order)
+        finally:
+            self._fast = None
+
+    def beginFilterChange(self) -> None:           # noqa: N802 (Qt name)
+        super().beginFilterChange()
+        self._update_ranks(self.sortColumn())      # rows that come back are sorted in
+
+    def endFilterChange(self, *args) -> None:      # noqa: N802 (Qt name)
+        try:
+            super().endFilterChange(*args)
+        finally:
+            self._fast = None
 
     def set_src_length(self, lo: int | None = None, hi: int | None = None) -> None:
         """Only rows whose ``src_chars`` is within ``[lo, hi]`` (0 / None = unbounded)."""
@@ -481,17 +556,13 @@ class ReviewFilter(QSortFilterProxyModel):
         source_left: QModelIndex | QPersistentModelIndex,
         source_right: QModelIndex | QPersistentModelIndex,
     ) -> bool:
+        ranks = self._fast
+        if ranks is not None:
+            return ranks[source_left.row()] < ranks[source_right.row()]
         col = source_left.column()
-        if col in (COL_SRC_CHARS, COL_DST_CHARS):
-            model: ReviewModel = self.sourceModel()  # type: ignore[assignment]
-            left = model.row_dict(source_left.row())
-            right = model.row_dict(source_right.row())
-            if col == COL_SRC_CHARS:
-                return _src_chars(left) < _src_chars(right)
-            l_val = _dst_chars(left) if left.get("translation") else 0
-            r_val = _dst_chars(right) if right.get("translation") else 0
-            return l_val < r_val
-        return super().lessThan(source_left, source_right)
+        model: ReviewModel = self.sourceModel()  # type: ignore[assignment]
+        return (self._sort_key(model.row_dict(source_left.row()), col)
+                < self._sort_key(model.row_dict(source_right.row()), col))
 
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex | QPersistentModelIndex) -> bool:
         model: ReviewModel = self.sourceModel()  # type: ignore[assignment]
@@ -698,6 +769,8 @@ class ReviewWindow(QWidget):
         self.model.set_glossary(self._load_glossary())
         self._similar_lookup = None                # Workspace.similar_snapshot, made on first use
         self._similar_job: Job | None = None       # builds a large reuse index off the GUI thread
+        self._similar_pending = False              # ... and its result has not arrived yet
+        self._glossary_job: Job | None = None      # checks many translations for the "Glossary" filter
         self._similar_checked: set[int] = set()    # source rows looked up already
         # source rows built without memory entry (as no entry); _sync_rows_from_memory skips them
         # while they still have none
@@ -714,7 +787,6 @@ class ReviewWindow(QWidget):
         self._next_target: int | None = None       # source row "Next" goes to when nothing is selected
         self._next_hint = 0                        # fallback proxy row for "Next" when nothing is selected
         self._syncing = False                      # True while the window moves the selection itself
-        self._closing = False
         self._constructing = True
         self._saved_editor_height = self._read_saved_editor_height()
         self._min_editor_height = self._saved_editor_height
@@ -1126,13 +1198,17 @@ class ReviewWindow(QWidget):
             row.addWidget(b)
         return row
 
-    def _fill_models(self) -> None:
-        """Model filter entries: "All models" + each model of a translation, with counts."""
+    def _fill_models(self, keep: bool = False) -> None:
+        """Model filter entries: "All models" + each model of a translation, with counts.
+        ``keep``: the chosen model stays chosen even when it has no translation left."""
         current = self.model_combo.currentData() if self.model_combo.count() else ALL_MODELS
         self.model_combo.blockSignals(True)
         self.model_combo.clear()
         self.model_combo.addItem("All models", ALL_MODELS)
-        for model, n in sorted(self.model.models().items(), key=lambda kv: (-kv[1], kv[0])):
+        models = self.model.models()
+        if keep and current is not None:
+            models.setdefault(current, 0)
+        for model, n in sorted(models.items(), key=lambda kv: (-kv[1], kv[0])):
             label = f"reused translations ({n:,})" if model == REUSE else model_label(model, n)
             self.model_combo.addItem(label, model)
         index = self.model_combo.findData(current) if current is not None else 0
@@ -1182,7 +1258,29 @@ class ReviewWindow(QWidget):
         self._apply_filter(self.proxy.set_scope, clean)
 
     def _on_filter_status(self, status: str) -> None:
+        self._stop_glossary_job()
+        if status == GLOSSARY:
+            pairs = self.model.unchecked_pairs()
+            if len(pairs) >= GLOSSARY_JOB_ROWS:    # seconds for 100k rows: the filter follows when it is done
+                job = Job(self.model.glossary_check(pairs))
+                job.done.connect(self._on_glossary_checked)
+                job.failed.connect(lambda _msg: self._on_glossary_checked(None))
+                self._glossary_job = job
+                self._update_count()
+                job.start()
+                return
         self._apply_filter(self.proxy.set_status, status)
+
+    def _on_glossary_checked(self, result) -> None:
+        self._glossary_job = None
+        if result is not None:
+            self.model.add_glossary_check(result)
+        self._apply_filter(self.proxy.set_status, GLOSSARY)
+
+    def _stop_glossary_job(self) -> None:
+        if self._glossary_job is not None:
+            detach(self._glossary_job)
+            self._glossary_job = None
 
     def _on_filter_text(self, text: str) -> None:
         if text.strip() and self.model.rowCount() >= SEARCH_DELAY_ROWS:      # filtering 100k rows per keystroke: wait for a pause
@@ -1236,7 +1334,8 @@ class ReviewWindow(QWidget):
             self._show_row(None)
 
     def _update_count(self) -> None:
-        self.count_label.setText(f"{self.proxy.rowCount()} / {self.model.rowCount()} strings")
+        self.count_label.setText("checking…" if self._glossary_job is not None else
+                                 f"{self.proxy.rowCount()} / {self.model.rowCount()} strings")
 
     # ------------------------------------------------------------ selection
     def _source_of(self, proxy_row: int) -> int | None:
@@ -1331,17 +1430,13 @@ class ReviewWindow(QWidget):
         return False
 
     def active_jobs(self) -> list[Job]:
-        return [self._similar_job] if self._similar_job is not None and self._similar_job.is_running() else []
+        return [j for j in (self._similar_job, self._glossary_job) if j is not None and j.is_running()]
 
     def stop_jobs(self) -> None:
-        if self._similar_job is not None and not self._similar_job.wait(100):
-            self._closing = True
-            try:
-                self._similar_job.cancel()
-                while not self._similar_job.wait(50):  # a running QThread must not be destroyed (~1-2 s)
-                    QApplication.processEvents()
-            finally:
-                self._closing = False
+        """Cancel the background jobs without waiting: no event loop runs here, so nothing else (a
+        second change of the game) can happen in between."""
+        self._stop_similar_job()
+        self._stop_glossary_job()
 
     @staticmethod
     def _read_saved_editor_height() -> int:
@@ -1530,9 +1625,6 @@ class ReviewWindow(QWidget):
         self.fit_editor_pane()
 
     def closeEvent(self, event) -> None:
-        if self._closing:
-            event.ignore()
-            return
         if not self._resolve_unsaved():
             event.ignore()
             return
@@ -1567,7 +1659,7 @@ class ReviewWindow(QWidget):
             self._similar_checked.add(source_row)
             return
         if self._similar_lookup is None:
-            if self._similar_job is not None:
+            if self._similar_pending:
                 return                             # the index is being built: filled in when ready
             try:
                 if self.ws.reuse_index_pending() > SYNC_INDEX_MAX:
@@ -1585,16 +1677,28 @@ class ReviewWindow(QWidget):
     def _start_similar_job(self) -> None:
         """Build the reuse index (seconds for 100k translated strings) in a worker."""
         ws = self.ws
-        job = Job(lambda log, should_stop: ws.similar_snapshot())
+
+        def build(_log, should_stop):
+            ws.reuse_index(should_stop)            # the slow part, can be cancelled
+            return ws.similar_snapshot()
+
+        job = Job(build)
         job.done.connect(self._on_similar_ready)
         job.failed.connect(self._on_similar_failed)
         self._similar_job = job
+        self._similar_pending = True
         job.start()
 
     def _on_similar_failed(self, _message: str) -> None:
         self._on_similar_ready(lambda _source: None)
 
+    def _stop_similar_job(self) -> None:
+        if self._similar_job is not None and self._similar_pending:
+            detach(self._similar_job)
+        self._similar_pending = False
+
     def _on_similar_ready(self, lookup) -> None:
+        self._similar_pending = False
         self._similar_lookup = lookup
         cur = self._current
         if cur is not None and cur not in self._similar_checked:
@@ -1733,7 +1837,7 @@ class ReviewWindow(QWidget):
         self.ws.memory.review(source, text)
         try:
             merged = bool(self.ws.memory.save())   # merges changes other processes saved meanwhile
-        except (OSError, ValueError) as e:
+        except SAVE_ERRORS as e:
             self._restore_entry(snap)
             QMessageBox.critical(
                 self, "Could not save",
@@ -1788,7 +1892,7 @@ class ReviewWindow(QWidget):
         self.ws.memory.reset(source)
         try:
             merged = bool(self.ws.memory.save())
-        except (OSError, ValueError) as e:
+        except SAVE_ERRORS as e:
             self._restore_entry(snap)
             QMessageBox.critical(
                 self, "Could not save",
@@ -1886,7 +1990,7 @@ class ReviewWindow(QWidget):
         self.ws.memory.set_max_chars(source, None)
         try:
             merged = bool(self.ws.memory.save())
-        except (OSError, ValueError) as e:
+        except SAVE_ERRORS as e:
             self._restore_entry(snap)
             QMessageBox.critical(
                 self, "Could not save",
@@ -1930,9 +2034,9 @@ class ReviewWindow(QWidget):
         self.model.set_length_rule(*self.ws.length_settings())
         rule_changed = (self.model._length_enabled, self.model._length_tiers) != old_rule
         self._rule_cache.clear()                   # translations of rule words may have changed
-        if self._similar_job is None or not self._similar_job.is_running():
-            self._similar_lookup = None
-            self._similar_checked.clear()
+        self._stop_similar_job()                   # an index of the old translations: look up again
+        self._similar_lookup = None
+        self._similar_checked.clear()
         self._sync_rows_from_memory()
         if rule_changed and self.proxy._status == TOO_LONG:
             self.proxy.set_status(self.proxy._status)
@@ -2023,15 +2127,19 @@ class ReviewWindow(QWidget):
 
     def open_glossary(self, term: str = "") -> None:
         dlg = self._glossary_dialog(term)
-        if dlg.exec():
+        try:
+            saved = dlg.exec()
+        finally:
+            if isinstance(dlg, QObject):
+                dlg.deleteLater()
+        if saved:
             self.glossary_changed()
 
     def glossary_changed(self) -> None:
         """Re-read the glossary (after the editor saved) and refresh the "Glossary" filter."""
         self.model.set_glossary(self._load_glossary())
-        if self.proxy._status == GLOSSARY:
-            self.proxy.set_status(GLOSSARY)
-            self._update_count()
+        if self.status_combo.currentData() == GLOSSARY:
+            self._on_filter_status(GLOSSARY)
         if self._current is not None:
             self._show_info(self.current_row())
 
@@ -2069,14 +2177,14 @@ class ReviewWindow(QWidget):
             return
         try:
             backup = self._replace_backup()
-        except (OSError, ValueError, sqlite3.Error) as e:
+        except SAVE_ERRORS as e:
             QMessageBox.critical(self, "No backup", f"The translation memory could not be backed up: {e}\n\n"
                                                     f"Nothing was replaced.")
             return
         applied = replace.apply(self.ws.memory, changes)
         try:
             self.ws.memory.save()
-        except (OSError, ValueError, sqlite3.Error) as e:
+        except SAVE_ERRORS as e:
             replace.undo(self.ws.memory, applied)
             QMessageBox.critical(self, "Could not save",
                                  f"The translation memory could not be saved: {e}\n\nNothing was replaced.")
@@ -2096,7 +2204,7 @@ class ReviewWindow(QWidget):
         n = replace.undo(self.ws.memory, self._last_replace)
         try:
             self.ws.memory.save()
-        except (OSError, ValueError, sqlite3.Error) as e:
+        except SAVE_ERRORS as e:
             replace.apply(self.ws.memory, self._last_replace)
             QMessageBox.critical(self, "Could not save", f"The translation memory could not be saved: {e}")
             return
@@ -2140,5 +2248,6 @@ class ReviewWindow(QWidget):
                 self._next_hint = old_proxy_row
         self._current = None                       # force the editor to reload
         self._show_row(row)
+        self._fill_models(keep=True)
         self._update_count()
         self.changed.emit()
