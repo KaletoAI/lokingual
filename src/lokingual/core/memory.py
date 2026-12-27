@@ -886,6 +886,24 @@ class TranslationMemory:
             self.rev += 1
             return True
 
+    def rewrite_once(self, name: str, fix: Callable[[str, str], str]) -> int:
+        """Apply ``fix(source, dst)`` to the machine translations, once per memory (``name`` is noted
+        in the database; later edits by the user stay). Saves; returns the number of changed texts."""
+        key = f"once:{name}"
+        with self._lock:
+            if self._conn.execute("SELECT 1 FROM meta WHERE key = ?", (key,)).fetchone():
+                return 0
+            n = 0
+            for e in list(self.entries.values()):
+                if e.get("status") == TRANSLATED and e.get("dst") and e.get("src"):
+                    new = fix(e["src"], e["dst"])
+                    if new != e["dst"] and self.edit_dst(e["src"], new, expected=e["dst"]):
+                        n += 1
+            self.save()
+            with self._conn:
+                self._conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES (?, 1)", (key,))
+            return n
+
     def reset(self, source: str) -> None:
         """Back to open (e.g. a bad translation); keeps the old text as suggestion."""
         with self._lock:

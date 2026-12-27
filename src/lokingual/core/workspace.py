@@ -237,6 +237,7 @@ class Workspace:
         self._reuse_urgent = False                              # the main thread waits: build without pauses
         # failed entries whose last output passes the current checks (e.g. after a rule change)
         self.revalidated = self.revalidate()
+        self.memory.rewrite_once("align_quotes", masking.align_quotes)
 
     def close(self) -> None:
         self.memory.close()

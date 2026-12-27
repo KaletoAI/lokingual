@@ -68,6 +68,7 @@ MAX_TEXT_CONTEXTS = 2          # max distinct context / reference lines per sour
 REFERENCE_LINE_MAX = 200       # max chars per reference line
 MAX_BATCH_TEXTS = 400          # max source texts per batch
 MAX_FAIL_LOG = 5               # max failure lines appended after the run summary
+UNUSABLE_PREVIEW = 200         # max chars of an unusable answer shown in the log
 FAIL_SOURCE_PREVIEW = 60       # max chars of source preview in a failure log line
 REASON_NO_LINE = "no translation line in the answer"
 REASON_TRUNCATED = "answer cut off (output limit)"
@@ -805,17 +806,12 @@ def _strip_echoed_max(raw: str, source: str) -> str:
     return m.group(1).lstrip() if m and not _ECHOED_NUMBER.match(source) else raw
 
 
-def apply_response(batch: Batch, response: str, memory: TranslationMemory, model: str, provider: str = "",
-                   overwrite_reviewed: bool = False, outcomes: dict | None = None,
-                   too_long: set | None = None, truncated: bool = False) -> tuple[int, int, int]:
-    """Parse an answer into the memory. Returns (ok, refused, failed). ``outcomes`` (if given)
-    receives source -> "translated" / "refused" / "failed" for every text of the batch."""
-    kw = {"provider": provider, "overwrite_reviewed": overwrite_reviewed}
-    outcomes = {} if outcomes is None else outcomes
-    expected = {i.lower(): (src, inv) for i, src, _, inv in batch.items}
-    limits = {k.lower(): v for k, v in batch.limits.items()} if batch.limits else {}
-    contexts = {k.lower(): v for k, v in batch.contexts.items()} if batch.contexts else {}
-    literal = {k.lower(): v for k, v in batch.literal.items()} if batch.literal else {}
+def _parse_lines(batch: Batch, response: str, truncated: bool = False) -> tuple[str, dict[str, str]]:
+    """``(answer without thinking, lower-case id -> text)`` for the lines of an answer."""
+    expected = {i.lower() for i, *_ in batch.items}
+    # a text with a context line sometimes comes twice under its ID: first the translated context,
+    # then the text itself
+    last_wins = {k.lower() for k in batch.contexts} if batch.contexts else set()
     cleaned = _strip_thinking(response, batch.sources)
     raw_lines = cleaned.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     if truncated:
@@ -828,14 +824,53 @@ def apply_response(batch: Batch, response: str, memory: TranslationMemory, model
     for pat in (_STRICT_LINE, _LINE):
         if len(parsed) == len(expected):
             break
+        before = set(parsed)
         for line in lines:
             if line.startswith("#"):
                 continue
             m = pat.match(line)
             if m:
-                k = m.group(1).lower()
-                if k in expected and k not in parsed:
-                    parsed[k] = m.group(2).strip()
+                k, text = m.group(1).lower(), m.group(2).strip()
+                if k in expected and (k not in parsed or (k in last_wins and k not in before and text)):
+                    parsed[k] = text
+    return cleaned, parsed
+
+
+def _ask_again(batch: Batch, answer: str, usage: Usage, chat: Callable[[], tuple[str, Usage]],
+               log: Callable[[str], None], should_stop: Callable[[], bool]) -> tuple[str, Usage]:
+    """An answer without a single usable line (not a refusal, not cut off) is usually a one-time
+    slip of the model: ask once more. Returns the answer to use and the usage of both."""
+    truncated = bool(getattr(usage, "truncated", False))
+    cleaned, parsed = _parse_lines(batch, answer, truncated)
+    if parsed or truncated or should_stop() or refusal.batch_refused(cleaned, 0, len(batch.items)):
+        return answer, usage
+    log(f"  no usable line in the answer for {len(batch.items)} text{'s' if len(batch.items) != 1 else ''} "
+        f"– asking once more. It began: {_source_preview(answer, UNUSABLE_PREVIEW) or '(empty)'}")
+    try:
+        second, more = chat()
+    except ProviderError as e:
+        log(f"  second try failed: {e}")
+        return answer, usage
+    return second, Usage(usage.prompt_tokens + more.prompt_tokens,
+                         usage.completion_tokens + more.completion_tokens,
+                         usage.reasoning_tokens + more.reasoning_tokens,
+                         cache_read_tokens=usage.cache_read_tokens + more.cache_read_tokens,
+                         cache_write_tokens=usage.cache_write_tokens + more.cache_write_tokens,
+                         truncated=bool(getattr(more, "truncated", False)))
+
+
+def apply_response(batch: Batch, response: str, memory: TranslationMemory, model: str, provider: str = "",
+                   overwrite_reviewed: bool = False, outcomes: dict | None = None,
+                   too_long: set | None = None, truncated: bool = False) -> tuple[int, int, int]:
+    """Parse an answer into the memory. Returns (ok, refused, failed). ``outcomes`` (if given)
+    receives source -> "translated" / "refused" / "failed" for every text of the batch."""
+    kw = {"provider": provider, "overwrite_reviewed": overwrite_reviewed}
+    outcomes = {} if outcomes is None else outcomes
+    expected = {i.lower(): (src, inv) for i, src, _, inv in batch.items}
+    limits = {k.lower(): v for k, v in batch.limits.items()} if batch.limits else {}
+    contexts = {k.lower(): v for k, v in batch.contexts.items()} if batch.contexts else {}
+    literal = {k.lower(): v for k, v in batch.literal.items()} if batch.literal else {}
+    cleaned, parsed = _parse_lines(batch, response, truncated)
     if refusal.batch_refused(cleaned, len(parsed), len(expected), truncated=truncated):
         for src, _ in expected.values():
             memory.set(src, cleaned[:300], REFUSED, model, reason=REASON_BATCH_REFUSED, **kw)
@@ -853,7 +888,8 @@ def apply_response(batch: Batch, response: str, memory: TranslationMemory, model
         if raw_prob is None and contexts.get(i) and _context_translated(src, raw_dst, contexts[i]):
             raw_prob, raw_reason = FAILED, REASON_CONTEXT
         raw_results[i] = (src, raw_dst, raw_prob, raw_reason)
-        dst = masking.restore_edge_whitespace(src, masking.restore_edge_codes(src, raw_dst))
+        dst = masking.align_quotes(
+            src, masking.restore_edge_whitespace(src, masking.restore_edge_codes(src, raw_dst)))
         if dst != raw_dst:
             problem, reason = check_line_reason(src, dst, literal.get(i), memory.plain_brackets)
             if problem is None and contexts.get(i) and _context_translated(src, dst, contexts[i]):
@@ -996,10 +1032,11 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
         if on_batch:                          # progress still moves on (stats unchanged)
             on_batch(stats, done_no, batch_count, model)
 
-    def _delayed_chat(delay: float, model: str, sys_prompt: str, payload: str) -> tuple[str, Usage]:
-        if not _wait_retry(delay, stop_now):
+    def _chat(delay: float, b: Batch, model: str, sys_prompt: str, payload: str) -> tuple[str, Usage]:
+        if delay and not _wait_retry(delay, stop_now):
             raise RunStopped("stopped while waiting to retry")
-        return provider.chat(model, sys_prompt, payload)
+        answer, usage = provider.chat(model, sys_prompt, payload)
+        return _ask_again(b, answer, usage, lambda: provider.chat(model, sys_prompt, payload), log, stop_now)
 
     for i, model in enumerate(models):
         texts = memory.select(units, selection, model)
@@ -1143,6 +1180,9 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
                 payload = batch_payload(b, rules, memory, similar, target, glossary, speakers)
                 try:
                     answer, usage = _chat_with_retry(provider, model, system, payload, log, stop_now)
+                    answer, usage = _ask_again(
+                        b, answer, usage,
+                        lambda p=payload: provider.chat(model, system, p), log, stop_now)
                 except ContentBlocked as e:
                     try:
                         _on_content_blocked(n, b, e)
@@ -1208,7 +1248,7 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
                             submitted_total += 1
                             last_sent = n_sub
                             payload = batch_payload(b_sub, rules, memory, similar, target, glossary, speakers)
-                            fut = pool.submit(provider.chat, model, system, payload)
+                            fut = pool.submit(_chat, 0.0, b_sub, model, system, payload)
                             in_flight[fut] = (n_sub, b_sub, payload, 0, current_wave)
 
                     refill()
@@ -1226,7 +1266,7 @@ def translate(units, memory: TranslationMemory, provider: OpenAICompatible, mode
                                         current_wave += 1
                                         log(f"  waiting {math.ceil(delay)} s before retry "
                                             f"{attempt + 1}/{len(RETRY_DELAYS)} ({e})")
-                                    rfut = pool.submit(_delayed_chat, delay, model, system, payload)
+                                    rfut = pool.submit(_chat, delay, b, model, system, payload)
                                     in_flight[rfut] = (n, b, payload, attempt + 1, current_wave)
                                     continue
                                 if _on_provider_error(n, e) and stop_reason is None:

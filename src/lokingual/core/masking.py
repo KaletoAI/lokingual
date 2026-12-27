@@ -417,6 +417,31 @@ def restore_edge_whitespace(source: str, translation: str) -> str:
     return lead + translation.strip() + trail
 
 
+_LEAD = re.compile(r"(?:\{[^{}]*\}|\s)*")
+_TRAIL = re.compile(r"(?:\{[^{}]*\}|\s)*$")
+_QUOTE_MARKS = "„“”«»\"「」『』"
+
+
+def align_quotes(source: str, translation: str) -> str:
+    """Japanese games open a line with a lone "「" and never close it; models turn that into their
+    own quotes and close them ("「Hi." -> "„Hallo.“"). Gives the translation the source's opening
+    mark and drops the added closing one. Any other use of quotes is left alone."""
+    body = source[_LEAD.match(source).end():]
+    if body[:1] not in ("「", "『") or any(q in body[1:] for q in _QUOTE_MARKS):
+        return translation
+    start = _LEAD.match(translation).end()
+    end = _TRAIL.search(translation, start).start()
+    text = translation[start:end]
+    if text[:1] and text[0] in _QUOTE_MARKS:
+        text = text[1:]
+    marks = sum(text.count(q) for q in _QUOTE_MARKS)
+    if marks == 1 and text[-1] in _QUOTE_MARKS:
+        text = text[:-1]
+    elif marks:
+        return translation
+    return translation[:start] + body[0] + text + translation[end:] if text.strip() else translation
+
+
 # A real line break is sent as <br> – NOT as \n, because RimWorld texts also contain a literal
 # backslash-n (an escaped line break) that must come back unchanged.
 LINE_BREAK = "<br>"
