@@ -14,6 +14,7 @@ BUILTIN_PLUGINS = (
     ("renpy", "lokingual.plugins.renpy", "RenPyPlugin"),
     ("antoolkit", "lokingual.plugins.antoolkit", "ANToolkitPlugin"),
     ("godot", "lokingual.plugins.godot", "GodotPlugin"),
+    ("unityi2", "lokingual.plugins.unityi2", "UnityI2Plugin"),
     ("conan", "lokingual.plugins.conan", "ConanPlugin"),
 )
 

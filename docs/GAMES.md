@@ -103,3 +103,25 @@ options. Games without translation files are not found.
 - A game that already has its own `override.cfg` is not changed (the build stops with a message).
 - Texts that are part of pictures (title logos, tutorial images) and texts a game writes into its scenes without
   Godot's translation stay in the original.
+
+## Unity (I2 Localization)
+
+Add a game with `lokingual game add unityi2 /path/to/game` (the folder with the game's executable).
+For Unity games (Mono or IL2CPP) that keep their texts in I2 Localization, a widely used Unity asset. Other
+Unity games are not found.
+
+- Source language: one of the languages the game ships, English when there is one (Settings → game → source
+  language).
+- **The translation takes the place of a language the game ships**, by default French (then Spanish, Italian,
+  Portuguese …; if the game already has the target language, that one). Most language menus have a fixed list, so
+  an added language could not be chosen there. Where the menu takes its names from the texts, the entry is
+  called e.g. "Deutsch", otherwise it keeps its old name. Pictures with text (such as a title logo) stay in the
+  replaced language.
+- To replace another language, set `"language_slot"` in the game's section of `config.json` to its name in the
+  game's list (e.g. `"Spanish"`); `"add"` adds a language, for games whose menu lists all languages by itself.
+- Texts without a translation show the source language.
+- The build rewrites the asset file with the texts (usually `<Game>_Data/resources.assets`) and keeps the
+  original next to it as `resources.assets.lokingual_original`. To undo, put that file back under the old
+  name. After a game update, scan and build again; the new original is then kept.
+- Close the game before building and restart it afterwards.
+- Swarm Bunker: Lust Defense: choose "Deutsch" in Options → Language (in the place of "Français").

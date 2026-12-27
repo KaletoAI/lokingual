@@ -22,6 +22,8 @@ Complete plugins that serve as reference:
 - **Godot 4** (`src/lokingual/plugins/godot/`): reads the resource pack (PCK) and Godot's binary
   translation resources, recovers hashed message keys from the game's scripts and Dialogic timelines, and
   points the game at rewritten translation files through `override.cfg`.
+- **Unity (I2 Localization)** (`src/lokingual/plugins/unityi2/`): finds one object in a Unity asset file without
+  type information, rewrites it and leaves every other byte of the file as it was.
 
 ## What a plugin does
 

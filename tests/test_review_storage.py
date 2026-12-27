@@ -383,13 +383,13 @@ def test_dirty_max_chars_set_and_cleared_survive_foreign_winner_in_merge(tmp_pat
 
 
 # ------------------------------------------------------------------ 4. plugins/__init__.py BUILTIN_PLUGINS
-def test_builtin_plugins_table_matches_pyproject_loads_all_six_and_warns_on_import_error(monkeypatch, capsys):
+def test_builtin_plugins_table_matches_pyproject_loads_all_and_warns_on_import_error(monkeypatch, capsys):
     toml_eps = _parse_pyproject_plugin_eps((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     table_eps = {pid: f"{mod}:{cls}" for pid, mod, cls in BUILTIN_PLUGINS}
     assert table_eps == toml_eps
-    assert set(table_eps) == {"rimworld", "rpgmaker", "renpy", "antoolkit", "godot", "conan"}
+    assert set(table_eps) == {"rimworld", "rpgmaker", "renpy", "antoolkit", "godot", "unityi2", "conan"}
 
-    # With empty entry points, all six built-ins are loaded lazily.
+    # With empty entry points, all built-ins are loaded lazily.
     monkeypatch.setattr(plugins_pkg, "entry_points", lambda group: ())
     found = load_plugins()
     assert set(found) == set(table_eps)
@@ -406,7 +406,7 @@ def test_builtin_plugins_table_matches_pyproject_loads_all_six_and_warns_on_impo
     monkeypatch.setattr(importlib, "import_module", broken_conan)
     partial = load_plugins()
     err = capsys.readouterr().err
-    assert set(partial) == {"rimworld", "rpgmaker", "renpy", "antoolkit", "godot"}
+    assert set(partial) == {"rimworld", "rpgmaker", "renpy", "antoolkit", "godot", "unityi2"}
     assert "Warning:" in err and "conan" in err and "ImportError" in err and "missing test dependency" in err
 
 
