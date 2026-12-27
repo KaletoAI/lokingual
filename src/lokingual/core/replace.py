@@ -47,7 +47,7 @@ def replace_text(pattern: re.Pattern, text: str, replacement: str, regex: bool =
 
 
 def plan(rows: Iterable[tuple[str, str]], pattern: re.Pattern, replacement: str,
-         regex: bool = False) -> list[Change]:
+         regex: bool = False, plain_brackets: bool = False) -> list[Change]:
     """Changes for ``(source, translation)`` pairs whose translation matches ``pattern``
     (each source once). Raises ValueError for a bad group reference in a regex replacement."""
     out: list[Change] = []
@@ -65,7 +65,7 @@ def plan(rows: Iterable[tuple[str, str]], pattern: re.Pattern, replacement: str,
         skip = ""
         if not new.strip():
             skip = SKIP_EMPTY
-        elif placeholders_ok(source, dst) and not placeholders_ok(source, new):
+        elif placeholders_ok(source, dst, plain_brackets) and not placeholders_ok(source, new, plain_brackets):
             skip = SKIP_PLACEHOLDERS
         out.append(Change(source, dst, new, skip))
     return out

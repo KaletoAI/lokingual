@@ -7,6 +7,7 @@ them in a worker thread.
 from __future__ import annotations
 
 import dataclasses
+import functools
 
 import json
 import os
@@ -122,11 +123,11 @@ class PackageStatus:
     tokens: int         # estimated input tokens for the todo strings
 
 
-def _line_ok(source: str, output: str) -> bool:
+def _line_ok(source: str, output: str, plain_brackets: bool = False) -> bool:
     """Revalidation check: only the relaxed placeholder rule or restored edge codes can turn an
     old failure into a good line; outputs that failed for other reasons (length, missing line)
     are not promoted, even if today's check lets them pass."""
-    if check_line(source, output) is not None:
+    if check_line(source, output, plain_brackets) is not None:
         return False
     if masking.placeholders(output) - masking.placeholders(source):
         return True
@@ -134,9 +135,9 @@ def _line_ok(source: str, output: str) -> bool:
     return bool(start_run or end_run)
 
 
-def _refusal_ok(source: str, output: str) -> bool:
+def _refusal_ok(source: str, output: str, plain_brackets: bool = False) -> bool:
     """Revalidation of refused entries: the output passes today's checks (false refusal)."""
-    return check_line(source, output) is None
+    return check_line(source, output, plain_brackets) is None
 
 
 @dataclass
@@ -217,6 +218,7 @@ class Workspace:
         except (sqlite3.DatabaseError, ValueError):
             raise WorkspaceError(f"The translation memory in {self.dir} is damaged. "
                                  f"Restore it from a backup or move it away.") from None
+        self.memory.plain_brackets = self.plugin.plain_brackets
         if self.memory.migrated_from is not None:
             kept = self.memory._migrated_to or f"{self.memory.migrated_from}.migrated"
             self.memory_note: str | None = (
@@ -281,22 +283,29 @@ class Workspace:
         from .migration import migrate_legacy
         from .translator import check_line_reason
         self.migrated = migrate_legacy((u for v in units.values() for u in v), self.memory, self.plugin,
-                                       check_line_reason)
+                                       functools.partial(check_line_reason,
+                                                         plain_brackets=self.memory.plain_brackets))
         if self.migrated.summary():
             log(self.migrated.summary())
         stale = self.memory.sync(u for v in units.values() for u in v)
-        self.revalidated = self.memory.revalidate(_line_ok, _refusal_ok, masking.restore_edge_codes)
+        self.revalidated = self._recheck()
         self.memory.save()
         self._scan = (kept_mods, units)
         self._rules = None
         self._costs.clear()
         return stale
 
+    def _recheck(self) -> int:
+        plain = self.memory.plain_brackets
+        return self.memory.revalidate(functools.partial(_line_ok, plain_brackets=plain),
+                                      functools.partial(_refusal_ok, plain_brackets=plain),
+                                      masking.restore_edge_codes)
+
     def revalidate(self) -> int:
         """Promote failed entries whose last output now passes the checks, and refused entries
         that were false refusals (not content-policy blocks); saves if any.
         Returns the number of promoted entries (also done on open and after a scan)."""
-        n = self.memory.revalidate(_line_ok, _refusal_ok, masking.restore_edge_codes)
+        n = self._recheck()
         if n:
             self.memory.save()
         return n

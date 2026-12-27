@@ -224,6 +224,7 @@ class TranslationMemory:
         json_path = stem + ".json"
         self.lang = lang
         self.game = game
+        self.plain_brackets = False                # "[Word]" is ordinary text in this game (GamePlugin)
         self._lock = threading.RLock()
         self._dirty: set[str] = set()
         self._dirty_limits: set[str] = set()

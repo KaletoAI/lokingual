@@ -186,6 +186,7 @@ class GamePlugin(ABC):
         """Write the translation into the game's structure (deployment)."""
 
     # ---------------------------------------------------------------- fonts
+    plain_brackets: bool = False            # "[Word]" is ordinary text, not a placeholder of the engine
     font_check: bool = False                # the game's fonts can be checked (font_sources)
     font_replacement: bool = False          # deploy can switch the translation to another font
     font_fallback: bool = False             # the engine draws characters its font lacks with a system font

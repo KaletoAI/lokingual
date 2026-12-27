@@ -1966,7 +1966,8 @@ class ReviewWindow(QWidget):
             QMessageBox.warning(self, "Empty translation", "The translation is empty – nothing saved.")
             return False
         source = r["source"]
-        if not placeholders_ok(source, text) and not self._confirm_placeholders(source, text):
+        if not placeholders_ok(source, text, self.ws.memory.plain_brackets) \
+                and not self._confirm_placeholders(source, text):
             return False
         nxt = self._next_source()
         old_status = self.ws.memory.status(source)
@@ -2293,7 +2294,8 @@ class ReviewWindow(QWidget):
         return out
 
     def _replace_dialog(self, shown, everything, find: str) -> ReplaceDialog:
-        return ReplaceDialog(shown, everything, find, self)
+        return ReplaceDialog(shown, everything, find, self,
+                             plain_brackets=self.ws.memory.plain_brackets)
 
     def _replace_backup(self) -> str:
         """Copy of the memory before a search & replace (one file, the last replace)."""

@@ -24,11 +24,12 @@ class ReplaceDialog(QDialog):
     apply (skipped changes included, with their reason)."""
 
     def __init__(self, shown: list[tuple[str, str]], everything: list[tuple[str, str]],
-                 find: str = "", parent: QWidget | None = None):
+                 find: str = "", parent: QWidget | None = None, *, plain_brackets: bool = False):
         super().__init__(parent)
         self.setWindowTitle("Replace in translations")
         self.resize(820, 560)
         self._shown, self._all = shown, everything
+        self._plain_brackets = plain_brackets
         self._changes: list[replace.Change] = []
         self.find_edit = QLineEdit(find, self)
         self.find_edit.setPlaceholderText("Text to find in the translations")
@@ -107,7 +108,8 @@ class ReplaceDialog(QDialog):
         try:
             pattern = replace.compile_pattern(find, **opts)
             rows = self._shown if self.shown_rb.isChecked() else self._all
-            self._changes = replace.plan(rows, pattern, self.replace_edit.text(), opts["regex"])
+            self._changes = replace.plan(rows, pattern, self.replace_edit.text(), opts["regex"],
+                                         self._plain_brackets)
         except ValueError as e:
             self.summary.setText(str(e).capitalize())
             set_role(self.summary, "error")

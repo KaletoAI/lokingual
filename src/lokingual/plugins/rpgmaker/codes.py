@@ -73,6 +73,52 @@ def decode(text: str) -> str:
     return _DECODE_RE.sub(_decode_match, text)
 
 
+# Conditions inside a choice text (MPP_ChoiceEX): "Greet herif(s[12]&&!s[13])" hides, "en(…)"
+# disables the choice. The game evaluates them, so a translated "wenn(…)" would break the choice.
+_CONDITION_RE = re.compile(r"\s*(?:if|en)(\((?:[^()]|\([^()]*\))*\))")
+_CONDITION_VAR_RE = re.compile(r"(?<!\w)[sv]\s*\[")
+_TRANSLATED_IF = r"(?:\s*,)?\s*\b(?:wenn|falls|if|en|si|se|als|om|jeśli|если|eğer)\s*"
+
+
+def split_conditions(text: str) -> tuple[str, str]:
+    """``(text without its choice conditions, the conditions as written)``. The plugin removes them
+    wherever they stand, so they can be appended to the translation."""
+    found: list[str] = []
+
+    def rep(m: re.Match[str]) -> str:
+        if _CONDITION_VAR_RE.search(m.group(1)) is None:
+            return m.group(0)
+        found.append(m.group(0))
+        return ""
+
+    return _CONDITION_RE.sub(rep, text), "".join(found)
+
+
+def strip_translated_conditions(text: str, conditions: str) -> str | None:
+    """``text`` (a translation made with the conditions in it) without them, also when their "if"
+    was translated; None when they cannot be found."""
+    for m in _CONDITION_RE.finditer(conditions):
+        new, n = re.subn(r"\s*" + re.escape(m.group(0).strip()), "", text, count=1)
+        if not n:
+            new, n = re.subn(_TRANSLATED_IF + re.escape(m.group(1)), "", text, count=1)
+        if not n:
+            return None
+        text = new
+    return text
+
+
+# "\\n" typed as a line break inside a text ("Hello.\\nFarmers\\nsay …"): the engine reads
+# "\\nFarmers" as one unknown code and swallows the word. A capital after the "n" gives it away; a
+# lower-case word ("\\nsay") could be a plugin's code and only counts next to such a one.
+_TYPED_BREAK_RE = re.compile(r"(?<!\\)\\n(?=[A-Z][A-Za-z]*(?![A-Za-z\[<]))")
+_TYPED_BREAK_ANY_RE = re.compile(r"(?<!\\)\\n(?=[A-Za-z]+(?![A-Za-z\[<]))")
+
+
+def fix_typed_breaks(text: str, sep: str = "\n") -> str:
+    """Replace line breaks typed as ``\\n`` directly before a word with ``sep``."""
+    return _TYPED_BREAK_ANY_RE.sub(lambda _m: sep, text) if _TYPED_BREAK_RE.search(text) else text
+
+
 def is_translatable(source: str) -> bool:
     """Check whether an ``encode()``d RPG Maker string contains translatable natural language.
 

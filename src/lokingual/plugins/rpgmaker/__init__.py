@@ -21,10 +21,13 @@ from .codes import (
     decode,
     encode,
     find_name_window_speaker,
+    fix_typed_breaks,
     is_translatable,
     looks_like_script,
     render_name_window,
+    split_conditions,
     split_name_window,
+    strip_translated_conditions,
     wrap_message,
 )
 from .srd import (
@@ -1165,6 +1168,7 @@ class RpgMakerPlugin(GamePlugin):
     name = "RPG Maker MV/MZ"
     languages = LANGUAGES
     multi_instance = True
+    plain_brackets = True         # codes are {…} here; "[Fire]" in an item name is text
     font_check = True
     font_fallback = True          # MV/MZ draw text in a browser canvas: missing glyphs come from system fonts
 
@@ -1418,6 +1422,15 @@ class RpgMakerPlugin(GamePlugin):
                 prefix, name_plain, text_for_unit = nw
                 extra["name_window"] = {"name": _clean_surrogates(name_plain)}
                 extra["legacy_sources"] = [_clean_surrogates(encode(raw_source))]
+
+        if context == "choice":
+            text_for_unit, conditions = split_conditions(text_for_unit)
+            if conditions:
+                extra["conditions"] = _clean_surrogates(conditions)
+                if kind == "choice":
+                    extra["legacy_sources"] = [_clean_surrogates(encode(raw_source))]
+        if kind in ("message", "scroll", "choice"):
+            text_for_unit = fix_typed_breaks(text_for_unit, " " if kind == "choice" else "\n")
 
         encoded = encode(text_for_unit)
         source_has_surrogate = _SURROGATE_RE.search(encoded) is not None
@@ -2099,6 +2112,9 @@ class RpgMakerPlugin(GamePlugin):
             dst_split = split_name_window(decode(legacy_dst))
             res = encode(dst_split[2]) if dst_split is not None else legacy_dst
             return res if res and res.strip() else None
+        if unit.kind == "choice" and unit.extra.get("conditions"):
+            res = strip_translated_conditions(decode(legacy_dst), unit.extra["conditions"])
+            return encode(res) if res and res.strip() else None
         if unit.kind == "speaker_name":
             if not unit.source:
                 return None
@@ -2144,7 +2160,7 @@ class RpgMakerPlugin(GamePlugin):
             else:
                 prefix_dst = u.prefix
             dst = prefix_dst + dst
-        return dst
+        return dst + u.extra.get("conditions", "")
 
     @staticmethod
     def _percent_placeholders_ok(u: TextUnit, dst: str, bad_examples: list[str]) -> bool:
@@ -2473,14 +2489,15 @@ class RpgMakerPlugin(GamePlugin):
         per_file: dict[str, list[tuple[str, TextUnit, str]]] = {}
         bad_pct: list[str] = []
         if candidates:
-            current_units: dict[tuple[str, str], tuple[str, str]] = {}
+            current_units: dict[tuple[str, str], tuple[str, str, str]] = {}
             for mid in ("dialogue", "database"):
                 for cu in self.extract(install, ModInfo(mid, mid, root), settings):
-                    current_units[(cu.kind, cu.key)] = (cu.source, cu.prefix)
+                    current_units[(cu.kind, cu.key)] = (cu.source, cu.prefix, cu.extra.get("conditions", ""))
             stale_skipped = 0
             for norm, mod_id, u, dst in candidates:
                 cur = current_units.get((u.kind, u.key))
-                if cur is None or cur[0] != u.source or (u.prefix and cur[1] != u.prefix):
+                if cur is None or cur[0] != u.source or (u.prefix and cur[1] != u.prefix) \
+                        or cur[2] != u.extra.get("conditions", ""):
                     stale_skipped += 1
                     continue
                 if not self._percent_placeholders_ok(u, dst, bad_pct):

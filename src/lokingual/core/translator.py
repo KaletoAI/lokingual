@@ -454,14 +454,14 @@ class RunStats:
 
 
 def check_line_reason(source: str, translation: str,
-                      literal: str | None = None) -> tuple[str | None, str]:
+                      literal: str | None = None, plain_brackets: bool = False) -> tuple[str | None, str]:
     """``(None, "")`` if ``translation`` is acceptable for ``source``, else
     ``("refused" | "failed", reason)``. ``literal``: the source belongs to a mod that replaces its
-    pawn tokens literally (see :func:`masking.literal_spec`)."""
+    pawn tokens literally (see :func:`masking.literal_spec`). ``plain_brackets``: ``[Word]`` is ordinary text."""
     problem, reason = refusal.line_problem_reason(source, translation)
-    if problem is None and not masking.placeholders_ok(source, translation):
+    if problem is None and not masking.placeholders_ok(source, translation, plain_brackets):
         # placeholders_ok decides (as before); placeholder_problem only words the reason
-        return FAILED, masking.placeholder_problem(source, translation) or "placeholders do not match the source"
+        return FAILED, masking.placeholder_problem(source, translation, plain_brackets) or "placeholders do not match the source"
     if problem is None:
         for o, c in (("{", "}"), ("[", "]")):
             if source.count(o) == source.count(c) and translation.count(o) != translation.count(c):
@@ -477,7 +477,8 @@ REASON_CONTEXT = "much longer than the text – probably its context line was tr
 REASON_SHIFTED = "answer lines shifted – translations stood under the wrong IDs"
 
 
-def _answers_shifted(ids: list[str], results: dict, literal: dict | None = None) -> bool:
+def _answers_shifted(ids: list[str], results: dict, literal: dict | None = None,
+                     plain_brackets: bool = False) -> bool:
     """The model put translations under the neighbouring IDs (e.g. after translating a context
     line as if it were a text): several lines fail their own source but fit the neighbour's."""
     for step in (1, -1):
@@ -490,7 +491,7 @@ def _answers_shifted(ids: list[str], results: dict, literal: dict | None = None)
             if not problem or problem == "refused" or reason.startswith(masking.LITERAL_REASONS):
                 continue
             other = results[ids[j]][1]
-            if other.strip() and check_line_reason(src, other, (literal or {}).get(i))[0] is None \
+            if other.strip() and check_line_reason(src, other, (literal or {}).get(i), plain_brackets)[0] is None \
                     and not _context_translated(src, other, []) and _plausible_pair(src, other):
                 fixed += 1
         # one line alone can fit a neighbour by chance ({fi} lines); and in texts that share their
@@ -538,9 +539,9 @@ def _context_translated(source: str, translation: str, contexts: list[str]) -> b
     return False
 
 
-def check_line(source: str, translation: str) -> str | None:
+def check_line(source: str, translation: str, plain_brackets: bool = False) -> str | None:
     """None if ``translation`` is acceptable for ``source``, else "refused" or "failed"."""
-    return check_line_reason(source, translation)[0]
+    return check_line_reason(source, translation, plain_brackets=plain_brackets)[0]
 
 
 def _valid_limit(value: int | None) -> int | None:
@@ -848,19 +849,20 @@ def apply_response(batch: Batch, response: str, memory: TranslationMemory, model
         raw = parsed[i]
         raw = _strip_echoed_max(raw, src)
         raw_dst = masking.restore_edge_whitespace(src, masking.from_line(masking.unmask(raw, inv, src), src))
-        raw_prob, raw_reason = check_line_reason(src, raw_dst, literal.get(i))
+        raw_prob, raw_reason = check_line_reason(src, raw_dst, literal.get(i), memory.plain_brackets)
         if raw_prob is None and contexts.get(i) and _context_translated(src, raw_dst, contexts[i]):
             raw_prob, raw_reason = FAILED, REASON_CONTEXT
         raw_results[i] = (src, raw_dst, raw_prob, raw_reason)
         dst = masking.restore_edge_whitespace(src, masking.restore_edge_codes(src, raw_dst))
         if dst != raw_dst:
-            problem, reason = check_line_reason(src, dst, literal.get(i))
+            problem, reason = check_line_reason(src, dst, literal.get(i), memory.plain_brackets)
             if problem is None and contexts.get(i) and _context_translated(src, dst, contexts[i]):
                 problem, reason = FAILED, REASON_CONTEXT
         else:
             problem, reason = raw_prob, raw_reason
         results[i] = (src, dst, problem, reason)
-    shifted = any(p for _, _, p, _ in results.values()) and _answers_shifted([i for i in expected], raw_results, literal)
+    shifted = any(p for _, _, p, _ in results.values()) and _answers_shifted(
+        [i for i in expected], raw_results, literal, memory.plain_brackets)
     if shifted:
         results = raw_results
     ok = ref = bad = 0

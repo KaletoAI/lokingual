@@ -93,12 +93,35 @@ def _pawn_symbol(placeholder: str) -> tuple[str, str, str] | None:
     return m.group(1), m.group(2), m.group(3)
 
 
-def placeholders_ok(source: str, translation: str) -> bool:
+_BRACKET_GROUP = re.compile(r"\[[^\[\]]+\]")
+_BRACKET_WORD = re.compile(r"\[[^\W\d_]+\]")
+
+
+def _neutral_brackets(source: str, translation: str) -> tuple[str, str]:
+    """For games whose ``[Word]`` is plain text ("Old Spear [Fire]"): both texts with these
+    groups in round brackets, so the word may be translated. Groups with digits, "_" etc. stay
+    protected, and nothing changes when the number of groups differs (one was lost or added)."""
+    groups = _BRACKET_GROUP.findall(source)
+    words = {g for g in groups if _BRACKET_WORD.fullmatch(g)}
+    if not words or len(groups) != len(_BRACKET_GROUP.findall(translation)):
+        return source, translation
+    fixed = set(groups) - words
+
+    def rep(m: re.Match) -> str:
+        return m.group(0) if m.group(0) in fixed else f"({m.group(0)[1:-1]})"
+
+    return _BRACKET_GROUP.sub(rep, source), _BRACKET_GROUP.sub(rep, translation)
+
+
+def placeholders_ok(source: str, translation: str, plain_brackets: bool = False) -> bool:
     """Every placeholder of the source must be kept. Extra placeholders in the translation are
     only allowed when they are pawn symbols of a pawn that occurs in the source, written with the
     same brackets as that pawn there (``[..]`` in rule strings, ``{..}`` in keyed strings) and with
     a symbol RimWorld knows, e.g. source ``[RECIPIENT_nameDef]`` -> ``[RECIPIENT_pronoun]`` /
-    ``[RECIPIENT_possessive]`` (German grammar often needs a pronoun where English has none)."""
+    ``[RECIPIENT_possessive]`` (German grammar often needs a pronoun where English has none).
+    ``plain_brackets``: ``[Word]`` is ordinary text in this game (see :func:`_neutral_brackets`)."""
+    if plain_brackets:
+        source, translation = _neutral_brackets(source, translation)
     src, dst = placeholders(source), placeholders(translation)
     src_syms = [s for s in map(_pawn_symbol, src) if s]
     src_switches = [(m.group(0)[0], m.group(1)) for m in _GENDER_SWITCH.finditer(source)]
@@ -211,9 +234,11 @@ def literal_problem(source: str, translation: str, allowed: str) -> str:
     return ""
 
 
-def placeholder_problem(source: str, translation: str) -> str:
+def placeholder_problem(source: str, translation: str, plain_brackets: bool = False) -> str:
     """Short user-facing reason when placeholders in ``translation`` do not match ``source``,
     or ``""`` when acceptable (same rules as :func:`placeholders_ok`)."""
+    if plain_brackets:
+        source, translation = _neutral_brackets(source, translation)
     src_list = _ordered_placeholders(source)
     dst_list = _ordered_placeholders(translation)
     src, dst = set(src_list), set(dst_list)
