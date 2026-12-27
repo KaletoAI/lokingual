@@ -838,3 +838,34 @@ def test_neon_nights_scan_readonly(monkeypatch, tmp_path):
     (fake_data / "Managed" / HISTORY_FIX_BACKUP).unlink()
     p2.build(fake_inst, fake_units, fake_mods, _memory(tmp_path, {}, lang="fr"), "fr", {}, "")
     assert "Français (Lokingual)".ljust(56).encode("utf-16-le") in copied_dll.read_bytes()
+
+
+def test_files_beside_an_asset_file_are_found_without_unitypys_path_handling(tmp_path, monkeypatch):
+    """Windows: UnityPy cannot join extended-length paths, so the class names were not found there."""
+    import UnityPy
+    from lokingual.plugins.antoolkit import unityassets as ua
+
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "level1").write_bytes(b"x")
+    (tmp_path / "sub" / "GlobalGameManagers.assets").write_bytes(b"names")
+
+    class Env:
+        cabs: dict = {}
+
+        def get_cab(self, name):
+            return self.cabs.get(name)
+
+        def load_file(self, file, name, is_dependency):
+            with file:
+                self.cabs["globalgamemanagers.assets"] = file.read()
+            return self.cabs["globalgamemanagers.assets"]
+
+    env = Env()
+    monkeypatch.setattr(UnityPy, "load", lambda _p: env)
+    monkeypatch.setattr(ua, "long_path", lambda p: p + os.sep + "." if p.endswith("level1") else p)
+    monkeypatch.setattr(ua.os.path, "dirname", lambda _p: str(tmp_path))
+    assert ua._load(str(tmp_path / "level1")) is env
+    assert env.find_file("Library/globalgamemanagers.assets") == b"names"
+    assert env.find_file("globalgamemanagers.assets") == b"names"
+    with pytest.raises(FileNotFoundError):
+        env.find_file("other.assets")

@@ -124,6 +124,39 @@ def _asset_basename(path: str) -> str:
     return path.replace("\\", "/").rsplit("/", 1)[-1].lower()
 
 
+def _load(path: str):
+    """``UnityPy.load`` of one file. On Windows UnityPy joins paths with "/", which extended-length paths
+    do not allow (see ``long_path``): it would not find the files this one refers to, such as
+    ``globalgamemanagers.assets`` with the class names. So the search for them is ours there."""
+    import UnityPy
+
+    full = long_path(path)
+    env = UnityPy.load(full)
+    if full != path:
+        env.find_file = _file_finder(env, os.path.dirname(full))
+    return env
+
+
+def _file_finder(env, folder: str):
+    """Replacement for UnityPy's ``Environment.find_file``: files below ``folder``, by name only."""
+    paths: dict[str, str] = {}
+
+    def find_file(name: str, is_dependency: bool = True):
+        simple = _asset_basename(name)
+        cab = env.get_cab(simple)
+        if cab:
+            return cab
+        if not paths:
+            for root, _dirs, files in os.walk(folder):
+                for f in files:
+                    paths.setdefault(f.lower(), os.path.join(root, f))
+        if simple not in paths:
+            raise FileNotFoundError(f"File {name} not found in {folder}")
+        return env.load_file(open(paths[simple], "rb"), name=paths[simple], is_dependency=is_dependency)
+
+    return find_file
+
+
 def _data_folder_files(data_dir: str) -> list[str]:
     out: list[str] = []
     try:
@@ -354,8 +387,6 @@ def _fix_monobehaviour_header(nodes: list[dict]) -> list[dict]:
 
 def _discover_version_and_scripts(data_dir: str, managed_dir: str) -> tuple[str, set[tuple[str, str]]]:
     """Read Unity version and ``Assembly-CSharp*.dll`` MonoScripts from the data-folder files."""
-    import UnityPy
-
     files = _data_folder_files(data_dir)
     ggm = os.path.join(data_dir, "globalgamemanagers")
     if os.path.isfile(long_path(ggm)) and ggm not in files:
@@ -365,7 +396,7 @@ def _discover_version_and_scripts(data_dir: str, managed_dir: str) -> tuple[str,
     scripts: set[tuple[str, str]] = set()
     for p in files:
         try:
-            env = UnityPy.load(long_path(p))
+            env = _load(p)
         except MemoryError:
             raise
         except Exception:
@@ -481,10 +512,8 @@ def _record_error(errors: dict[str, int], cls_name: str, exc: BaseException) -> 
 
 def _read_single_file(path: str, compiled: dict[str, Node], kinds: dict[str, str], out: dict,
                       errors: dict[str, int], counter: list[int]) -> None:
-    import UnityPy
-
     try:
-        env = UnityPy.load(long_path(path))
+        env = _load(path)
     except MemoryError:
         raise
     except Exception as e:
@@ -513,6 +542,9 @@ def _read_single_file(path: str, compiled: dict[str, Node], kinds: dict[str, str
                 full = f"{sc.m_Namespace}.{sc.m_ClassName}" if sc.m_Namespace else sc.m_ClassName
             except MemoryError:
                 raise
+            except FileNotFoundError as e:             # its class is unknown: texts may be missing
+                full = ""
+                _record_error(errors, "MonoScript", e)
             except Exception:
                 full = ""
             script_cache[skey] = full
