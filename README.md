@@ -30,7 +30,14 @@ The games were translated for personal use only; no translation is published.
 How to add each game and what to keep in mind: [docs/GAMES.md](docs/GAMES.md).
 Another game: [docs/PLUGINS.md](docs/PLUGINS.md).
 
-## Install (from source)
+## Install
+
+**Windows (10/11, x64):** download the zip from the
+[latest release](https://github.com/KaletoAI/lokingual/releases/latest), unpack it and start `Lokingual.exe`.
+Python is not needed. Keep `lokingual-cli.exe` in the same folder. The programs are not code-signed, so Windows
+SmartScreen may warn at the first start: *More info* → *Run anyway*.
+
+### From source
 
 **Linux:** clone the repository and start `./run.sh`. The first start creates the virtual environment
 (about 700 MB, one time only).
