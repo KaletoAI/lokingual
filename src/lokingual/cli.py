@@ -727,7 +727,16 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _tolerant_output() -> None:
+    """A redirected output on Windows uses the ANSI code page: print "?" for names it cannot show
+    (such as Chinese package names) instead of ending with an error."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+
+
 def main(argv=None):
+    _tolerant_output()
     p = build_parser()
     a = p.parse_args(argv)
     try:
