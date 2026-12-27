@@ -379,6 +379,25 @@ def test_stale_rpyc_is_left_out(tmp_path, R):
         p.list_mods(p.probe(str(root)), {})
 
 
+@pytest.mark.parametrize("engine_file, content", [
+    ("script.py", b'# engine\nRPYC_MAGIC = b"_2031-01-02"\n'),
+    ("script.pyc", b"\x00\x01s\x0b_2031-01-02\x00"),
+])
+def test_newer_renpy8_adds_a_magic_to_the_source_hash(tmp_path, R, engine_file, content):
+    import hashlib
+    root = _game_with(tmp_path, R, [tsay(R, "s_1", None, "Compiled line here.")])
+    (root / "renpy" / engine_file).write_bytes(content)
+    rpy, rpyc = root / "game" / "s.rpy", root / "game" / "s.rpyc"
+    rpy.write_text('label start:\n    "Compiled line here."\n')
+    rpyc.write_bytes(rpyc.read_bytes() + hashlib.md5(rpy.read_bytes() + b"_2031-01-02").digest())
+    p = RenPyPlugin()
+    assert [u.key for u in _scan(p, p.probe(str(root)))[1]["dialogue"]] == ["s_1"]
+    rpy.write_text('label start:\n    "Edited line."\n')
+    p = RenPyPlugin()
+    with pytest.raises(ValueError, match="start the game once"):
+        p.list_mods(p.probe(str(root)), {})
+
+
 def test_shipped_language_detection(tmp_path, R):
     # a tl folder with only .rpy files, and a translate block inside the main scripts
     root = _game_with(tmp_path, R, [tsay(R, "x_1", None, "Hello there."),

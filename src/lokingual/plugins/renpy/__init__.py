@@ -234,15 +234,36 @@ def _game_dir(root: str) -> str:
     return os.path.join(root, "game")
 
 
-def _rpyc_matches_rpy(rpyc: str, size: int) -> bool:
+_MAGIC_RE = re.compile(rb"""^RPYC_MAGIC\s*=\s*b(["'])([\x20-\x7e]{1,64}?)\1""", re.MULTILINE)
+_MAGIC_PYC_RE = re.compile(rb"_20\d\d-\d\d-\d\d")
+_MAX_ENGINE_FILE = 4 * 1024 * 1024
+
+
+def _rpyc_magic(root: str) -> bytes:
+    """What the game's Ren'Py appends to a source before hashing it (``RPYC_MAGIC``, newer Ren'Py 8
+    versions, a different value each time it changes); empty for versions without it."""
+    engine = os.path.join(root, "renpy")
+    for name, pattern, group in (("script.py", _MAGIC_RE, 2), ("script.pyc", _MAGIC_PYC_RE, 0)):
+        try:
+            with open(long_path(os.path.join(engine, name)), "rb") as f:
+                data = f.read(_MAX_ENGINE_FILE)
+        except OSError:
+            continue
+        m = pattern.search(data)
+        return m.group(group) if m else b""
+    return b""
+
+
+def _rpyc_matches_rpy(rpyc: str, size: int, magic: bytes = b"") -> bool:
     """False when a ``.rpy`` beside ``rpyc`` differs from what it was compiled from (Ren'Py stores the
-    source's MD5 in the last 16 bytes and recompiles on a mismatch, with new identifiers)."""
+    source's MD5 in the last 16 bytes and recompiles on a mismatch, with new identifiers). ``magic``:
+    see :func:`_rpyc_magic`."""
     rpy = rpyc[:-1]
     if not os.path.isfile(rpy) or size < 16:
         return True
     try:
         with open(rpy, "rb") as f:
-            want = hashlib.md5(f.read()).digest()
+            want = hashlib.md5(f.read() + magic).digest()
         with open(rpyc, "rb") as f:
             f.seek(-16, os.SEEK_END)
             return f.read(16) == want
@@ -257,6 +278,7 @@ def _script_sources(root: str, tl_lang: str | None = None, stale: list[str] | No
     alphabetically last archive wins. Loose ``.rpyc`` files whose ``.rpy`` changed are left out
     (their names go to ``stale``)."""
     game = _game_dir(root)
+    magic = _rpyc_magic(root)
     found: dict[str, tuple] = {}
     for dirpath, dirnames, filenames in os.walk(game):
         rel_dir = os.path.relpath(dirpath, game).replace("\\", "/")
@@ -277,7 +299,7 @@ def _script_sources(root: str, tl_lang: str | None = None, stale: list[str] | No
                 st = os.stat(full)
             except OSError:
                 continue
-            if not _rpyc_matches_rpy(full, st.st_size):
+            if not _rpyc_matches_rpy(full, st.st_size, magic):
                 if stale is not None:
                     stale.append(rel)
                 continue
