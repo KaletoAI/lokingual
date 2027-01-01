@@ -26,8 +26,9 @@ Complete plugins that serve as reference:
   type information, rewrites it and leaves every other byte of the file as it was.
 - **SiNiSistar 2** (`src/lokingual/plugins/sinisistar2/`): the simplest case, a game with its own interface for
   translations; reads the shipped samples and writes a new language folder.
-- **Silicon Lust** (`src/lokingual/plugins/siliconlust/`): reads and writes cooked Unreal Engine 5 data tables
-  and ships them as an extra pak; uses the pak and locres code of the Conan plugin.
+- **Unreal Engine** (`src/lokingual/plugins/unreal/`): finds language tables, localization files and widget texts in
+  a game's paks by their format and ships the translation as an extra pak; uses the pak and locres code of the
+  Conan plugin.
 
 ## What a plugin does
 
@@ -138,6 +139,10 @@ example "the translation mod is not enabled in the game").
 `settings` is the plugin's own section of the config file (`games.<game id>`). The GUI sets
 `game_path` when the user picks a game folder by hand – always honour it in `detect`.
 
+When the user adds a game, all plugins are asked about the chosen folder (`probe`, then `find_installs`; see
+`detect_games` in `src/lokingual/core/games.py`). So `probe` must be quick, must not trust a common file name alone and
+must return `None` for other games.
+
 ## Optional hooks
 
 The core looks for these with `getattr`, so a plugin only implements what it needs
@@ -148,6 +153,8 @@ The core looks for these with `getattr`, so a plugin only implements what it nee
 | `multi_instance = True` | An engine plugin: the user adds each game separately (`lokingual game add rpgmaker PATH`, or "New …" in the GUI). Each game gets the id `<plugin id>:<slug>`, its own settings section and its **own translation memory**. |
 | `probe(path) -> GameInstall \| None` | Is there a game in exactly this folder? No side effects. |
 | `find_installs(folder, max_depth=3) -> list[GameInstall]` | Search a folder for games. |
+| `generic = True` | A plugin for a whole engine: gives way when a plugin made for the game also knows it. |
+| `explain(path) -> str` | Why a game of this engine cannot be translated (e.g. encrypted), shown when nothing is found. |
 | `source_languages(install) -> list[str]` | Languages the game ships with; the user picks one to translate from (default: the original). |
 | `source_language(install, settings) -> str` | English name of the chosen source language (e.g. `"Russian"`), used in the prompt. |
 | `word_wrap_info(install) -> str` | Name of the game's word-wrap plugin (`""` if none); enables the per-game word-wrap setting `auto` (the plugin breaks the lines itself, see `rpgmaker/wrap.py`) / `wordwrap` (leave it to the game's plugin) / `off`. |

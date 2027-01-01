@@ -11,7 +11,8 @@ import lokingual.cli as cli_mod
 import lokingual.core.workspace as ws_mod
 from lokingual.core.config import (Config, data_dir, game_data_dir, game_display_name, game_ids, game_plugin_id,
                                    game_slug, new_instance_id)
-from lokingual.core.games import add_installs, find_game_installs, migrate_single_instance_games, probe_game
+from lokingual.core.games import (add_detected, add_installs, detect_games, find_game_installs,
+                                  migrate_single_instance_games, probe_game)
 from lokingual.core.memory import TRANSLATED, TranslationMemory
 from lokingual.core.units import ModInfo, TextUnit
 from lokingual.core.workspace import Workspace, WorkspaceError
@@ -359,6 +360,82 @@ def test_cli_game_add_list_remove(env, tmp_path, capsys):
         cli_mod.main(["game", "add", "fakemulti", str(tmp_path / "nothing-here")])
     with pytest.raises(SystemExit):
         cli_mod.main(["game", "add", "rimworld", str(one)])
+
+
+# ------------------------------------------------------------------ automatic plugin detection
+class FakeEngine(FakeMulti):
+    id, name, generic = "fakeengine", "Fake Engine", True
+
+    def explain(self, path):
+        return "An engine game, but encrypted." if os.path.isfile(os.path.join(path, "locked.txt")) else ""
+
+
+class FakeBroken(FakeMulti):
+    id, name = "fakebroken", "Fake Broken"
+
+    def probe(self, path):
+        raise RuntimeError("boom")
+
+    find_installs = None
+
+
+def _rimworld(folder, version="1.6.4871 rev600"):
+    folder.mkdir(parents=True)
+    (folder / "Version.txt").write_text(version)
+    return folder
+
+
+def _ids(found):
+    return [p.id for p, _i in found.games]
+
+
+def test_detect_games(env, tmp_path):
+    one = make_game(tmp_path / "lib" / "one", "One")
+    _rimworld(tmp_path / "lib" / "RimWorld")
+    _rimworld(tmp_path / "lib" / "other", "2.0 beta")          # another game's Version.txt
+    engine, multi, rim = FakeEngine(), FakeMulti(), RimWorldPlugin()
+    plugins = {"fakeengine": engine, "fakebroken": FakeBroken(), "fakemulti": multi, "rimworld": rim}
+    found = detect_games(plugins, str(one))
+    assert _ids(found) == ["fakemulti"]                         # the generic plugin gives way
+    assert "Fake Broken" in found.notes[0] and "boom" in found.notes[0]
+    assert _ids(detect_games({"fakeengine": engine}, str(one))) == ["fakeengine"]
+    found = detect_games(plugins, str(tmp_path / "lib"))
+    assert sorted(_ids(found)) == ["fakemulti", "rimworld"]
+    cfg = Config()
+    added, notes = add_detected(cfg, found.games)
+    assert sorted(added) == ["fakemulti:one", "rimworld"] and not notes
+    assert cfg["games"]["rimworld"]["game_path"] == os.path.realpath(tmp_path / "lib" / "RimWorld")
+    added, notes = add_detected(cfg, found.games)
+    assert not added and len(notes) == 2
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    (empty / "locked.txt").write_text("")
+    found = detect_games({"fakeengine": engine}, str(empty))
+    assert not found.games and found.notes == ["An engine game, but encrypted."]
+
+
+def test_cli_game_add_without_plugin(env, tmp_path, capsys, monkeypatch):
+    one = make_game(tmp_path / "lib" / "one", "One")
+    make_game(tmp_path / "lib" / "two", "Two")
+    cli_mod.main(["game", "add", str(one / "game.txt")])
+    assert "fakemulti:one" in capsys.readouterr().out
+    cli_mod.main(["game", "add", str(tmp_path / "lib")])
+    out = capsys.readouterr().out
+    assert "fakemulti:two" in out and "already configured" in out and "fakemulti:two" in Config()["games"]
+    (tmp_path / "none").mkdir()
+    for target, msg in ((tmp_path / "none", "No supported game"), (tmp_path / "missing", "is not a folder"),
+                        ("klingon", "Unknown plugin 'klingon'")):
+        with pytest.raises(SystemExit) as e:
+            cli_mod.main(["game", "add", str(target)])
+        assert msg in str(e.value)
+
+    class Second(FakeMulti):
+        id, name = "second", "Second"
+    monkeypatch.setattr(cli_mod, "load_plugins", lambda: {**fake_plugins(), "second": Second()})
+    three = make_game(tmp_path / "three", "Three")
+    cli_mod.main(["game", "add", str(three)])
+    out = capsys.readouterr().out
+    assert "Choose one" in out and "game add second" in out and "No new game added" in out
 
 
 def test_cli_commands_accept_instance_ids(env, tmp_path, capsys):

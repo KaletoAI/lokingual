@@ -3,16 +3,19 @@
 Optional plugin hooks, used with ``getattr`` so plugins without them keep working:
 ``multi_instance`` (bool), ``probe(path) -> GameInstall | None``,
 ``find_installs(folder, max_depth=3) -> list[GameInstall]``, ``source_languages(install)``,
-``source_language(install, settings) -> str`` and ``word_wrap_info(install) -> str``.
+``source_language(install, settings) -> str``, ``word_wrap_info(install) -> str``, ``generic`` (bool: a plugin
+for a whole engine gives way to one made for the game) and ``explain(path) -> str`` (why a game the plugin
+knows the engine of cannot be translated).
 """
 from __future__ import annotations
 
 import os
 import shutil
 import sqlite3
+from dataclasses import dataclass, field
 
-from .config import (add_game_instance, data_dir, find_game_by_path, game_data_dir, game_display_name,
-                     install_title, is_multi_instance, new_instance_id, norm_path)
+from .config import (add_game_instance, add_single_game, data_dir, find_game_by_path, game_data_dir,
+                     game_display_name, install_title, is_game_added, is_multi_instance, new_instance_id, norm_path)
 from .memory import TranslationMemory
 
 FIND_DEPTH = 3
@@ -38,6 +41,95 @@ def find_game_installs(plugin, folder: str, max_depth: int = FIND_DEPTH) -> list
         return list(find(folder, max_depth=max_depth))
     inst = probe_game(plugin, folder)
     return [inst] if inst is not None else []
+
+
+@dataclass
+class Detection:
+    """Result of :func:`detect_games`."""
+    games: list[tuple[object, object]] = field(default_factory=list)    # (plugin, install)
+    notes: list[str] = field(default_factory=list)                      # plugins that failed, unsupported games
+
+
+def explain_folder(plugins, folder: str) -> list[str]:
+    """Why ``folder`` holds a game that ``plugins`` know the engine of but cannot translate."""
+    out = []
+    for plugin in plugins:
+        explain = getattr(plugin, "explain", None)
+        try:
+            why = explain(folder) if callable(explain) else ""
+        except Exception:
+            continue
+        if why:
+            out.append(why)
+    return out
+
+
+def _find_for_detection(plugin, folder: str, max_depth: int) -> list:
+    if callable(getattr(plugin, "find_installs", None)):
+        return find_game_installs(plugin, folder, max_depth)
+    try:                                                # without a search of its own: the folders right below
+        below = sorted(e.path for e in os.scandir(folder) if e.is_dir() and not e.name.startswith("."))
+    except OSError:
+        below = []
+    return [i for i in (probe_game(plugin, p) for p in below) if i is not None]
+
+
+def detect_games(plugins: dict, folder: str, max_depth: int = FIND_DEPTH) -> Detection:
+    """Which plugin fits the game in ``folder``? Asks all ``plugins`` about exactly this folder and, when none
+    knows it, looks for games below it. A game that several plugins know is listed once per plugin, except
+    that a generic plugin gives way to a specific one. Never raises: a failing plugin becomes a note."""
+    out = Detection()
+    failed: dict[str, str] = {}
+
+    def ask(search) -> list[tuple[object, object]]:
+        hits = []
+        for pid, plugin in plugins.items():
+            try:
+                hits += [(plugin, inst) for inst in search(plugin)]
+            except Exception as e:                      # a broken game or plugin must not hide the others
+                failed[pid] = f"{plugin.name or pid} could not check the folder: {e}"
+        return hits
+
+    def exact(plugin) -> list:
+        inst = probe_game(plugin, folder)
+        return [inst] if inst is not None else []
+
+    hits = ask(exact) or ask(lambda plugin: _find_for_detection(plugin, folder, max_depth))
+    specific = [norm_path(i.path) for p, i in hits if not getattr(p, "generic", False)]
+
+    def taken(path: str) -> bool:
+        path = norm_path(path)
+        return any(path == s or path.startswith(s.rstrip(os.sep) + os.sep)
+                   or s.startswith(path.rstrip(os.sep) + os.sep) for s in specific)
+
+    out.games = [(p, i) for p, i in hits if not getattr(p, "generic", False) or not taken(i.path)]
+    out.games.sort(key=lambda g: (install_title(g[1]).casefold(), g[1].path))
+    out.notes = list(failed.values())
+    if not out.games:
+        out.notes += explain_folder(plugins.values(), folder)
+    return out
+
+
+def known_game(cfg: dict, plugin, install) -> str | None:
+    """Id of the added game that ``install`` already is (a single-instance plugin has one game only)."""
+    if is_multi_instance(plugin):
+        return find_game_by_path(cfg, plugin.id, install.path)
+    return plugin.id if is_game_added(cfg, plugin.id) else None
+
+
+def add_detected(cfg: dict, games) -> tuple[list[str], list[str]]:
+    """Add (plugin, install) pairs of any plugins (not saved). Returns (new ids, notes) like :func:`add_installs`."""
+    added, notes = [], []
+    for plugin, inst in games:
+        if is_multi_instance(plugin):
+            new, skipped = add_installs(cfg, plugin, [inst])
+            added += new
+            notes += skipped
+        elif is_game_added(cfg, plugin.id):
+            notes.append(f"{plugin.name or plugin.id} is already added – {inst.path} not added again.")
+        else:
+            added.append(add_single_game(cfg, plugin.id, inst.path))
+    return added, notes
 
 
 def source_language_choices(plugin, install) -> list[str]:

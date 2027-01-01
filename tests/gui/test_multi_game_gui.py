@@ -193,7 +193,7 @@ def test_nothing_found_keeps_dialog_open_and_cancel_restores(qtbot, multi, tmp_p
     seen = []
     drive_dialog(monkeypatch, empty, seen=seen)
     choose_new(win)
-    assert "No Fake Multi game found" in seen[0]
+    assert "No supported game found" in seen[0]
     assert win.current_game() == "rimworld" and win.game_combo.currentData() == "rimworld"
     assert win.workspace is not None and win.workspace.game_id == "rimworld"
     assert not any(":" in g for g in multi["games"])
@@ -226,6 +226,35 @@ def test_dialog_without_multi_plugins_explains(qtbot, cfg):
     qtbot.addWidget(dlg)
     assert not dlg.ok_button.isEnabled()
     assert "already added" in dlg.message_label.text()
+
+
+def test_plugin_is_detected_after_browse(qtbot, multi, tmp_path, monkeypatch):
+    game = make_game(tmp_path / "g", "Dilmur")
+    dlg = ngd.NewGameDialog(multi, fake_plugins())
+    qtbot.addWidget(dlg)
+    assert dlg.plugin() is None and dlg.ok_button.isEnabled() and not dlg.add()
+    assert "Choose a folder" in dlg.message_label.text()
+    monkeypatch.setattr(ngd.QFileDialog, "getExistingDirectory", lambda *a, **k: str(game))
+    dlg.browse()
+    assert dlg.detected_label.text() == "Found: Dilmur – Fake Multi" and not dlg.detected_label.isHidden()
+    dlg.folder_edit.setText(str(tmp_path / "missing"))
+    assert dlg.detected_label.isHidden() and not dlg.add() and "is not a folder" in dlg.message_label.text()
+    dlg.folder_edit.setText(str(game / "game.txt"))                        # a file of the game will do
+    assert dlg.add() and dlg.added == ["fakemulti:dilmur"]
+
+
+def test_two_plugins_for_one_game_let_the_user_choose(qtbot, multi, tmp_path):
+    class Second(FakeMulti):
+        id, name = "second", "Second"
+    game = make_game(tmp_path / "g", "Dilmur")
+    dlg = ngd.NewGameDialog(multi, {**fake_plugins(), "second": Second()})
+    qtbot.addWidget(dlg)
+    dlg.folder_edit.setText(str(game))
+    assert not dlg.add() and dlg.found_list.count() == 2 and "Several plugins" in dlg.message_label.text()
+    assert [p.id for p, _i in dlg.checked_games()] == ["fakemulti"]
+    dlg.found_list.item(0).setCheckState(Qt.CheckState.Unchecked)
+    dlg.found_list.item(1).setCheckState(Qt.CheckState.Checked)
+    assert dlg.add() and len(dlg.added) == 1 and dlg.added[0].startswith("second:")
 
 
 def test_startup_notes_from_migration_are_logged(qtbot, multi):

@@ -3,14 +3,19 @@
 How to add each game, where the translation goes and what to keep in mind.
 Status and tested games: see the [README](../README.md#plugins).
 
+## Adding a game
+
+Press "Add game…" (or "New …" in the game list) and choose the game's folder; Lokingual finds the matching plugin. A
+folder with several games works too. On the command line: `lokingual game add /path/to/game`. To choose the plugin
+yourself, pick it in the dialog or name it: `lokingual game add renpy /path/to/game`. RimWorld and Conan Exiles are
+found in Steam without a folder when you choose their plugin.
+
 ## RimWorld
 
 Found automatically (Steam). Translates the game and the active mods; the build writes a translation mod
 and backs up the previous one.
 
 ## RPG Maker MV/MZ
-
-Set the game folder with `lokingual set-path rpgmaker /path/to/game`.
 
 - Games that use SRD_TranslationEngine get the translation as a new language in the game's options menu;
   other games get their data files replaced (including map popup names from `displayName`). Every changed file
@@ -27,8 +32,6 @@ Set the game folder with `lokingual set-path rpgmaker /path/to/game`.
 
 ## Ren'Py
 
-Add a game with `lokingual game add renpy /path/to/game` (or "New …" in the GUI).
-
 - The texts are read from the compiled scripts (`.rpyc`, also inside `.rpa` archives) without running game code.
   A game that has only `.rpy` files must be started once, so that Ren'Py compiles them.
 - The build writes `game/tl/<language>/lokingual.rpy`. The game uses it from its next start; **Shift+L** in the
@@ -37,7 +40,7 @@ Add a game with `lokingual game add renpy /path/to/game` (or "New …" in the GU
 
 ## ANToolkit (Unity games by Anduo Games)
 
-Add a game with `lokingual game add antoolkit /path/to/game`. There are two kinds of ANToolkit games.
+There are two kinds of ANToolkit games.
 
 ### Games that ship a translation file (Third Crisis)
 
@@ -85,7 +88,7 @@ Translates the Workshop mods in `ConanSandbox/Mods/modlist.txt`.
 
 ## Godot 4
 
-Add a game with `lokingual game add godot /path/to/game` (the folder with the game's executable or `.pck`).
+Choose the folder with the game's executable or `.pck`.
 For games that use Godot's own translation system – they ship several languages and switch them in the game's
 options. Games without translation files are not found.
 
@@ -106,7 +109,7 @@ options. Games without translation files are not found.
 
 ## Unity (I2 Localization)
 
-Add a game with `lokingual game add unityi2 /path/to/game` (the folder with the game's executable).
+Choose the folder with the game's executable.
 For Unity games (Mono or IL2CPP) that keep their texts in I2 Localization, a widely used Unity asset. Other
 Unity games are not found.
 
@@ -128,7 +131,7 @@ Unity games are not found.
 
 ## SiNiSistar 2
 
-Add the game with `lokingual game add sinisistar2 /path/to/game` (the folder with `SiNiSistar2.exe`).
+Choose the folder with `SiNiSistar2.exe`. The text format is the game's own, so this plugin knows one game only.
 
 - Source language: English (default), Japanese, Korean or Chinese. The Japanese text goes along as a reference.
 - The game can load extra languages itself. The build writes one new folder, e.g. `Mod/Localize/Deutsch`; no file
@@ -139,16 +142,23 @@ Add the game with `lokingual game add sinisistar2 /path/to/game` (the folder wit
 - Headings the game writes as "S e t t i n g" are translated as normal words and spaced out again where the
   result is not wider than the original.
 
-## Silicon Lust
+## Unreal Engine (UE 4.26 – 5.x)
 
-Add the game with `lokingual game add siliconlust /path/to/game` (the folder with `OST_Game.exe`).
+Choose the folder with the game's executable (it has a folder `<Project>/Content/Paks`).
 
-- Source language: English (default), French or Turkish.
-- **The translation takes the place of a language the game ships**, by default Turkish, the least complete one
-  (French and Turkish replace themselves). To replace French instead, set `"language_slot": "French"` in the
-  game's section of `config.json`. In the game choose the flag of the replaced language.
-- The build writes one extra file, `OST_Game/Content/Paks/Lokingual_P.pak`; the game's own pak is not changed. To
-  undo, delete that file.
-- Labels of menus and widgets exist in English only. Their translation follows the language of the system, not
-  the flag in the game, so they stay translated whichever flag is chosen.
+- Read are three kinds of texts: data tables with one version per language (e.g. `TalkENG`, `TalkFRA`; columns must
+  be strings), Unreal's localization files (`Game.locres`), and texts inside widgets and other assets.
+  "Other texts" can contain names of purchased asset packs that the game never shows; look at them before you
+  translate that package.
+- Source language: every language the game ships, English by default.
+- **The translation takes the place of a language the game ships**: the game's own version of the target language if
+  there is one, else e.g. Turkish. To replace another one, set e.g. `"language_slot": "French"` in the game's section
+  of `config.json`. In the game choose the replaced language. A game with one language shows the translation in
+  its place.
+- The build writes one extra file, `<Project>/Content/Paks/Lokingual_P.pak` (games with IoStore containers also get
+  a small `.utoc` and `.ucas`); the game's own files are not changed. To undo, delete the extra files.
 - Texts without a translation show the source language. Scan and build again after a game update.
+- Not supported: encrypted or signed paks (Lokingual says so), and assets in IoStore containers. Of such games only
+  the localization files are read.
+- Silicon Lust: choose the Turkish flag. Labels of menus exist in English only; their translation follows the language
+  of the system, not the flag.

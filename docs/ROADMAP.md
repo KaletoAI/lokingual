@@ -86,7 +86,7 @@
   image API endpoint, cost per image in estimates, try enable_thinking=false, prompt with the
   already translated strings so wording matches the rest of the translation.
 
-- Engine plugins for games without mods: Ren'Py, RPG Maker MV/MZ, Godot 4 (built-in translations), Unity (done: ANToolkit games, I2 Localization, SiNiSistar 2; open: XUnity.AutoTranslator text files), Unreal Engine 5 (done: Silicon Lust)
+- Engine plugins for games without mods: Ren'Py, RPG Maker MV/MZ, Godot 4 (built-in translations), Unity (done: ANToolkit games, I2 Localization, SiNiSistar 2; open: XUnity.AutoTranslator text files), Unreal Engine (done: language tables, localization files and widget texts in paks; open: assets in IoStore containers)
 - More game plugins (e.g. Kenshi)
 - Mod manager integration
 - Localized UI

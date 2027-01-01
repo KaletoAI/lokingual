@@ -18,8 +18,8 @@ from .core.config import (PARALLEL_MAX, PARALLEL_MIN, RPM_MAX, _UNSET, Config, a
                           game_plugin_id, is_game_added, is_instance_id, is_multi_instance, remove_game)
 from .core.errors import LokingualError
 from .core.exchange import FORMAT as EXCHANGE_FORMAT
-from .core.games import (WORD_WRAP_MODES, add_installs, find_game_installs, migrate_single_instance_games,
-                         probe_game, supports_word_wrap)
+from .core.games import (FIND_DEPTH, WORD_WRAP_MODES, add_detected, add_installs, detect_games, explain_folder,
+                         find_game_installs, migrate_single_instance_games, probe_game, supports_word_wrap)
 from .core.llm import AuthError, ProviderError
 from .core.memory import REVIEWED, STATUSES, TODO, TRANSLATED, Selection, TranslationMemory
 from .core.workspace import _CFG, LANG_NAMES, Workspace, WorkspaceError
@@ -60,7 +60,7 @@ def cmd_game(cfg, a):
     if a.action == "list":
         ids = game_ids(cfg, plugins)
         if not ids:
-            print("No games added. Add one: lokingual game add PLUGIN [PATH]")
+            print("No games added. Add one: lokingual game add /path/to/game")
         for gid in ids:
             path = cfg.game(gid).get("game_path", "")
             if not path and not is_instance_id(gid):
@@ -89,10 +89,19 @@ def cmd_game(cfg, a):
         print(f"Removed '{name}' ({a.target}) from Lokingual. Its translation memory and scan stay on disk "
               f"in {game_data_dir(a.target)}; the game folder is not touched.")
         return
-    # add PLUGIN [PATH]
+    # add PATH (the plugin is found automatically) or add PLUGIN [PATH]
     if not a.target:
-        raise WorkspaceError("Usage: lokingual game add PLUGIN [PATH]")
+        raise WorkspaceError("Usage: lokingual game add /path/to/game  (or: lokingual game add PLUGIN [PATH])")
     plugin = plugins.get(a.target)
+    if plugin is None and not a.path:
+        folder = os.path.abspath(os.path.expanduser(a.target))
+        if os.path.isfile(folder):                  # the game's executable
+            folder = os.path.dirname(folder)
+        if os.path.isdir(folder):
+            _add_detected_games(cfg, plugins, folder)
+            return
+        if os.sep in a.target or "/" in a.target:
+            raise WorkspaceError(f"{folder} is not a folder.")
     if plugin is None:
         raise WorkspaceError(f"Unknown plugin '{a.target}'. Available: {', '.join(sorted(plugins)) or 'none'}")
     if not is_multi_instance(plugin):
@@ -124,9 +133,33 @@ def cmd_game(cfg, a):
     inst = probe_game(plugin, folder)
     installs = [inst] if inst is not None else find_game_installs(plugin, folder)
     if not installs:
-        raise WorkspaceError(f"No {plugin.name} game found in {folder} (searched up to 3 folder levels deep).")
+        raise WorkspaceError("\n".join([f"No {plugin.name} game found in {folder} (searched up to {FIND_DEPTH} folder "
+                                        f"levels deep).", *explain_folder([plugin], folder)]))
     added, notes = add_installs(cfg, plugin, installs)
     for n in notes:
+        print(n)
+    if added:
+        cfg.save()
+    for gid in added:
+        print(f"{gid}\t{game_display_name(cfg, plugins, gid)}\t{cfg.game(gid)['game_path']}")
+    if not added:
+        print("No new game added.")
+
+
+def _add_detected_games(cfg, plugins, folder: str) -> None:
+    found = detect_games(plugins, folder)
+    if not found.games:
+        raise WorkspaceError("\n".join([f"No supported game found in {folder} (searched up to {FIND_DEPTH} folder "
+                                        f"levels deep).", *found.notes]))
+    by_path: dict[str, list[str]] = {}
+    for plugin, inst in found.games:
+        by_path.setdefault(inst.path, []).append(plugin.id)
+    for path, pids in by_path.items():
+        if len(pids) > 1:
+            found.notes.append(f"Several plugins know {path}. Choose one: "
+                               + " or ".join(f'lokingual game add {pid} "{path}"' for pid in pids))
+    added, notes = add_detected(cfg, [g for g in found.games if len(by_path[g[1].path]) == 1])
+    for n in found.notes + notes:
         print(n)
     if added:
         cfg.save()
@@ -646,9 +679,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_parser("games", help="list games and detected installations")
     x = s.add_parser("game", help="add, list or remove games")
     x.add_argument("action", choices=["add", "list", "remove"],
-                   help="add PLUGIN [PATH]: add a game (auto-detected or in PATH); list; remove GAME_ID")
-    x.add_argument("target", nargs="?", help="add: plugin id (e.g. rimworld, rpgmaker, renpy, antoolkit, godot, unityi2, sinisistar2, siliconlust), remove: game id")
-    x.add_argument("path", nargs="?", help="add: game folder (optional when auto-detected, or a folder with several games)")
+                   help="add PATH: add the game in PATH, its plugin is found automatically; "
+                        "add PLUGIN [PATH]: with this plugin; list; remove GAME_ID")
+    x.add_argument("target", nargs="?", help="add: game folder (or a folder with several games), or a plugin id as listed by "
+                                                  "'lokingual games'; remove: game id")
+    x.add_argument("path", nargs="?", help="add PLUGIN: game folder (not needed for games found in Steam)")
     x = s.add_parser("set-path", help="set the game folder manually")
     x.add_argument("game"); x.add_argument("path")
     x = s.add_parser("set-option", help="set a per-game option")

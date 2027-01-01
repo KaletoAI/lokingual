@@ -332,6 +332,14 @@ class RimWorldPlugin(GamePlugin):
             found.append(GameInstall(self.id, p, ver, {"workshop": workshop, "config": cfg}))
         return found
 
+    def probe(self, path: str) -> GameInstall | None:
+        """The game in exactly ``path``. Other games have a Version.txt, too: the version must look like RimWorld's."""
+        if not isinstance(path, str) or not path.strip():
+            return None
+        want = os.path.realpath(os.path.expanduser(path.strip()))
+        inst = next((i for i in self.detect({"game_path": path}) if i.path == want), None)
+        return inst if inst is not None and re.match(r"\d+\.\d+\.\d+ rev\d+", inst.version) else None
+
     # ------------------------------------------------------------- mod list
     @staticmethod
     def _mods_config(install: GameInstall) -> str:
