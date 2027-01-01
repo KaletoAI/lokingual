@@ -160,5 +160,6 @@ Choose the folder with the game's executable (it has a folder `<Project>/Content
 - Texts without a translation show the source language. Scan and build again after a game update.
 - Not supported: encrypted or signed paks (Lokingual says so), and assets in IoStore containers. Of such games only
   the localization files are read.
-- Silicon Lust: choose the Turkish flag. Labels of menus exist in English only; their translation follows the language
+- Silicon Lust: choose the Turkish flag, not the German one (the game has no texts behind it). If the game crashes with
+  weak or integrated graphics, start `OST_Game/Binaries/Win64/OST_Game-Win64-Shipping.exe` with `OST_Game -dx11`. Labels of menus exist in English only; their translation follows the language
   of the system, not the flag.
