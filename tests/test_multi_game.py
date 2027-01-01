@@ -324,6 +324,34 @@ def test_legacy_migration_without_data_and_unrecognised_folder(env, tmp_path):
     assert cfg["games"]["fakemulti:gone-game"]["title"] == "Gone Game"
 
 
+def test_games_of_a_renamed_plugin_move_to_the_new_one(env, tmp_path, monkeypatch):
+    import lokingual.core.games as games_mod
+    monkeypatch.setattr(games_mod, "RENAMED_PLUGINS", {"oldfake": "fakemulti"})
+    game = make_game(tmp_path / "g", "Dilmur")
+    cfg = Config()
+    cfg["games"]["oldfake:dilmur"] = {"plugin": "oldfake", "title": "Dilmur", "game_path": str(game), "x": 1}
+    folder = game_data_dir("oldfake:dilmur")
+    os.makedirs(folder)
+    with open(os.path.join(folder, "scan.json"), "w") as f:
+        f.write("{}")
+    mem = TranslationMemory(os.path.join(folder, "memory-de.sqlite"), "de", game="oldfake:dilmur")
+    mem.set("Hello", "Hallo", TRANSLATED)
+    mem.save()
+    mem.close()
+    os.makedirs(game_data_dir("fakemulti:dilmur"))              # somebody else's data: never touched
+    notes = migrate_single_instance_games(cfg, fake_plugins())
+    assert "Scan it again" in notes[0] and len(notes) == 1
+    saved = Config()["games"]
+    assert "oldfake:dilmur" not in saved
+    assert saved["fakemulti:dilmur-2"] == {"plugin": "fakemulti", "title": "Dilmur", "game_path": str(game), "x": 1}
+    new = game_data_dir("fakemulti:dilmur-2")
+    assert not os.path.exists(folder) and sorted(os.listdir(new))[-1] == "scan.json.old"
+    assert migrate_single_instance_games(cfg, fake_plugins()) == []
+    ws = Workspace(Config(), "fakemulti:dilmur-2")
+    ws.scan()
+    assert ws.memory.translation("Hello") == "Hallo"
+
+
 def test_cli_main_runs_migration(env, tmp_path, capsys):
     cfg, game, old = _legacy_setup(env, tmp_path)
     cli_mod.main(["games"])

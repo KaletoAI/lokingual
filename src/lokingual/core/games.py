@@ -14,11 +14,12 @@ import shutil
 import sqlite3
 from dataclasses import dataclass, field
 
-from .config import (add_game_instance, add_single_game, data_dir, find_game_by_path, game_data_dir,
-                     game_display_name, install_title, is_game_added, is_multi_instance, new_instance_id, norm_path)
+from .config import (GAME_ID_SEP, add_game_instance, add_single_game, data_dir, find_game_by_path, game_data_dir,
+                     game_display_name, game_plugin_id, install_title, is_game_added, is_instance_id, is_multi_instance, new_instance_id, norm_path)
 from .memory import TranslationMemory
 
 FIND_DEPTH = 3
+RENAMED_PLUGINS = {"siliconlust": "unreal"}            # old plugin id -> the plugin that took over its games
 WORD_WRAP_MODES = ("auto", "wordwrap", "off")
 
 
@@ -220,8 +221,47 @@ def _has_data_files(folder: str) -> bool:
     return False
 
 
+def _migrate_renamed_plugins(cfg, plugins: dict, notes: list[str]) -> bool:
+    """Games of a renamed plugin -> games of its successor: data folder, memory key and config entry. The old
+    scan is put aside (``scan.json.old``), because the new plugin sorts the texts into other packages;
+    translations belong to the source text and stay. True when the config changed."""
+    games = cfg.get("games") if isinstance(cfg.get("games"), dict) else {}
+    changed = False
+    for old in [g for g in games if is_instance_id(g) and game_plugin_id(g) in RENAMED_PLUGINS]:
+        pid, slug = RENAMED_PLUGINS[game_plugin_id(old)], old.split(GAME_ID_SEP, 1)[1]
+        entry = games[old]
+        if pid not in plugins or not isinstance(entry, dict):
+            continue
+        src, new = game_data_dir(old), f"{pid}{GAME_ID_SEP}{slug}"
+        moved_before = not os.path.isdir(src)           # an earlier start moved it but could not save the config
+        n = 1
+        while new in games or (os.path.lexists(game_data_dir(new)) and not moved_before):
+            n += 1
+            new = f"{pid}{GAME_ID_SEP}{slug}-{n}"
+        target = game_data_dir(new)
+        try:
+            if not moved_before:
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                os.rename(src, target)
+            scan = os.path.join(target, "scan.json")
+            if os.path.isfile(scan):
+                os.replace(scan, scan + ".old")
+            names = sorted(os.listdir(target)) if os.path.isdir(target) else []
+        except OSError as e:
+            notes.append(f"The game '{entry.get('title') or old}' could not be taken over by the plugin "
+                         f"{plugins[pid].name}: {e}. Close other Lokingual windows and start again.")
+            continue
+        notes.extend(rename_memory_games(target, names, old, new))
+        games[new] = {**games.pop(old), "plugin": pid}
+        changed = True
+        notes.append(f"The game '{game_display_name(cfg, plugins, new)}' now uses the plugin {plugins[pid].name}. "
+                     f"Its translations are kept. Scan it again before you go on.")
+    return changed
+
+
 def migrate_single_instance_games(cfg, plugins: dict) -> list[str]:
     """One-time game migrations on startup (idempotent; saves the config when it changed):
+    0) Games of a renamed plugin move to its successor (:func:`_migrate_renamed_plugins`).
     1) Old single game of a multi-instance plugin (``games[<plugin id>]`` with ``game_path``) ->
        game instance (files in ``data_dir()/<plugin id>/`` moved to the instance folder, units
        key renamed; never overwrites existing files).
@@ -231,7 +271,7 @@ def migrate_single_instance_games(cfg, plugins: dict) -> list[str]:
     notes: list[str] = []
     raw_games = cfg.get("games")
     games = raw_games if isinstance(raw_games, dict) else {}
-    changed = False
+    changed = _migrate_renamed_plugins(cfg, plugins, notes)
     for pid, plugin in plugins.items():
         if not is_multi_instance(plugin):
             continue
