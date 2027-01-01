@@ -15,6 +15,8 @@ BUILTIN_PLUGINS = (
     ("antoolkit", "lokingual.plugins.antoolkit", "ANToolkitPlugin"),
     ("godot", "lokingual.plugins.godot", "GodotPlugin"),
     ("unityi2", "lokingual.plugins.unityi2", "UnityI2Plugin"),
+    ("sinisistar2", "lokingual.plugins.sinisistar2", "SiNiSistar2Plugin"),
+    ("siliconlust", "lokingual.plugins.siliconlust", "SiliconLustPlugin"),
     ("conan", "lokingual.plugins.conan", "ConanPlugin"),
 )
 

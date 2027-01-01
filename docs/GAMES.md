@@ -125,3 +125,30 @@ Unity games are not found.
   name. After a game update, scan and build again; the new original is then kept.
 - Close the game before building and restart it afterwards.
 - Swarm Bunker: Lust Defense: choose "Deutsch" in Options → Language (in the place of "Français").
+
+## SiNiSistar 2
+
+Add the game with `lokingual game add sinisistar2 /path/to/game` (the folder with `SiNiSistar2.exe`).
+
+- Source language: English (default), Japanese, Korean or Chinese. The Japanese text goes along as a reference.
+- The game can load extra languages itself. The build writes one new folder, e.g. `Mod/Localize/Deutsch`; no file
+  of the game is changed. To undo, delete that folder. A folder of that name from someone else is left alone
+  (the translation then goes to `Deutsch (Lokingual)`).
+- Start the game again and choose "Deutsch" under Setting → Language.
+- Font and text speed are in `TextSetting.json` in that folder (Arial by default). Your changes there are kept.
+- Headings the game writes as "S e t t i n g" are translated as normal words and spaced out again where the
+  result is not wider than the original.
+
+## Silicon Lust
+
+Add the game with `lokingual game add siliconlust /path/to/game` (the folder with `OST_Game.exe`).
+
+- Source language: English (default), French or Turkish.
+- **The translation takes the place of a language the game ships**, by default Turkish, the least complete one
+  (French and Turkish replace themselves). To replace French instead, set `"language_slot": "French"` in the
+  game's section of `config.json`. In the game choose the flag of the replaced language.
+- The build writes one extra file, `OST_Game/Content/Paks/Lokingual_P.pak`; the game's own pak is not changed. To
+  undo, delete that file.
+- Labels of menus and widgets exist in English only. Their translation follows the language of the system, not
+  the flag in the game, so they stay translated whichever flag is chosen.
+- Texts without a translation show the source language. Scan and build again after a game update.

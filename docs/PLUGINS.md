@@ -24,6 +24,10 @@ Complete plugins that serve as reference:
   points the game at rewritten translation files through `override.cfg`.
 - **Unity (I2 Localization)** (`src/lokingual/plugins/unityi2/`): finds one object in a Unity asset file without
   type information, rewrites it and leaves every other byte of the file as it was.
+- **SiNiSistar 2** (`src/lokingual/plugins/sinisistar2/`): the simplest case, a game with its own interface for
+  translations; reads the shipped samples and writes a new language folder.
+- **Silicon Lust** (`src/lokingual/plugins/siliconlust/`): reads and writes cooked Unreal Engine 5 data tables
+  and ships them as an extra pak; uses the pak and locres code of the Conan plugin.
 
 ## What a plugin does
 

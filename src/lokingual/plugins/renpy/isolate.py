@@ -23,8 +23,10 @@ MEMORY_LIMIT = 2 * 1024 ** 3              # bytes: address space (POSIX) / commi
 MAX_ANSWER = 128 * 1024 ** 2              # bytes of JSON (real games: 10–20 MB)
 READER_FLAG = "--lokingual-renpy-reader"
 # Plugins whose ``_isolated_task`` may run in the reader (Conan Exiles decompresses Workshop mod data
-# with a C Oodle library; ANToolkit runs TypeTreeGenerator's native library and reads Unity assets).
-MODULES = ("lokingual.plugins.renpy", "lokingual.plugins.conan", "lokingual.plugins.antoolkit")
+# with a C Oodle library, Silicon Lust the game's pak; ANToolkit runs TypeTreeGenerator's native library
+# and reads Unity assets).
+MODULES = ("lokingual.plugins.renpy", "lokingual.plugins.conan", "lokingual.plugins.antoolkit",
+           "lokingual.plugins.siliconlust")
 
 
 class ScanError(ValueError):
