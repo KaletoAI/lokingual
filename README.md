@@ -26,8 +26,8 @@ keeps a translation memory.
 | Conan Exiles Enhanced | in test | Conan Exiles Enhanced with Workshop mods | a pak in `ConanSandbox/Content/Paks` |
 | Godot 4 | in test | Train45 1.0.6.4 | `lokingual/` + `override.cfg` next to the game; the game's own files stay unchanged |
 | Unity (I2 Localization) | in test | Swarm Bunker: Lust Defense 2.0.1 | the game's `resources.assets` in place of one of its languages (original kept) |
-| SiNiSistar 2 | in test | SiNiSistar 2 1.3.1 | a new language in the game's own folder `Mod/Localize` |
-| Unreal Engine 4.26 – 5 | stable (language tables tested, localization files untested) | Silicon Lust 0.6b | an extra pak next to the game's, in place of one of its languages |
+| SiNiSistar 2 | stable | SiNiSistar 2 1.3.1 | a new language in the game's own folder `Mod/Localize` |
+| Unreal Engine 4.26 – 5 | stable (language tables and menu texts tested, games with their own localization files untested) | Silicon Lust 0.6b | an extra pak next to the game's, in place of one of its languages |
 
 The games were translated for personal use only; no translation is published.
 How to add each game and what to keep in mind: [docs/GAMES.md](docs/GAMES.md).
