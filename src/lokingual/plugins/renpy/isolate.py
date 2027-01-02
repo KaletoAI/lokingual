@@ -24,9 +24,9 @@ MAX_ANSWER = 128 * 1024 ** 2              # bytes of JSON (real games: 10–20 M
 READER_FLAG = "--lokingual-renpy-reader"
 # Plugins whose ``_isolated_task`` may run in the reader (Conan Exiles decompresses Workshop mod data
 # with a C Oodle library, Unreal Engine the paks of the game; ANToolkit runs TypeTreeGenerator's native library
-# and reads Unity assets).
+# and reads Unity assets, Unity Localization does the same and unpacks asset bundles).
 MODULES = ("lokingual.plugins.renpy", "lokingual.plugins.conan", "lokingual.plugins.antoolkit",
-           "lokingual.plugins.unreal")
+           "lokingual.plugins.unreal", "lokingual.plugins.unityloc")
 
 
 class ScanError(ValueError):

@@ -5,6 +5,7 @@ object is replaced by appending its new bytes to a copy of the file and pointing
 them, so everything else in the file stays byte for byte the same."""
 from __future__ import annotations
 
+import io
 import os
 import struct
 from dataclasses import dataclass
@@ -61,13 +62,18 @@ class _Reader:
 
 
 class AssetFile:
-    """The object table of one asset file. ``read(obj)`` opens the file again, so no handle stays."""
+    """The object table of one asset file. ``read(obj)`` opens the file again, so no handle stays.
+    With ``content`` the file is that (one file of an asset bundle, say) and ``path`` only its name."""
 
-    def __init__(self, path: str):
-        self.path = path
-        with open(long_path(path), "rb") as f:
-            self.length = os.fstat(f.fileno()).st_size
+    def __init__(self, path: str, content: bytes | None = None):
+        self.path, self.content = path, content
+        with self._open() as f:
+            self.length = f.seek(0, os.SEEK_END)
+            f.seek(0)
             self._read_table(f)
+
+    def _open(self) -> BinaryIO:
+        return open(long_path(self.path), "rb") if self.content is None else io.BytesIO(self.content)
 
     def _read_table(self, f: BinaryIO) -> None:
         head = f.read(48)
@@ -133,7 +139,7 @@ class AssetFile:
         if f is not None:
             f.seek(obj.start)
             return f.read(n)
-        with open(long_path(self.path), "rb") as own:
+        with self._open() as own:
             return self.read(obj, limit, own)
 
 
@@ -148,21 +154,34 @@ def is_patched(path: str) -> bool:
 
 def patch_file(asset: AssetFile, obj: AssetObject, data: bytes, target: str) -> None:
     """Change ``target`` – a byte-identical copy of ``asset`` – so that ``obj`` holds ``data``."""
+    patch_objects(asset, [(obj, data)], target)
+
+
+def patch_objects(asset: AssetFile, changes: list[tuple[AssetObject, bytes]], target: str) -> None:
+    """:func:`patch_file` for several objects."""
     with open(long_path(target), "r+b") as f:
-        if os.fstat(f.fileno()).st_size != asset.length:
-            raise AssetFormatError("the copy differs from the original")
-        end = asset.length
-        start = end + (-(end - asset.data_offset) % ALIGN)     # counted from the start of the data area
-        f.seek(end)
-        f.write(b"\0" * (start - end) + data)
-        f.write(b"\0" * (-len(data) % ALIGN) + MARKER)
-        total = f.tell()
-        wide = asset.format >= 22
-        if not wide and total > 0xFFFFFFFF:
-            raise AssetFormatError("the file would become too large")
-        f.seek(obj.entry)
-        f.write(struct.pack(asset.endian + ("qI" if wide else "II"), start - asset.data_offset, len(data)))
-        f.seek(24 if wide else 4)
-        f.write(struct.pack(">q" if wide else ">I", total))
+        patch_stream(asset, changes, f)
         f.flush()
         os.fsync(f.fileno())
+
+
+def patch_stream(asset: AssetFile, changes: list[tuple[AssetObject, bytes]], f: BinaryIO, spare: int = 0) -> None:
+    """Patch the open copy ``f``; ``spare`` zero bytes stay free right before the marker at the end."""
+    if f.seek(0, os.SEEK_END) != asset.length:
+        raise AssetFormatError("the copy differs from the original")
+    wide = asset.format >= 22
+    starts = []
+    for _obj, data in changes:
+        end = f.tell()
+        start = end + (-(end - asset.data_offset) % ALIGN)     # counted from the start of the data area
+        f.write(b"\0" * (start - end) + data)
+        starts.append(start)
+    f.write(b"\0" * (-(f.tell() - asset.data_offset) % ALIGN + spare) + MARKER)
+    total = f.tell()
+    if not wide and total > 0xFFFFFFFF:
+        raise AssetFormatError("the file would become too large")
+    for (obj, data), start in zip(changes, starts):
+        f.seek(obj.entry)
+        f.write(struct.pack(asset.endian + ("qI" if wide else "II"), start - asset.data_offset, len(data)))
+    f.seek(24 if wide else 4)
+    f.write(struct.pack(">q" if wide else ">I", total))

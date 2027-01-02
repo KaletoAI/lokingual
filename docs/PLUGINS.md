@@ -24,6 +24,9 @@ Complete plugins that serve as reference:
   points the game at rewritten translation files through `override.cfg`.
 - **Unity (I2 Localization)** (`src/lokingual/plugins/unityi2/`): finds one object in a Unity asset file without
   type information, rewrites it and leaves every other byte of the file as it was.
+- **Unity (Localization package)** (`src/lokingual/plugins/unityloc/`): reads string tables from asset bundles and texts
+  per language from the game's own classes, exchanges only the texts and keeps the bundles' checksums, so the game's
+  catalog stays as it is; builds on the I2 and ANToolkit plugins' asset code.
 - **SiNiSistar 2** (`src/lokingual/plugins/sinisistar2/`): the simplest case, a game with its own interface for
   translations; reads the shipped samples and writes a new language folder.
 - **Unreal Engine** (`src/lokingual/plugins/unreal/`): finds language tables, localization files and widget texts in

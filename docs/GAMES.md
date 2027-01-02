@@ -110,8 +110,7 @@ options. Games without translation files are not found.
 ## Unity (I2 Localization)
 
 Choose the folder with the game's executable.
-For Unity games (Mono or IL2CPP) that keep their texts in I2 Localization, a widely used Unity asset. Other
-Unity games are not found.
+For Unity games (Mono or IL2CPP) that keep their texts in I2 Localization, a widely used Unity asset.
 
 - Source language: one of the languages the game ships, English when there is one (Settings → game → source
   language).
@@ -128,6 +127,27 @@ Unity games are not found.
   name. After a game update, scan and build again; the new original is then kept.
 - Close the game before building and restart it afterwards.
 - Swarm Bunker: Lust Defense: choose "Deutsch" in Options → Language (in the place of "Français").
+
+## Unity (Localization package)
+
+Choose the folder with the game's executable.
+For Unity games that use Unity's own Localization package (string tables in `<Game>_Data/StreamingAssets/aa`).
+
+- Besides the string tables, dialogue in the game's own classes is found when they have one text field per
+  language (`enSentence`, `jpSentence` …, at least three languages). This works for Mono games only; for IL2CPP
+  games the string tables are translated and the build says so.
+- **The translation takes the place of a language the game ships**: the target language if the game has it, else
+  French, Spanish, Italian … and, for games with Asian languages only, Korean. To replace another one, set
+  `"language_slot"` in the game's section of `config.json` to its English name (e.g. `"Japanese"`). Where the
+  language menu is a list of names, the entry is called e.g. "Deutsch", otherwise it keeps its old name.
+- Fonts that load missing letters while the game runs are unlocked, so that umlauts look like the other letters.
+- Texts without a translation show the source language. Texts a game writes into its scenes or pictures stay in the
+  original.
+- The original of every changed file is kept next to it as `<file>.lokingual_original`. To undo, put these files back
+  under their old names. After a game update, scan and build again.
+- Close the game before building and restart it afterwards.
+- CyanBrain: choose "Deutsch" in Option → Language (in the place of Korean). "STAFF" and "SPECIAL THANKS" stay
+  English.
 
 ## SiNiSistar 2
 
